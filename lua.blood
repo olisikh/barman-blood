@@ -366,23 +366,23 @@ pub fn lua_plugin_init(mut plugin: LuaPlugin, config_literal: str, context_liter
     let handle = plugin.state.handle
     Lua54.push_cclosure(handle, LuaTrampolines.bootstrap(), 0)
     let bootstrap_status = Lua54.protected_call(handle, 0, 0, 0, 0, .None)
-    if bootstrap_status != 0 { Lua54.set_top(handle, 0); let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: bootstrap_status, message }) }
+    if bootstrap_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: bootstrap_status, message }) }
     let chunk = "return ${config_literal}, ${context_literal}"
     let bytes = std.bytes.of_str(chunk)
     let loaded = Lua54.load_buffer(handle, bytes.view_of(), c"=barman-init-args", .None)
     if loaded != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.LoadFailed { status: loaded, message }) }
     let args_status = Lua54.protected_call(handle, 0, 2, 0, 0, .None)
-    if args_status != 0 { Lua54.set_top(handle, 0); let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: args_status, message }) }
+    if args_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: args_status, message }) }
     Lua54.push_cclosure(handle, LuaTrampolines.ref_top(), 0)
     Lua54.push_value(handle, -2)
     let context_ref_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
-    if context_ref_status != 0 { Lua54.set_top(handle, 0); let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: context_ref_status, message }) }
+    if context_ref_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: context_ref_status, message }) }
     let context_ref = Lua54.to_integer(handle, -1, .None).to_i32()
     Lua54.set_top(handle, 1)
     Lua54.push_cclosure(handle, LuaTrampolines.ref_top(), 0)
     Lua54.push_value(handle, -2)
     let config_ref_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
-    if config_ref_status != 0 { Lua54.set_top(handle, 0); let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: config_ref_status, message }) }
+    if config_ref_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: config_ref_status, message }) }
     let config_ref = Lua54.to_integer(handle, -1, .None).to_i32()
     Lua54.set_top(handle, 0)
     let key = std.bytes.of_str("init")
@@ -422,11 +422,11 @@ pub fn lua_plugin_call_event(mut plugin: LuaPlugin, keys: [str], arg_literal: st
         return .Err(.LoadFailed { status: loaded, message })
     }
     let arg_status = Lua54.protected_call(handle, 0, 1, 0, 0, .None)
-    if arg_status != 0 { Lua54.set_top(handle, 0); let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: arg_status, message }) }
+    if arg_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: arg_status, message }) }
     Lua54.push_cclosure(handle, LuaTrampolines.ref_top(), 0)
     Lua54.push_value(handle, -2)
     let ref_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
-    if ref_status != 0 { Lua54.set_top(handle, 0); let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: ref_status, message }) }
+    if ref_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: ref_status, message }) }
     let arg_ref = Lua54.to_integer(handle, -1, .None).to_i32()
     Lua54.set_top(handle, 0)
     // Walk keys from the retained exported table, raw and protected.
@@ -451,7 +451,7 @@ pub fn lua_plugin_call_event(mut plugin: LuaPlugin, keys: [str], arg_literal: st
     if Lua54.value_type(handle, -1) != 6 { Lua54.set_top(handle, 0); return .Ok(.None) }
     Lua54.raw_get_integer(handle, -1001000, arg_ref.to_i64())
     let call_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
-    if call_status != 0 { Lua54.set_top(handle, 0); let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: call_status, message }) }
+    if call_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: call_status, message }) }
     if Lua54.value_type(handle, -1) == 0 { Lua54.set_top(handle, 0); return .Ok(.None) }
     let budget: u64 = 0
     let value = decode_value(handle, -1, 0, mut budget, mut Vec.new<u64>()) catch {
