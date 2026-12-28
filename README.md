@@ -4,7 +4,7 @@ This repository is the **initial bootstrap** for a planned rewrite of Barman in 
 
 ## Current scope
 
-The Blood CLI implements top-level usage, `server --help`, and `config path`; other commands fail explicitly while their implementations are ported. This is only a starting point; no Rust implementation has been copied into this repository.
+The Blood CLI implements top-level usage, `server --help`, and `config path`; other commands fail explicitly while their implementations are ported. Internal, not-yet-wired components cover parts of configuration, layout, IPC framing, Lua 5.4 and AppKit. This is only a starting point; no Rust implementation has been copied into this repository.
 
 ## Build and test
 
@@ -15,13 +15,14 @@ nix build
 ./result/bin/barman server --help
 ```
 
-On a host with Blood 0.0.25 available, the project can also be validated directly:
+For development, enter the Nix shell to use the pinned Blood compiler and Lua 5.4 library. The shell copies the Nix-provided library into the ignored `lib/` directory for Blood's FFI linker:
 
 ```sh
+nix develop
 blood check
 blood test
 blood lint
 blood build barman_blood.main -o ./barman-blood
 ```
 
-The upstream Blood compiler release archive and the nixpkgs input are pinned by the flake and `flake.lock`.
+The upstream Blood compiler release archive, TOML package source, and nixpkgs input are pinned. A first local Blood package fetch may require network access; the Nix build stages the pinned TOML source and builds offline. `blood lint` currently reports unwired exports for components awaiting integration.

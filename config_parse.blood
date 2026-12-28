@@ -1,0 +1,129 @@
+namespace barman_blood.config_parse
+
+pub fn parse(user_text: str, defaults_text: Option<str>) -> Result<barman_blood.bar_config.BarConfig, str> {
+    let config = barman_blood.bar_config.defaults()
+    let user = toml.parse(user_text) catch { e => return .Err("invalid TOML: ${std.text.show(e)}") }
+    let user_bar = user.get("bar")
+    let defaults_bar: Option<toml.Value> = if defaults_text is .Some(text) {
+        let defaults = toml.parse(text) catch { e => return .Err("invalid default TOML: ${std.text.show(e)}") }
+        defaults.get("bar")
+    } else { .None }
+    if user_bar is .Some(overlay) {
+        if defaults_bar is .Some(base) {
+            if overlay is .Table(_) {
+                if base is .Table(_) {
+                    if apply_bar(mut config, base, .Some(overlay.clone())) is .Err(e) { return .Err(e) }
+                }
+            }
+        }
+        if apply_bar(mut config, overlay, .None) is .Err(e) { return .Err(e) }
+    } else if defaults_bar is .Some(base) {
+        if apply_bar(mut config, base, .None) is .Err(e) { return .Err(e) }
+    }
+    match barman_blood.bar_config.validate(config) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    .Ok(config)
+}
+
+fn apply_bar(mut config: barman_blood.bar_config.BarConfig, bar: toml.Value, shadowed: Option<toml.Value>) -> Result<(), str> {
+    let fields = match bar {
+        .Table(entries) => entries,
+        _ => return .Err("bar must be a TOML table"),
+    }
+    for entry in fields.clone() {
+        let key = entry.key.clone()
+        if shadowed is .Some(user) {
+            if user.get(key).is_some() { continue }
+        }
+        let value = entry.value.clone()
+        if key == "height" {
+            config.height = match value {
+                .Int(number) if number >= 0 && number <= std.u32.MAX.to_i64() => number.to_u32(),
+                .Int(_) => return .Err("bar.height must be an unsigned 32-bit integer"),
+                _ => return .Err("bar.height must be an integer"),
+            }
+        } else if key == "padding" {
+            config.padding = match value {
+                .Int(number) if number >= 0 && number <= std.u32.MAX.to_i64() => number.to_u32(),
+                .Int(_) => return .Err("bar.padding must be an unsigned 32-bit integer"),
+                _ => return .Err("bar.padding must be an integer"),
+            }
+        } else if key == "background" {
+            config.background = match value {
+                .Str(text) => text,
+                _ => return .Err("bar.background must be a string"),
+            }
+        } else if key == "foreground" {
+            config.foreground = match value {
+                .Str(text) => text,
+                _ => return .Err("bar.foreground must be a string"),
+            }
+        } else if key == "displays" {
+            config.displays = match value {
+                .Str(text) if text == "all" => .All,
+                .Str(text) if text == "active" => .Active,
+                .Str(_) => return .Err("bar.displays must be `all` or `active`"),
+                _ => return .Err("bar.displays must be a string"),
+            }
+        } else {
+            return .Err("unknown field `bar.${key}`")
+        }
+    }
+    .Ok(())
+}
+
+test "empty and missing bar use defaults" {
+    let config = parse("", .None)
+    assert config == .Ok(barman_blood.bar_config.defaults())
+    let without_bar = parse("[layout]\nleft = []\n", .None)
+    assert without_bar == .Ok(barman_blood.bar_config.defaults())
+}
+
+test "bar values parse with displays enum" {
+    let config = parse("[bar]\nheight = 30\npadding = 12\nbackground = \"#abcdef\"\nforeground = \"#12345678\"\ndisplays = \"active\"\n", .None)
+    assert config == .Ok(barman_blood.bar_config.BarConfig { height: 30, padding: 12, background: "#abcdef", foreground: "#12345678", displays: .Active })
+}
+
+test "overlay merges bar fields and user wins" {
+    let config = parse("[bar]\nheight = 40\nbackground = \"#111111\"\n", .Some("[bar]\nheight = 31\npadding = 4\nforeground = \"#eeeeee\"\ndisplays = \"active\"\n"))
+    assert config == .Ok(barman_blood.bar_config.BarConfig { height: 40, padding: 4, background: "#111111", foreground: "#eeeeee", displays: .Active })
+}
+
+test "rejects unknown bar keys" {
+    assert parse("[bar]\nextra = true\n", .None) == .Err("unknown field `bar.extra`")
+}
+
+test "rejects wrong field types" {
+    assert parse("[bar]\nheight = 26.0\n", .None) == .Err("bar.height must be an integer")
+    assert parse("[bar]\nbackground = 4\n", .None) == .Err("bar.background must be a string")
+    assert parse("[bar]\ndisplays = true\n", .None) == .Err("bar.displays must be a string")
+}
+
+test "rejects invalid displays values" {
+    assert parse("[bar]\ndisplays = \"inactive\"\n", .None) == .Err("bar.displays must be `all` or `active`")
+}
+
+test "validation errors retain reference messages" {
+    assert parse("[bar]\nheight = 0\n", .None) == .Err("bar.height must be between 1 and 512 points")
+    assert parse("[bar]\npadding = 257\n", .None) == .Err("bar.padding must not exceed 256 points")
+    assert parse("[bar]\nbackground = \"bad\"\n", .None) == .Err("bar.background must be a #RRGGBB or #RRGGBBAA color")
+}
+
+test "requires bar table when bar is present" {
+    assert parse("bar = 2\n", .None) == .Err("bar must be a TOML table")
+}
+
+
+test "user values replace invalid default scalar types before validation" {
+    let config = parse("[bar]\nheight = 30\n", .Some("[bar]\nheight = \"bad\"\n"))
+    let .Ok(bar) = config else { assert false; return }
+    assert bar.height == 30
+}
+
+test "user table replaces a non-table default" {
+    let config = parse("[bar]\nheight = 30\n", .Some("bar = 5\n"))
+    let .Ok(bar) = config else { assert false; return }
+    assert bar.height == 30
+}

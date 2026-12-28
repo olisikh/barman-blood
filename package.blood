@@ -2,4 +2,13 @@ Package {
     name: "barman_blood"
     version: "0.1.0"
     entry: "barman_blood.main"
+    deps: [Dep { name: "toml", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["luaL_newstate", "luaL_openlibs", "luaL_loadbufferx", "lua_pcallk", "lua_close", "lua_settop", "objc_getClass", "sel_registerName", "objc_msgSend", "pthread_main_np"]
+        macos: Link {
+            lib_dirs: ["lib"]
+            libs: ["lua"]
+            frameworks: ["AppKit"]
+        }
+    }
 }

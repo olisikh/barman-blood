@@ -1,0 +1,124 @@
+namespace barman_blood.bar_config
+
+@derive(Copy, std.Eq)
+pub enum BarDisplays {
+    All
+    Active
+}
+
+@derive(std.Eq)
+pub struct BarConfig {
+    pub height: u32
+    pub padding: u32
+    pub background: str
+    pub foreground: str
+    pub displays: BarDisplays
+}
+
+pub fn defaults() -> BarConfig {
+    BarConfig {
+        height: 26,
+        padding: 8,
+        background: "#1e1e1e",
+        foreground: "#ffffff",
+        displays: .All,
+    }
+}
+
+pub fn valid_color(value: str) -> bool {
+    if !value.starts_with("#") {
+        return false
+    }
+    let hex_len = value.len() - 1
+    if hex_len != 6 && hex_len != 8 {
+        return false
+    }
+    for i in 1..value.len() {
+        if !is_ascii_hex(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_ascii_hex(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) ||
+    (byte >= 65 && byte <= 70) ||
+    (byte >= 97 && byte <= 102)
+}
+
+pub fn validate(config: BarConfig) -> Result<(), str> {
+    if config.height < 1 || config.height > 512 {
+        return .Err("bar.height must be between 1 and 512 points")
+    }
+    if config.padding > 256 {
+        return .Err("bar.padding must not exceed 256 points")
+    }
+    if !valid_color(config.background) {
+        return .Err("bar.background must be a #RRGGBB or #RRGGBBAA color")
+    }
+    if !valid_color(config.foreground) {
+        return .Err("bar.foreground must be a #RRGGBB or #RRGGBBAA color")
+    }
+    .Ok(())
+}
+
+test "bar defaults match the reference" {
+    let config = defaults()
+    assert config.height == 26
+    assert config.padding == 8
+    assert config.background == "#1e1e1e"
+    assert config.foreground == "#ffffff"
+    assert config.displays == .All
+}
+
+test "bar height accepts exact inclusive bounds" {
+    let low = BarConfig { height: 1, ..defaults() }
+    let high = BarConfig { height: 512, ..defaults() }
+    assert validate(low).is_ok()
+    assert validate(high).is_ok()
+}
+
+test "bar height rejects values outside exact bounds" {
+    let below = BarConfig { height: 0, ..defaults() }
+    let above = BarConfig { height: 513, ..defaults() }
+    assert validate(below) == .Err("bar.height must be between 1 and 512 points")
+    assert validate(above) == .Err("bar.height must be between 1 and 512 points")
+}
+
+test "bar padding accepts exact inclusive bounds" {
+    let low = BarConfig { padding: 0, ..defaults() }
+    let high = BarConfig { padding: 256, ..defaults() }
+    assert validate(low).is_ok()
+    assert validate(high).is_ok()
+}
+
+test "bar padding rejects values above the maximum" {
+    let above = BarConfig { padding: 257, ..defaults() }
+    assert validate(above) == .Err("bar.padding must not exceed 256 points")
+}
+
+test "valid colors require a leading hash and six or eight ASCII hex digits" {
+    assert valid_color("#000000")
+    assert valid_color("#aBcD09")
+    assert valid_color("#00000000")
+    assert valid_color("#aBcD09fF")
+    assert !valid_color("000000")
+    assert !valid_color("#00000")
+    assert !valid_color("#0000000")
+    assert !valid_color("#000000000")
+    assert !valid_color("#GG0000")
+    assert !valid_color("#１２３４５６")
+    assert !valid_color("#é00000")
+    assert !valid_color("##000000")
+}
+
+test "invalid background is reported before foreground" {
+    let config = BarConfig { background: "#nope", foreground: "bad", ..defaults() }
+    assert validate(config) == .Err("bar.background must be a #RRGGBB or #RRGGBBAA color")
+}
+
+test "invalid foreground is rejected" {
+    let config = BarConfig { foreground: "#12345g", ..defaults() }
+    assert validate(config) == .Err("bar.foreground must be a #RRGGBB or #RRGGBBAA color")
+}

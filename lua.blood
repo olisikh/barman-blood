@@ -1,0 +1,87 @@
+namespace barman_blood
+
+extern service Lua54 {
+    fn new_state() -> Option<std.ffi.Ptr<u8>> = "luaL_newstate"
+    fn open_libs(state: std.ffi.Ptr<u8>) = "luaL_openlibs"
+    fn load_buffer(state: std.ffi.Ptr<u8>, source: [u8], name: std.ffi.CStr, mode: Option<std.ffi.CStr>) -> i32 = "luaL_loadbufferx"
+    fn protected_call(state: std.ffi.Ptr<u8>, nargs: i32, results: i32, error_function: i32, context: i64, continuation: Option<std.ffi.Ptr<u8>>) -> i32 = "lua_pcallk"
+    fn close(state: std.ffi.Ptr<u8>) = "lua_close"
+    fn set_top(state: std.ffi.Ptr<u8>, index: i32) = "lua_settop"
+}
+
+pub linear struct LuaState {
+    priv handle: std.ffi.Ptr<u8>
+}
+
+pub enum LuaError {
+    AllocationFailed
+}
+
+/// Create an owned Lua state. Each plugin must use and close its own state.
+pub fn lua_create() -> LuaState needs { Lua54 } fails { LuaError } {
+    let .Some(handle) = Lua54.new_state() else { fail .AllocationFailed }
+    Lua54.open_libs(handle)
+    LuaState { handle }
+}
+
+/// Execute a chunk in the same state and clear its stack on every outcome.
+/// Lua's status is zero on success and nonzero for syntax or runtime errors.
+pub fn lua_execute(mut state: LuaState, source: str) -> i32 needs { Lua54 } {
+    let source_bytes = std.bytes.of_str(source)
+    let status = Lua54.load_buffer(state.handle, source_bytes.view_of(), c"=barman", .None)
+    let result = if status == 0 {
+        Lua54.protected_call(state.handle, 0, 0, 0, 0, .None)
+    } else { status }
+    Lua54.set_top(state.handle, 0)
+    result
+}
+
+pub fn lua_close(move state: LuaState) needs { Lua54 } {
+    let LuaState { handle } = move state
+    Lua54.close(handle)
+}
+
+/// Execute one isolated chunk with the standard libraries enabled.
+pub fn run(source: str) -> i32 needs { Lua54 } {
+    let state = lua_create() catch { LuaError.AllocationFailed => return -1 }
+    defer lua_close(move state)
+    lua_execute(mut state, source)
+}
+
+test "Lua 5.4 syntax and standard library run" {
+    provide { Lua54 } {
+        let status = run("local function twice(x) return x * 2 end; assert(_VERSION == 'Lua 5.4'); assert(twice(21) == 42); assert(string.packsize('!I4') == 4); assert(table.unpack({ 'lua', '5.4' }) == 'lua', '5.4')")
+        assert status == 0
+    }
+}
+
+test "state persists across chunks and recovers after errors" {
+    provide { Lua54 } {
+        let state = lua_create()?
+        defer lua_close(move state)
+        assert lua_execute(mut state, "answer = 42") == 0
+        assert lua_execute(mut state, "assert(answer == 42)") == 0
+        assert lua_execute(mut state, "error('expected')") != 0
+        assert lua_execute(mut state, "assert(answer == 42)") == 0
+    }
+}
+
+test "runtime errors are reported without terminating the host" {
+    provide { Lua54 } {
+        assert run("error('expected test failure')") != 0
+        assert run("assert(true)") == 0
+    }
+}
+
+test "source is length-delimited rather than truncated at NUL" {
+    provide { Lua54 } {
+        assert run("return 1\0this is not valid Lua") != 0
+    }
+}
+
+test "malformed Lua is rejected by the parser" {
+    provide { Lua54 } {
+        let status = run("local = not valid Lua")
+        assert status != 0
+    }
+}

@@ -1,0 +1,141 @@
+namespace barman_blood.appkit_bar
+
+@repr(C) @derive(Copy)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct Size {
+    pub width: f64
+    pub height: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct Rect {
+    pub origin: Point
+    pub size: Size
+}
+
+@derive(Copy)
+pub enum AppKitError {
+    NotMainThread
+    MissingScreen
+    MissingApplication
+    MissingPanelClass
+    AllocationFailed
+    InitializationFailed
+}
+
+extern service ObjC {
+    fn get_class(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn send_id(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
+    fn send_rect(receiver: u64, selector: u64) -> Rect = "objc_msgSend"
+    // NSRect is a C struct passed by value, not a pointer.
+    fn send_alloc_window(receiver: u64, selector: u64, move frame: Rect, style: u64, backing: u64, defer: bool) -> u64 = "objc_msgSend"
+    fn send_void_id(receiver: u64, selector: u64, value: u64) = "objc_msgSend"
+    fn send_void_i64(receiver: u64, selector: u64, value: i64) = "objc_msgSend"
+    fn send_close(receiver: u64, selector: u64) = "objc_msgSend"
+    // AppKit's BOOL is a one-byte signed integer on macOS.
+    fn send_bool(receiver: u64, selector: u64, value: i8) = "objc_msgSend"
+    fn main_thread() -> i32 = "pthread_main_np"
+}
+
+pub const BAR_HEIGHT: f64 = 28.0
+
+priv fn top_frame(screen: Rect, height: f64) -> Rect {
+    Rect {
+        origin: Point { x: screen.origin.x, y: screen.origin.y + screen.size.height - height }
+        size: Size { width: screen.size.width, height: height }
+    }
+}
+
+priv fn require_main_thread(is_main: bool) fails { AppKitError } {
+    if !is_main {
+        fail .NotMainThread
+    }
+}
+
+priv fn require_handle(handle: u64, error: AppKitError) fails { AppKitError } {
+    if handle == 0 {
+        fail error
+    }
+}
+
+/// Opens the minimal borderless bar panel. Call only on the AppKit main thread.
+/// The returned alloc-owned NSPanel must be passed to close.
+pub fn open() -> u64 needs { ObjC } fails { AppKitError } {
+    require_main_thread(ObjC.main_thread() != 0)?
+    let screen_class = ObjC.get_class(c"NSScreen")
+    require_handle(screen_class, .MissingScreen)?
+    let screen = ObjC.send_id(screen_class, ObjC.selector(c"mainScreen"))
+    require_handle(screen, .MissingScreen)?
+    let screen_frame = ObjC.send_rect(screen, ObjC.selector(c"frame"))
+    let frame = top_frame(screen_frame, BAR_HEIGHT)
+
+    let app_class = ObjC.get_class(c"NSApplication")
+    require_handle(app_class, .MissingApplication)?
+    let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
+    require_handle(app, .MissingApplication)?
+    // Accessory applications stay out of the Dock but can own a status panel.
+    ObjC.send_void_i64(app, ObjC.selector(c"setActivationPolicy:"), 1)
+
+    let panel_class = ObjC.get_class(c"NSPanel")
+    require_handle(panel_class, .MissingPanelClass)?
+    let allocated = ObjC.send_id(panel_class, ObjC.selector(c"alloc"))
+    require_handle(allocated, .AllocationFailed)?
+    // Borderless | nonactivatingPanel, NSBackingStoreBuffered, no deferred creation.
+    let window = ObjC.send_alloc_window(allocated, ObjC.selector(c"initWithContentRect:styleMask:backing:defer:"), move frame, 128, 2, false)
+    require_handle(window, .InitializationFailed)?
+    ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 25)
+    ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
+    ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless"))
+    window
+}
+
+/// Opens and immediately closes a panel, for a bounded native ABI smoke run.
+pub fn smoke() -> u8 needs { ObjC } {
+    let result = try {
+        let window = open()?
+        close(window)?
+    }
+    if result.is_ok() { 0 } else { 1 }
+}
+
+/// Closes and releases a window returned by open. Safe to call with nil.
+pub fn close(window: u64) needs { ObjC } fails { AppKitError } {
+    require_main_thread(ObjC.main_thread() != 0)?
+    if window != 0 {
+        ObjC.send_close(window, ObjC.selector(c"close"))
+        ObjC.send_close(window, ObjC.selector(c"release"))
+    }
+}
+
+test "top frame spans the display at its upper edge" {
+    let screen = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 } }
+    let frame = top_frame(screen, BAR_HEIGHT)
+    assert frame.origin.x == 0.0
+    assert frame.origin.y == 872.0
+    assert frame.size.width == 1440.0
+    assert frame.size.height == 28.0
+}
+
+test "top frame respects display origin" {
+    let screen = Rect { origin: Point { x: 20.0, y: 30.0 }, size: Size { width: 1200.0, height: 800.0 } }
+    let frame = top_frame(screen, BAR_HEIGHT)
+    assert frame.origin.x == 20.0
+    assert frame.origin.y == 802.0
+}
+
+test "rejects AppKit access from a non-main thread" {
+    let result = try { require_main_thread(false)? }
+    assert result.is_err()
+}
+
+test "rejects nil Objective-C handles" {
+    let rejected = try { require_handle(0, .MissingScreen)? }
+    assert rejected.is_err()
+    require_handle(1, .MissingScreen)?
+}

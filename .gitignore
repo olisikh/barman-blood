@@ -1,0 +1,5 @@
+# Local development copy of the Nix-provided Lua library.
+/lib/
+/result
+/result-*
+/barman-blood
