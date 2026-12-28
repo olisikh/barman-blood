@@ -171,6 +171,105 @@ test "init receives merged settings and context and mutates items" {
     }
 }
 
+/// Live plugin Lua state retaining initialized callbacks for events.
+pub linear struct Runtime {
+    pub id: str
+    pub items: Vec<barman_blood.content_model.Item>
+    priv plugin: barman_blood.LuaPlugin
+}
+
+/// Load and initialize a plugin, keeping its Lua state for event callbacks.
+pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Runtime, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+    let (resolved, manifest) = match barman_blood.plugin_manifest.load(package_dir) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
+    }
+    let merged = barman_blood.plugin_manifest.merge_settings(manifest.defaults.clone(), settings.clone())
+    let config_literal = lua_literal(merged)?
+    let root = cache_root()?
+    let _ = barman_blood.launchd_install.ensure_owned_directory(root.clone())?
+    let cache_dir = std.path.join(root, manifest.id.clone())
+    let _ = barman_blood.launchd_install.ensure_owned_directory(cache_dir.clone())?
+    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=function() return 0.0 end}"
+    let entry = std.path.join(resolved, manifest.entrypoint.clone())
+    let source = std.sys.Fs.read_text(entry) catch { _ => return .Err("cannot read plugin entrypoint for `${manifest.id}`") }
+    let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
+    let init_status = match barman_blood.lua_plugin_init(mut plugin, config_literal, context_literal) {
+        .Ok(status) => status,
+        .Err(_) => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` failed to initialize") },
+    }
+    if init_status != 0 {
+        barman_blood.lua_plugin_close(move plugin)
+        return .Err("plugin `${manifest.id}` failed to initialize")
+    }
+    if check_callback_field(mut plugin, "on_event") is .Err(e) {
+        barman_blood.lua_plugin_close(move plugin)
+        return .Err(e)
+    }
+    if check_callback_field(mut plugin, "shutdown") is .Err(e) {
+        barman_blood.lua_plugin_close(move plugin)
+        return .Err(e)
+    }
+    let raw_items = try { barman_blood.lua_plugin_read_field(mut plugin, "items")? } catch { _ => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` items are invalid") } }
+    let raw_items = match raw_items {
+        .Some(value) => value,
+        .None => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` did not export items") },
+    }
+    let converted = match barman_blood.to_toml(move raw_items) {
+        .Ok(value) => value,
+        .Err(e) => { barman_blood.lua_plugin_close(move plugin); return .Err(e) },
+    }
+    let items = match barman_blood.content_model.parse_item_declarations(converted) {
+        .Ok(value) => value,
+        .Err(e) => { barman_blood.lua_plugin_close(move plugin); return .Err(e) },
+    }
+    if validate_handlers(mut plugin, items.view_of()) is .Err(e) {
+        barman_blood.lua_plugin_close(move plugin)
+        return .Err(e)
+    }
+    .Ok(Runtime { id: manifest.id, items, plugin })
+}
+
+pub fn runtime_event(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Option<barman_blood.LuaValue>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+    let keys: Vec<str> = []
+    match item {
+        .Some(id) => {
+            keys.push("handlers")
+            keys.push(id.clone())
+            keys.push(kind.clone())
+        },
+        .None => keys.push("on_event"),
+    }
+    match barman_blood.lua_plugin_call_event(mut runtime.plugin, keys.view_of(), arg_literal) {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err("plugin `${runtime.id}` event failed"),
+    }
+}
+
+pub fn runtime_close(move runtime: Runtime) needs { barman_blood.Lua54 } {
+    let Runtime { id: _, items: _, plugin } = move runtime
+    barman_blood.lua_plugin_close(move plugin)
+}
+
+test "runtime dispatches on_event and item handlers with decoded updates" {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } {
+        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+            let temp = std.r#test.TempDir.with_prefix("barman-plugin-events")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?
+            std.sys.write_text("${temp.path()}/init.lua", "return {items={{id='time',content={type='text',text='x'}}}, on_event=function(ev) return {{id='time',text=ev.type}} end, handlers={time={click=function(ev) return {{id='time',text=ev.action}} end}}}")?
+            let runtime = match load_runtime(temp.path(), .None) { .Ok(value) => value, .Err(_) => { assert false; return } }
+            defer runtime_close(move runtime)
+            let global = match runtime_event(mut runtime, "tick", .None, "{type='tick'}") { .Ok(value) => value, .Err(_) => { assert false; return } }
+            assert global is .Some(.Table { .. })
+            let item = match runtime_event(mut runtime, "click", .Some("time"), "{type='click',action='open'}") { .Ok(value) => value, .Err(_) => { assert false; return } }
+            assert item is .Some(.Table { .. })
+            let none = match runtime_event(mut runtime, "click", .Some("time"), "{type='click',action='open'}") { .Ok(value) => value, .Err(_) => { assert false; return } }
+            assert none is .Some(.Table { .. })
+        }
+    }
+}
+
 test "loads a plugin declaration with items and validates handlers" {
         provide { std.sys.Host, std.os.Libc, std.Unsafe } {
         provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
