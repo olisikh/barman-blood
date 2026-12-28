@@ -81,6 +81,25 @@ pub fn resolve_package(config_path: str, source: str) -> Result<str, str> needs 
     }
 }
 
+test "locked checkout resolves verified git plugin path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("barman-git-locked")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = temp.join("config.toml")?
+        std.sys.write_text(config.clone(), "")?
+        let paths = barman_blood.package_sources.paths_for_config(config.clone()) catch { _ => { assert false; return } }
+        let rev = "0123456789abcdef0123456789abcdef01234567"
+        let root = barman_blood.package_sources.checkout_path(paths.cache.clone(), "git:github.com/owner/repo", rev)
+        std.os.mkdir_all(std.path.join(root.clone(), ".git"))?
+        std.os.mkdir_all(std.path.join(root.clone(), "plugin"))?
+        std.sys.write_text(std.path.join(root.clone(), ".git/HEAD"), rev)?
+        std.sys.write_text(paths.lock.clone(), "version = 1\n[packages.\"git:github.com/owner/repo\"]\nrevision = \"${rev}\"\n")?
+        let resolved = resolve_readonly(config, "github:owner/repo/plugin")
+        let expected = std.path.resolve(std.path.join(root, "plugin")) catch { _ => "" }
+        assert resolved == .Ok(expected)
+    }
+}
+
 test "missing git lock pin is reported" {
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("barman-git")?
