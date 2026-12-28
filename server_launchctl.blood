@@ -7,8 +7,12 @@ pub struct LaunchctlResult {
 }
 
 /// Run `/bin/launchctl` with captured output. Nonzero exits are data, not errors.
-pub fn execute(args: [str]) -> Result<LaunchctlResult, str> needs { std.sys.Process } {
-    let command = std.sys.command("/bin/launchctl")
+pub fn execute(args: [str]) -> Result<LaunchctlResult, str> needs { std.sys.Env, std.sys.Process } {
+    let program = match std.sys.Env.var("BARMAN_LAUNCHCTL") {
+        .Some(value) => if value.trim().is_empty() { "/bin/launchctl" } else { value.clone() },
+        .None => "/bin/launchctl",
+    }
+    let command = std.sys.command(program)
     for arg in args { command.args.push(arg.clone()) }
     let output = std.sys.Process.run(command) catch {
         std.sys.Nonzero { output } => {
@@ -20,7 +24,8 @@ pub fn execute(args: [str]) -> Result<LaunchctlResult, str> needs { std.sys.Proc
 }
 
 test "captures launchctl stdout and nonzero exit as data" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.Host } {
+      provide { std.sys.SystemProcess } {
         match execute(["version"]) {
             .Ok(result) => assert result.success,
             .Err(_) => assert false,
@@ -29,5 +34,6 @@ test "captures launchctl stdout and nonzero exit as data" {
             .Ok(result) => assert !result.success,
             .Err(_) => assert false,
         }
+      }
     }
 }

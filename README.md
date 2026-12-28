@@ -28,3 +28,4 @@ blood build barman_blood.main -o ./barman-blood
 ```
 
 The upstream Blood compiler release archive, TOML package source, and nixpkgs input are pinned. A first local Blood package fetch may require network access; the Nix build stages the pinned TOML source and builds offline. `blood lint` currently reports unwired exports for components awaiting integration.
+Server lifecycle commands use `/bin/launchctl` and honor a `BARMAN_LAUNCHCTL` executable override for testing or custom launch environments.

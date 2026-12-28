@@ -42,7 +42,7 @@ fn launch_installed(path: str) -> Result<bool, str> needs { std.sys.Fs, std.os.L
     .Ok(true)
 }
 
-fn launch_status(installed: bool) -> Result<barman_blood.server_status.LaunchAgentStatus, str> needs { std.os.Libc, std.sys.Process } {
+fn launch_status(installed: bool) -> Result<barman_blood.server_status.LaunchAgentStatus, str> needs { std.sys.Env, std.os.Libc, std.sys.Process } {
     let euid = std.os.current_euid() ?? { return .Err("current user unavailable") }
     let target = "gui/${euid}/com.barman.agent"
     let raw = barman_blood.server_launchctl.execute(["print", target])?
@@ -94,7 +94,7 @@ fn wait_host_stopped() -> Result<(), str> needs { std.sys.Env, std.os.Libc, std.
     }
 }
 
-fn launchctl_checked(args: [str]) -> Result<(), str> needs { std.sys.Process } {
+fn launchctl_checked(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
     let raw = barman_blood.server_launchctl.execute(args)?
     if raw.success { return .Ok(()) }
     let detail = if !raw.stderr.trim().is_empty() { raw.stderr.trim().clone() } else if !raw.stdout.trim().is_empty() { raw.stdout.trim().clone() } else { "no diagnostic output" }
