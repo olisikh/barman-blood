@@ -51,6 +51,7 @@ extern service ObjC {
     fn send_color(receiver: u64, selector: u64, red: f64, green: f64, blue: f64, alpha: f64) -> u64 = "objc_msgSend"
     fn send_next_event(receiver: u64, selector: u64, mask: u64, date: u64, mode: u64, dequeue: i8) -> u64 = "objc_msgSend"
     fn send_symbol(receiver: u64, selector: u64, name: u64, description: u64) -> u64 = "objc_msgSend"
+    fn send_id_arg(receiver: u64, selector: u64, value: u64) -> u64 = "objc_msgSend"
     fn main_thread() -> i32 = "pthread_main_np"
 }
 
@@ -203,10 +204,12 @@ pub fn add_symbol(window: u64, name: str, tint: str, size: f64, x: f64, y: f64) 
 pub fn add_image(window: u64, source: str, width: f64, height: f64, tint: str, template: bool, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } {
     if ObjC.main_thread() == 0 { return 0 }
     let c_path = std.ffi.CStr.from_str(source) catch { _ => return 0 }
+    let ns_string_class = ObjC.get_class(c"NSString")
+    let ns_path = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c_path)
     let image_class = ObjC.get_class(c"NSImage")
     let allocated_image = ObjC.send_id(image_class, ObjC.selector(c"alloc"))
     if allocated_image == 0 { return 0 }
-    let image = ObjC.send_cstr_id(allocated_image, ObjC.selector(c"initWithContentsOfFile:"), c_path)
+    let image = ObjC.send_id_arg(allocated_image, ObjC.selector(c"initWithContentsOfFile:"), ns_path)
     if image == 0 { return 0 }
     let view_class = ObjC.get_class(c"NSImageView")
     let allocated = ObjC.send_id(view_class, ObjC.selector(c"alloc"))
