@@ -44,7 +44,7 @@ pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.
         plugins: plugins,
         diagnostics: [],
     }
-    barman_blood.daemon_runtime.serve_at(socket, status)
+    barman_blood.daemon_runtime.serve_at_with_appkit(socket, status)
 }
 
 test "rejects unknown host arguments" {

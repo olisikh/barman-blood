@@ -70,6 +70,45 @@ pub fn serve_at(socket_path: str, snapshot: Snapshot) -> Result<(), str> needs {
     }
 }
 
+/// Serve while draining AppKit events on the main thread between polls.
+pub fn serve_at_with_appkit(socket_path: str, snapshot: Snapshot) -> Result<(), str> needs { std.os.Libc, RuntimeSys, barman_blood.appkit_bar.ObjC, std.Unsafe } {
+    let dir = std.path.parent(socket_path) catch { NotFound { .. } => return .Err("socket path has no parent") }
+    let slot = barman_blood.try_acquire_at(dir) catch { e => return .Err("cannot acquire host slot: ${e}") }
+    let .Some(slot) = slot else { return .Err("Barman host is already running") }
+    defer {
+        let _ = barman_blood.release(move slot) catch { e => { let _ = e } }
+    }
+    prepare_socket(socket_path)?
+    let listener = std.os.unix_listen(socket_path, 16) catch { e => return .Err("cannot listen on host socket: ${e}") }
+    defer {
+        std.os.close_quiet(move listener)
+        std.os.unlink_quiet(socket_path)
+    }
+    std.os.fchmod(std.os.Fd.borrow(listener).raw_fd(), 0o600) catch {
+        e => if e.code != 22 { return .Err("cannot secure host socket: ${e}") },
+    }
+    loop {
+        barman_blood.appkit_bar.pump_events()
+        let batch = std.os.poll_batch_fd(std.os.Fd.borrow(listener), POLLIN)
+        let ready = RuntimeSys.poll(mut batch, std.ffi.CNfds.from_u64(1), 50) catch {
+            std.os.Errno { code } if code == 4 => continue
+            e => return .Err("host socket poll failed: ${e}")
+        }
+        if ready == 0 { continue }
+        let client = std.os.unix_accept(listener) catch {
+            std.os.Errno { code } if code == 4 => continue
+            e => return .Err("host socket accept failed: ${e}")
+        }
+        let result = serve_client(std.os.Fd.borrow(client).raw_fd(), snapshot)
+        std.os.close_quiet(move client)
+        match result {
+            .Ok(.Quit) => return .Ok(()),
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
 /// Process exactly one request from an already accepted stream. It never waits
 /// for another client; malformed requests receive a protocol error response.
 pub fn serve_client(fd: i32, snapshot: Snapshot) -> Result<ServeResult, str> needs { std.os.Libc, RuntimeSys } {

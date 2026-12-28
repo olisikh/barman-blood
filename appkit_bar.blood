@@ -49,6 +49,7 @@ extern service ObjC {
     fn send_cstr_id(receiver: u64, selector: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
     fn send_f64_id(receiver: u64, selector: u64, value: f64) -> u64 = "objc_msgSend"
     fn send_color(receiver: u64, selector: u64, red: f64, green: f64, blue: f64, alpha: f64) -> u64 = "objc_msgSend"
+    fn send_next_event(receiver: u64, selector: u64, mask: u64, date: u64, mode: u64, dequeue: i8) -> u64 = "objc_msgSend"
     fn main_thread() -> i32 = "pthread_main_np"
 }
 
@@ -173,6 +174,26 @@ pub fn add_label(window: u64, text: str, foreground: str, font_size: f64, x: f64
     let content = ObjC.send_id(window, ObjC.selector(c"contentView"))
     ObjC.send_void_id(content, ObjC.selector(c"addSubview:"), label)
     label
+}
+
+/// Drain pending AppKit events without blocking. Call only on the main thread.
+pub fn pump_events() needs { ObjC, std.Unsafe } {
+    if ObjC.main_thread() == 0 { return }
+    let app_class = ObjC.get_class(c"NSApplication")
+    if app_class == 0 { return }
+    let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
+    if app == 0 { return }
+    let date_class = ObjC.get_class(c"NSDate")
+    let date = ObjC.send_id(date_class, ObjC.selector(c"distantPast"))
+    let mode_symbol = ObjC.lookup_symbol(std.u64.MAX - 1, c"NSDefaultRunLoopMode")
+    let mode = if mode_symbol != 0 { std.ffi.Ptr<u64>.from_raw(mode_symbol).read() } else { 0u64 }
+    let selector = ObjC.selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:")
+    let send_selector = ObjC.selector(c"sendEvent:")
+    for _ in 0..32 {
+        let event = ObjC.send_next_event(app, selector, std.u64.MAX, date, mode, 1)
+        if event == 0 { break }
+        ObjC.send_void_id(app, send_selector, event)
+    }
 }
 
 pub fn window_frame(window: u64) -> Rect needs { ObjC, std.Unsafe } {
