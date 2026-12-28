@@ -123,7 +123,7 @@ fn update_command_impl(opts: UpdateArgs) -> Result<str, str> needs { std.sys.Env
     }
     let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
     let user_text = match snap.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user_text, snap.defaults.clone())?
+    let layered = barman_blood.config_layers.parse_at(user_text, snap.defaults.clone(), config_path.clone())?
     barman_blood.core_config.validate_value(layered.value.clone())?
     let specs = parse_specs(layered.value.clone())?
     let effective = barman_blood.package_spec.effective_packages(specs.view_of())

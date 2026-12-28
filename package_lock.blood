@@ -59,8 +59,9 @@ fn missing_revision_error(text: str, entry_key: str) -> str {
 pub fn parse(text: str) -> Result<LockFile, str> {
     let root = toml.parse(text) catch {
         e => {
-            let message = barman_blood.plugin_manifest.toml_parse_message(e.msg.clone(), text, e.line)
-            return .Err("parse lockfile: ${barman_blood.plugin_manifest.render_toml_error(text, e.line, e.col, 1, message)}")
+            let (line, col) = barman_blood.plugin_manifest.toml_error_location(text, e.line, e.col, e.msg.clone())
+            let message = barman_blood.plugin_manifest.toml_parse_message(e.msg.clone(), text, line)
+            return .Err("parse lockfile: ${barman_blood.plugin_manifest.render_toml_error(text, line, col, 1, message)}")
         },
     }
     let .Table(_) = root else { return .Err("parse lockfile: expected a table") }

@@ -27,7 +27,7 @@ pub fn validate_value(root: toml.Value) -> Result<(), str> {
         } else if key == "bar" {
             if barman_blood.config_parse.parse_value(.Some(value)) is .Err(e) { return .Err(e) }
         } else {
-            return .Err("unknown field `${key}`")
+            return .Err(barman_blood.layered_error.format_root(barman_blood.layered_error.unknown_field(key, ["packages", "plugins", "layout", "theme", "items", "bar"])))
         }
     }
 
@@ -39,59 +39,60 @@ fn is_table(value: toml.Value) -> bool {
 }
 
 fn validate_packages(value: toml.Value) -> Result<(), str> {
-    let .Array(packages) = value else { return .Err("packages must be an array") }
+    let .Array(packages) = value else { return .Err(barman_blood.layered_error.format("packages", barman_blood.layered_error.invalid_type(value, "a sequence"))) }
     for package in packages {
         match package {
             .Str(_) => (),
             .Table(fields) => {
-                let mut_source = false
-                let mut_plugins = false
+                let source_done = false
+                let plugins_done = false
                 let source: Option<str> = .None
                 let selected: Vec<str> = []
                 for field in fields {
                     if field.key == "source" {
-                        if mut_source { return .Err("duplicate field `source`") }
-                        mut_source = true
-                        let .Str(value) = field.value else { return .Err("package.source must be a string") }
+                        if source_done { return .Err(barman_blood.layered_error.format("packages", "unknown field `source` in package")) }
+                        source_done = true
+                        let .Str(value) = field.value.clone() else { return .Err(barman_blood.layered_error.format("packages.source", barman_blood.layered_error.invalid_type(field.value.clone(), "a string"))) }
                         source = .Some(value.clone())
                     } else if field.key == "plugins" {
-                        if mut_plugins { return .Err("duplicate field `plugins`") }
-                        mut_plugins = true
-                        let .Array(plugins) = field.value else { return .Err("package.plugins must be an array") }
+                        if plugins_done { return .Err(barman_blood.layered_error.format("packages", "unknown field `plugins` in package")) }
+                        plugins_done = true
+                        let .Array(plugins) = field.value.clone() else { return .Err(barman_blood.layered_error.format("packages.plugins", barman_blood.layered_error.invalid_type(field.value.clone(), "a sequence"))) }
                         for plugin in plugins {
-                            let .Str(value) = plugin else { return .Err("package.plugins entries must be strings") }
+                            let .Str(value) = plugin else { return .Err(barman_blood.layered_error.format("packages.plugins", barman_blood.layered_error.invalid_type(plugin, "a string"))) }
                             selected.push(value.clone())
                         }
                     } else {
-                        return .Err("unknown field `${field.key}` in package")
+                        return .Err(barman_blood.layered_error.format("packages", barman_blood.layered_error.unknown_field(field.key.clone(), ["source", "plugins"])))
                     }
                 }
-                if !mut_source { return .Err("missing field `source` in package") }
-                if !mut_plugins { return .Err("missing field `plugins` in package") }
-                let .Some(source_text) = source else { return .Err("missing field `source` in package") }
+                if !source_done { return .Err(barman_blood.layered_error.format("packages", "missing field `source`")) }
+                if !plugins_done { return .Err(barman_blood.layered_error.format("packages", "missing field `plugins`")) }
+                let .Some(source_text) = source else { return .Err(barman_blood.layered_error.format("packages", "missing field `source`")) }
                 let _ = barman_blood.package_spec.validate_collection(source_text, selected.view_of()) catch {
-                    barman_blood.package_spec.PackageSpecError.EmptySource => return .Err("collection package source must not be empty"),
-                    barman_blood.package_spec.PackageSpecError.EmptySelection => return .Err("collection package must select at least one plugin"),
-                    barman_blood.package_spec.PackageSpecError.InvalidPluginId(id) => return .Err("collection package has invalid plugin ID `${id}`"),
-                    barman_blood.package_spec.PackageSpecError.DuplicatePluginId(id) => return .Err("collection package selects plugin `${id}` more than once"),
+                    barman_blood.package_spec.PackageSpecError.EmptySource => return .Err(barman_blood.layered_error.format("packages", "collection package source must not be empty")),
+                    barman_blood.package_spec.PackageSpecError.EmptySelection => return .Err(barman_blood.layered_error.format("packages", "collection package `${source_text}` must select at least one plugin")),
+                    barman_blood.package_spec.PackageSpecError.InvalidPluginId(id) => return .Err(barman_blood.layered_error.format("packages", "collection package `${source_text}` has invalid plugin ID `${id}`")),
+                    barman_blood.package_spec.PackageSpecError.DuplicatePluginId(id) => return .Err(barman_blood.layered_error.format("packages", "collection package `${source_text}` selects plugin `${id}` more than once")),
                 }
             },
-            _ => return .Err("package must be a string or table"),
+            _ => return .Err(barman_blood.layered_error.format("packages", barman_blood.layered_error.invalid_type(package, "a package source string or a table with source and plugins"))),
         }
     }
     .Ok(())
 }
 
 fn validate_layout(value: toml.Value) -> Result<(), str> {
-    let .Table(fields) = value else { return .Err("layout must be a TOML table") }
+    let .Table(fields) = value else { return .Err(barman_blood.layered_error.format("layout", barman_blood.layered_error.invalid_type(value, "a map"))) }
     for field in fields {
         if field.key == "left" || field.key == "center" || field.key == "right" {
-            let .Array(items) = field.value else { return .Err("layout.${field.key} must be an array") }
+            let key = field.key.clone()
+            let .Array(items) = field.value.clone() else { return .Err(barman_blood.layered_error.format("layout.${key}", barman_blood.layered_error.invalid_type(field.value.clone(), "a sequence"))) }
             for item in items {
-                if item is .Str(_) {} else { return .Err("layout.${field.key} entries must be strings") }
+                if item is .Str(_) {} else { return .Err(barman_blood.layered_error.format("layout.${key}", barman_blood.layered_error.invalid_type(item, "a string"))) }
             }
         } else {
-            return .Err("unknown field `layout.${field.key}`")
+            return .Err(barman_blood.layered_error.format("layout", barman_blood.layered_error.unknown_field(field.key.clone(), ["left", "center", "right"])))
         }
     }
     .Ok(())

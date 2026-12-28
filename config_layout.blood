@@ -26,7 +26,7 @@ pub fn show(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, st
     let raw = barman_blood.config_argument(args)?
     let snapshot = barman_blood.config_snapshot.snapshot_layered(raw)?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
+    let layered = barman_blood.config_layers.parse_at(user, snapshot.defaults, raw.clone())?
     barman_blood.core_config.validate_value(layered.value.clone())?
     let left = match layered.value.get("layout") {
         .Some(value) => layout_entries(value.clone(), "left")?,

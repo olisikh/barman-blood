@@ -120,7 +120,7 @@ fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, st
     }
     let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
     let user_text = match snap.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user_text.clone(), snap.defaults.clone())?
+    let layered = barman_blood.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
     barman_blood.core_config.validate_value(layered.value.clone())?
     let (left, center, right) = arrays(layered.value)?
     let sections = [left, center, right]
@@ -150,7 +150,7 @@ fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, st
     let edited = try { toml.set_value(user_text.clone(), "layout.left", raw_array(mut_left))? } catch { _ => return .Err("update layout.left failed") }
     let edited = try { toml.set_value(edited, "layout.center", raw_array(mut_center))? } catch { _ => return .Err("update layout.center failed") }
     let edited = try { toml.set_value(edited, "layout.right", raw_array(mut_right))? } catch { _ => return .Err("update layout.right failed") }
-    let _ = barman_blood.config_layers.parse(edited.clone(), snap.defaults)?
+    let _ = barman_blood.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
     let mode = if snap.user is .Some(_) {
         let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }
         0o777 & std.sys.stat_mode(stat).to_u32()

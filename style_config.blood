@@ -89,10 +89,21 @@ fn icon_style(value: toml.Value, path: str) -> Result<(), str> {
 }
 
 fn font(value: toml.Value, path: str) -> Result<(), str> {
+    let invalid = barman_blood.layered_error.format(path, "data did not match any variant of untagged enum FontSpec")
     if value is .Str(_) { return .Ok(()) }
-    if fields(value.clone(), path, ["family", "name", "size", "weight"]) is .Err(e) { return .Err(e) }
-    for key in ["family", "name", "weight"] { if value.get(key) is .Some(v) { if (string(v, "${path}.${key}")) is .Err(e) { return .Err(e) } } }
-    if value.get("size") is .Some(v) { if (uint(v, "${path}.size")) is .Err(e) { return .Err(e) } }
+    let .Table(entries) = value else { return .Err(invalid) }
+    for entry in entries {
+        if entry.key == "family" || entry.key == "name" || entry.key == "weight" {
+            if !(entry.value is .Str(_)) { return .Err(invalid) }
+        } else if entry.key == "size" {
+            match entry.value {
+                .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => (),
+                _ => return .Err(invalid),
+            }
+        } else {
+            return .Err(invalid)
+        }
+    }
     .Ok(())
 }
 
@@ -100,7 +111,7 @@ fn border(value: toml.Value, path: str) -> Result<(), str> {
     if fields(value.clone(), path, ["color", "width"]) is .Err(e) { return .Err(e) }
     if value.get("color") is .Some(v) {
         if (string(v, "${path}.color")) is .Err(e) { return .Err(e) }
-    } else { return .Err("${path}.color is required") }
+    } else { return .Err(barman_blood.layered_error.format(path, "missing field `color`")) }
     if value.get("width") is .Some(v) { if (uint(v, "${path}.width")) is .Err(e) { return .Err(e) } }
     .Ok(())
 }
@@ -113,22 +124,23 @@ fn insets(value: toml.Value, path: str) -> Result<(), str> {
 }
 
 fn fields(value: toml.Value, path: str, allowed: [str]) -> Result<(), str> {
-    let .Table(entries) = value else { return .Err("${path} must be a table") }
+    let .Table(entries) = value else { return .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(value, "a map"))) }
     for entry in entries {
-        if !has(allowed, entry.key) { return .Err("unknown field `${entry.key}` in ${path}") }
+        if !has(allowed, entry.key) {
+            return .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.unknown_field(entry.key.clone(), allowed)))
+        }
     }
     .Ok(())
 }
 
 fn string(value: toml.Value, path: str) -> Result<(), str> {
-    if value is .Str(_) { .Ok(()) } else { .Err("${path} must be a string") }
+    if value is .Str(_) { .Ok(()) } else { .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(value, "a string"))) }
 }
 
 fn uint(value: toml.Value, path: str) -> Result<(), str> {
     match value {
         .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => .Ok(()),
-        .Int(_) => .Err("${path} must be an unsigned 32-bit integer"),
-        _ => .Err("${path} must be an integer"),
+        other => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_u32(other))),
     }
 }
 
@@ -139,9 +151,9 @@ fn has(values: [str], needle: str) -> bool {
 
 fn enum_value(value: toml.Value, path: str, values: [str]) -> Result<(), str> {
     match value {
-        .Str(s) if has(values, s) => .Ok(()),
-        .Str(_) => .Err("${path} has an invalid variant"),
-        _ => .Err("${path} must be a string"),
+        .Str(s) if has(values.clone(), s) => .Ok(()),
+        .Str(s) => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.unknown_variant(s, barman_blood.layered_error.expected_list(values)))),
+        other => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(other, "a string"))),
     }
 }
 

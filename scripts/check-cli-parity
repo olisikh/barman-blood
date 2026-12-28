@@ -263,3 +263,19 @@ check_lock 'version=1
 packages={a={revision=5}}
 '
 check server install --config "$work/missing-serve.toml" --plist "$work/serve.plist"
+printf 'broken = [\n' > "$work/syntax.toml"
+printf 'packages=[]\nbogus=1\n' > "$work/schema-root.toml"
+printf 'packages=[]\n[bar]\nbogus=1\n' > "$work/schema-bar.toml"
+printf 'packages=[]\n[layout]\nmiddle=[]\n' > "$work/schema-layout.toml"
+printf 'packages=[]\n[theme]\nbogus=1\n' > "$work/schema-theme.toml"
+printf 'packages=[]\n[items.foo]\nstyle={bogus=1}\n' > "$work/schema-item.toml"
+printf 'packages=[]\n[theme.font]\nbogus=1\n' > "$work/schema-font.toml"
+printf 'packages="one"\n' > "$work/schema-packages.toml"
+printf 'packages=[{source="x",plugins=[]}]\n' > "$work/schema-collection.toml"
+printf 'packages=[]\n[bar]\nheight="x"\n' > "$work/schema-bar-type.toml"
+printf 'packages=[]\n[items.x.style]\nalign="bogus"\n' > "$work/schema-align.toml"
+printf 'packages=[]\n[theme.border]\nwidth=1\n' > "$work/schema-border.toml"
+for name in syntax schema-root schema-bar schema-layout schema-theme schema-item schema-font schema-packages schema-collection schema-bar-type schema-align schema-border; do
+  check config check --config "$work/$name.toml"
+done
+check config view --config "$work/schema-root.toml" --effective

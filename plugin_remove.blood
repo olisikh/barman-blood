@@ -81,7 +81,7 @@ fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env
     }
     let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
     let user_text = match snap.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user_text.clone(), snap.defaults.clone())?
+    let layered = barman_blood.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
     barman_blood.core_config.validate_value(layered.value.clone())?
     let report = barman_blood.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
     let index: Option<u64> = .None

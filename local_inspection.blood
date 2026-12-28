@@ -158,7 +158,7 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
             all_items.insert(qualified, item.clone())
         }
     }
-    if value.get("plugins") is .Some(raw_plugins) {
+    if !unknown_manifest_failure && value.get("plugins") is .Some(raw_plugins) {
         let .Table(entries) = raw_plugins else { return .Err("plugins must be a TOML table") }
         for entry in entries {
             if !seen_packages.contains(entry.key) {

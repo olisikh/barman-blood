@@ -1,0 +1,57 @@
+namespace barman_blood.layered_error
+
+/// Format a layered-configuration diagnostic the same way serde's
+/// deny_unknown_fields / type errors are wrapped by the reference CLI.
+pub fn format(path: str, message: str) -> str {
+    "invalid layered configuration: ${message}\nin `${path}`\n"
+}
+
+pub fn format_root(message: str) -> str {
+    "invalid layered configuration: ${message}\n"
+}
+
+pub fn describe_type(value: toml.Value) -> str {
+    match value {
+        .Str(v) => "string \"${v}\"",
+        .Int(v) => "integer `${v}`",
+        .Float(v) => "floating point `${v}`",
+        .Bool(v) => "boolean `${v}`",
+        .DateTime { .. } => "datetime",
+        .Array { .. } => "sequence",
+        .Table { .. } => "map",
+    }
+}
+
+pub fn invalid_type(value: toml.Value, expected: str) -> str {
+    "invalid type: ${describe_type(value)}, expected ${expected}"
+}
+
+pub fn invalid_u32(value: toml.Value) -> str {
+    match value {
+        .Int(n) => "invalid value: integer `${n}`, expected u32",
+        other => invalid_type(other, "u32"),
+    }
+}
+
+pub fn unknown_variant(value: str, expected: str) -> str {
+    "unknown variant `${value}`, expected ${expected}"
+}
+
+pub fn expected_list(allowed: [str]) -> str {
+    if allowed.len() == 1 { return "`${allowed[0]}`" }
+    if allowed.len() == 2 { return "`${allowed[0]}` or `${allowed[1]}`" }
+    let out = "one of "
+    for i in 0..allowed.len() {
+        if i > 0 { out.push(", ") }
+        out.push("`${allowed[i]}`")
+    }
+    out
+}
+
+pub fn expected_fields(allowed: [str]) -> str {
+    "expected ${expected_list(allowed)}"
+}
+
+pub fn unknown_field(key: str, allowed: [str]) -> str {
+    "unknown field `${key}`, ${expected_fields(allowed)}"
+}

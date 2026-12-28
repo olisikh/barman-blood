@@ -120,7 +120,32 @@ pub fn toml_parse_message(message: str, text: str, line: u64) -> str {
         "duplicate key `${key}` in document root".clone()
     } else if message == "expected '=' after a key" {
         "expected `.`, `=`".clone()
+    } else if message == "unterminated array" {
+        "invalid array\nexpected `]`".clone()
+    } else if message == "unterminated inline table" {
+        "invalid inline table\nexpected `}`".clone()
+    } else if message == "expected ']' to close the table header" {
+        "invalid table header\nexpected `.`, `]`".clone()
+    } else if message == "expected a newline after the statement" {
+        "expected newline, `#`".clone()
+    } else if message == "invalid escape in a string" {
+        "invalid escape sequence\nexpected `b`, `f`, `n`, `r`, `t`, `u`, `U`, `\\`, `\"`".clone()
     } else { message.clone() }
+}
+
+/// Adjust EOF-token parser locations to the end of the last meaningful line,
+/// matching the Rust toml crate's spans.
+pub fn toml_error_location(text: str, line: u64, col: u64, message: str) -> (u64, u64) {
+    if (message == "unterminated array" || message == "unterminated inline table") && line > 1 {
+        let lines = text.split("\n")
+        let previous_line = line - 1
+        if previous_line >= 1 && previous_line <= lines.len() {
+            let previous = lines[previous_line - 1]
+            let offset: u64 = if message == "unterminated array" { 2 } else { 1 }
+            return (previous_line, previous.len() + offset)
+        }
+    }
+    (line, col)
 }
 
 pub fn render_toml_error(text: str, line_no: u64, col: u64, caret: u64, message: str) -> str {
@@ -257,8 +282,7 @@ fn parse_u32(text: str, value: toml.Value, field: str) -> Result<u32, str> {
 pub fn parse(text: str) -> Result<Manifest, str> {
     let value = toml.parse(text) catch {
         e => {
-            let line = e.line
-            let col = e.col
+            let (line, col) = toml_error_location(text, e.line, e.col, e.msg.clone())
             let message = toml_parse_message(e.msg.clone(), text, line)
             return .Err(render_toml_error(text, line, col, 1, message))
         },

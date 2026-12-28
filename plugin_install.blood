@@ -133,7 +133,7 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
     }
     let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
     let user_text = match snap.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user_text.clone(), snap.defaults.clone())?
+    let layered = barman_blood.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
     barman_blood.core_config.validate_value(layered.value.clone())?
     // Parse existing package specs and reject duplicate declarations.
     let specs: Vec<barman_blood.package_spec.PackageSpec> = []
@@ -335,7 +335,7 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
     let edited = try { toml.set_value(edited, "layout.left", raw_array(left))? } catch { _ => return .Err("update layout.left failed") }
     let edited = try { toml.set_value(edited, "layout.center", raw_array(center))? } catch { _ => return .Err("update layout.center failed") }
     let edited = try { toml.set_value(edited, "layout.right", raw_array(right))? } catch { _ => return .Err("update layout.right failed") }
-    let new_layers = barman_blood.config_layers.parse(edited.clone(), snap.defaults)?
+    let new_layers = barman_blood.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
     if git_prepared is .None {
         let _ = barman_blood.local_inspection.inspect_config(config_path.clone(), new_layers.value)?
     }

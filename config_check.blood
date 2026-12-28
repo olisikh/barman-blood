@@ -47,7 +47,7 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
     let raw = barman_blood.config_argument(args)?
     let snapshot = barman_blood.config_snapshot.snapshot_layered(raw)?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
+    let layered = barman_blood.config_layers.parse_at(user, snapshot.defaults, raw.clone())?
     barman_blood.core_config.validate_value(layered.value.clone())?
     if has_empty_runtime(layered.value.clone())? {
         return .Ok("configuration OK: 0 package(s), 0 visible item(s)\n")

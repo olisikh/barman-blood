@@ -62,12 +62,28 @@ fn only_keys(defaults: Vec<str>, user: Vec<str>) -> Vec<str> {
     only
 }
 
-/// Parse and layer TOML, recording top-level plugin/item names supplied only by defaults.
-pub fn parse(user_text: str, defaults_text: Option<str>) -> Result<Layered, str> {
-    let user = toml.parse(user_text) catch { e => return .Err("invalid user TOML: ${std.text.show(e)}") }
+/// Parse and layer TOML with configuration path context for parse diagnostics.
+pub fn parse_at(user_text: str, defaults_text: Option<str>, config_path: str) -> Result<Layered, str> {
+    let user = toml.parse(user_text) catch {
+        e => {
+            let (line, col) = barman_blood.plugin_manifest.toml_error_location(user_text, e.line, e.col, e.msg.clone())
+            let message = barman_blood.plugin_manifest.toml_parse_message(e.msg.clone(), user_text, line)
+            return .Err("invalid TOML in ${config_path}: ${barman_blood.plugin_manifest.render_toml_error(user_text, line, col, 1, message)}")
+        },
+    }
     if user is .Table(_) {} else { return .Err("user TOML must contain a table") }
     if defaults_text is .Some(text) {
-        let defaults = toml.parse(text) catch { e => return .Err("invalid default TOML: ${std.text.show(e)}") }
+        let defaults_path = if config_path.is_empty() { "default.toml".clone() } else {
+            let parent = std.path.parent(config_path) catch { NotFound => ".".clone() }
+            std.path.join(parent, "default.toml")
+        }
+        let defaults = toml.parse(text) catch {
+            e => {
+                let (line, col) = barman_blood.plugin_manifest.toml_error_location(text, e.line, e.col, e.msg.clone())
+                let message = barman_blood.plugin_manifest.toml_parse_message(e.msg.clone(), text, line)
+                return .Err("invalid TOML in ${defaults_path}: ${barman_blood.plugin_manifest.render_toml_error(text, line, col, 1, message)}")
+            },
+        }
         if defaults is .Table(_) {} else { return .Err("default TOML must contain a table") }
         let plugins = only_keys(table_keys(defaults, "plugins"), table_keys(user, "plugins"))
         let items = only_keys(table_keys(defaults, "items"), table_keys(user, "items"))
@@ -79,6 +95,11 @@ pub fn parse(user_text: str, defaults_text: Option<str>) -> Result<Layered, str>
     } else {
         .Ok(Layered { value: user, default_only_plugins: [], default_only_items: [] })
     }
+}
+
+/// Layer without a config path, retained for callers that only need parse errors.
+pub fn parse(user_text: str, defaults_text: Option<str>) -> Result<Layered, str> {
+    parse_at(user_text, defaults_text, "")
 }
 
 test "deep nested tables merge while user wins" {

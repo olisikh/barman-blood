@@ -173,7 +173,7 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
     }
     let snapshot = barman_blood.config_snapshot.snapshot_layered(path.clone())?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
+    let layered = barman_blood.config_layers.parse_at(user, snapshot.defaults, path.clone())?
     barman_blood.core_config.validate_value(layered.value.clone())?
     let sources = package_sources(layered.value)?
     let updates = check_updates(path, sources)?
