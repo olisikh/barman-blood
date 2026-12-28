@@ -4,7 +4,7 @@ Package {
     entry: "barman_blood.main"
     deps: [Dep { name: "toml", source: .Blood }]
     ffi: Ffi {
-        symbols: ["luaL_newstate", "luaL_openlibs", "luaL_loadbufferx", "lua_pcallk", "lua_close", "lua_settop", "lua_type", "luaL_ref", "lua_rawgeti", "lua_pushlstring", "lua_rawget", "lua_pushcclosure", "lua_pushinteger", "lua_touserdata", "lua_tointegerx", "lua_pushvalue", "lua_checkstack", "flock", "barman_lua_openlibs_trampoline", "barman_lua_reference_trampoline", "barman_lua_lookup_trampoline", "objc_getClass", "sel_registerName", "objc_msgSend", "dlsym", "@indirect", "pthread_main_np"]
+        symbols: ["@indirect", "barman_lua_lookup_trampoline", "barman_lua_openlibs_trampoline", "barman_lua_reference_trampoline", "barman_lua_reserve_trampoline", "dlsym", "flock", "luaL_loadbufferx", "luaL_newstate", "luaL_openlibs", "luaL_ref", "lua_checkstack", "lua_close", "lua_isinteger", "lua_next", "lua_pcallk", "lua_pushcclosure", "lua_pushinteger", "lua_pushlstring", "lua_pushnil", "lua_pushvalue", "lua_rawget", "lua_rawgeti", "lua_rawlen", "lua_settop", "lua_toboolean", "lua_tointegerx", "lua_tolstring", "lua_tonumberx", "lua_topointer", "lua_touserdata", "lua_type", "objc_getClass", "objc_msgSend", "poll", "pthread_main_np", "read", "sel_registerName", "write"]
         macos: Link {
             lib_dirs: ["lib"]
             libs: ["lua"]
