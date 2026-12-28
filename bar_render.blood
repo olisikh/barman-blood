@@ -29,9 +29,34 @@ fn find_item(items: [(str, barman_blood.content_model.Item)], id: str) -> Option
     .None
 }
 
-/// Create the AppKit panel and place text content for visible layout items.
-/// Returns the window handle; images, icons as symbols, popup menus, and live
-/// redraw are not rendered yet.
+fn add_item_view(window: u64, content: barman_blood.content_model.Content, foreground: str) -> (u64, f64, f64) needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    match content.clone() {
+        .Icon { icon: .Structured(spec), .. } => {
+            match spec.kind {
+                .SfSymbol => {
+                    let view = barman_blood.appkit_bar.add_symbol(window, spec.value.clone(), foreground.clone(), 14.0, 0.0, 0.0)
+                    if view != 0 { return (view, 14.0, 14.0) }
+                },
+                _ => (),
+            }
+        },
+        .Image { source, width, height, template, .. } => {
+            let w = width.to_f64()
+            let h = height.to_f64()
+            let view = barman_blood.appkit_bar.add_image(window, source, w, h, foreground.clone(), template, 0.0, 0.0)
+            if view != 0 { return (view, w, h) }
+        },
+        _ => (),
+    }
+    let text = flatten_text(content)
+    if text.is_empty() { return (0u64, 0.0, 0.0) }
+    let label = barman_blood.appkit_bar.add_label(window, text, foreground, 13.0, 0.0, 0.0)?
+    let size = barman_blood.appkit_bar.label_size(label)
+    (label, size.width, size.height)
+}
+
+/// Create the AppKit panel and place text, symbol and image content for visible
+/// layout items. Returns the window handle.
 pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, background: str, foreground: str) -> u64 needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let window = barman_blood.appkit_bar.open_with(height, background.clone(), foreground.clone())?
     let frame = barman_blood.appkit_bar.window_frame(window)
@@ -46,13 +71,11 @@ pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, pad
             for id in report.groups[g] {
                 let .Some(item) = find_item(report.items.view_of(), id) else { continue }
                 if !item.visible { continue }
-                let text = flatten_text(item.content)
-                if text.is_empty() { continue }
-                let label = barman_blood.appkit_bar.add_label(window, text, foreground.clone(), 13.0, 0.0, 0.0)?
-                let size = barman_blood.appkit_bar.label_size(label)
-                label_sizes.insert(label, (size.width, size.height))
+                let (label, width, height_px) = add_item_view(window, item.content.clone(), foreground.clone())?
+                if label == 0 { continue }
+                label_sizes.insert(label, (width, height_px))
                 if g == 0 { group0.push(label) } else if g == 1 { group1.push(label) } else { group2.push(label) }
-                group_widths[g] += size.width
+                group_widths[g] += width
             }
         }
     }
