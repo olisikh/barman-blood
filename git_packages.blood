@@ -1,0 +1,93 @@
+namespace barman_blood.git_packages
+
+fn valid_revision(text: str) -> bool {
+    if text.len() != 40 { return false }
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+fn lock_revision(lock: barman_blood.package_lock.LockFile, canonical: str) -> Result<(Option<str>, str), str> {
+    let legacy = "${canonical}.git"
+    let canonical_rev: Option<str> = .None
+    let legacy_rev: Option<str> = .None
+    for (key, revision) in lock.packages {
+        if key == canonical { canonical_rev = .Some(revision.clone()) }
+        if key == legacy { legacy_rev = .Some(revision.clone()) }
+    }
+    if canonical_rev is .Some(a) && legacy_rev is .Some(b) && a != b {
+        return .Err("lockfile pins conflicting revisions for `${canonical}` and `${legacy}`")
+    }
+    if canonical_rev is .Some(value) { return .Ok((.Some(value.clone()), canonical.clone())) }
+    if legacy_rev is .Some(value) { return .Ok((.Some(value.clone()), legacy.clone())) }
+    .Ok((.None, canonical.clone()))
+}
+
+/// Resolve a locked Git package to its cached checkout/plugin directory without
+/// network or cache mutation.
+pub fn resolve_readonly(config_path: str, declaration: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let parsed = match barman_blood.package_sources.source(declaration.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let .Git { repo_key, owner: _, repo: _, subdir, .. } = parsed else {
+        return .Err("package `${declaration}` is not a Git source")
+    }
+    let paths = match barman_blood.package_sources.paths_for_config(config_path) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let lock = if std.sys.Fs.exists(paths.lock.clone()) ?? false {
+        let text = std.sys.Fs.read_text(paths.lock.clone()) catch { _ => return .Err("read ${paths.lock}: failed") }
+        let parsed_lock = barman_blood.package_lock.parse(text)?
+        if parsed_lock.version != 1 { return .Err("unsupported package lock version ${parsed_lock.version}") }
+        parsed_lock
+    } else {
+        barman_blood.package_lock.LockFile { version: 1, packages: [] }
+    }
+    let (revision, key) = lock_revision(lock, repo_key)?
+    let .Some(rev) = revision else { return .Err("Git source ${declaration} is not locked") }
+    if !valid_revision(rev) { return .Err("invalid locked revision for ${declaration}") }
+    let root = barman_blood.package_sources.checkout_path(paths.cache, key, rev.clone())
+    let head_path = std.path.join(root.clone(), ".git/HEAD")
+    let head = std.sys.Fs.read_text(head_path) catch { _ => return .Err("verify checkout for ${declaration} failed") }
+    if head.trim() != rev { return .Err("verify checkout for ${declaration} failed") }
+    match barman_blood.package_sources.plugin_path(root, declaration, subdir.view_of(), false) {
+        .Ok(value) => .Ok(value),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+/// Resolve either a local or locked Git package declaration.
+pub fn resolve_package(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let parsed = match barman_blood.package_sources.source(source.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    match parsed {
+        .Local(_) => {
+            if source == "~" || source.starts_with("~/") {
+                let .Some(home) = std.sys.Env.var("HOME") else { return .Err("cannot expand `~` because HOME is not set") }
+                if source == "~" { return .Ok(home) }
+                return .Ok(std.path.join(home, source[2..source.len()].clone()))
+            }
+            if source.starts_with("/") { return .Ok(source.clone()) }
+            let parent = std.path.parent(config_path) catch { NotFound => "." }
+            .Ok(std.path.join(parent, source))
+        },
+        .Git { .. } => resolve_readonly(config_path, source),
+    }
+}
+
+test "missing git lock pin is reported" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("barman-git")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = temp.join("config.toml")?
+        std.sys.write_text(config.clone(), "")?
+        let result = resolve_readonly(config, "github:owner/repo/plugin")
+        assert result == .Err("Git source github:owner/repo/plugin is not locked")
+    }
+}

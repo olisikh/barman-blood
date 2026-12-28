@@ -24,18 +24,8 @@ fn config_strings(value: toml.Value, name: str) -> Result<Vec<str>, str> {
     .Ok([])
 }
 
-fn resolve_package_source(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env } {
-    if source.starts_with("github:") || source.starts_with("git:") {
-        return .Err("Git package sources are not implemented yet")
-    }
-    if source == "~" || source.starts_with("~/") {
-        let .Some(home) = std.sys.Env.var("HOME") else { return .Err("cannot expand `~` because HOME is not set") }
-        if source == "~" { return .Ok(home) }
-        return .Ok(std.path.join(home, source[2..source.len()].clone()))
-    }
-    if source.starts_with("/") { return .Ok(source.clone()) }
-    let parent = std.path.parent(config_path) catch { NotFound => "." }
-    .Ok(std.path.join(parent, source))
+fn resolve_package_source(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    barman_blood.git_packages.resolve_package(config_path, source)
 }
 
 fn parse_specs(value: toml.Value) -> Result<Vec<barman_blood.package_spec.PackageSpec>, str> {
