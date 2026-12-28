@@ -34,7 +34,8 @@ pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.
         }
         let plugins: Vec<(str, str)> = []
         for plugin_id in report.plugin_ids.clone() { plugins.push((plugin_id.clone(), "running".clone())) }
-        let window = barman_blood.bar_render.render(report, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone()) catch { _ => 0u64 }
+        let displays_all = match bar.displays { .All => true, .Active => false }
+        let windows = barman_blood.bar_render.render_screens(report, displays_all, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone()) catch { _ => Vec.new<u64>() }
         let status = barman_blood.daemon_runtime.Snapshot {
             pid: std.sys.Process.pid(),
             state: "running",
@@ -43,7 +44,7 @@ pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.
             diagnostics: [],
         }
         let result = barman_blood.daemon_runtime.serve_at_with_appkit(socket.clone(), status)
-        barman_blood.appkit_bar.close(window) catch { _ => () }
+        for window in windows { barman_blood.appkit_bar.close(window) catch { _ => () } }
         match result {
             .Ok(true) => continue,
             .Ok(false) => return .Ok(()),

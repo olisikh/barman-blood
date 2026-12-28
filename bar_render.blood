@@ -55,12 +55,7 @@ fn add_item_view(window: u64, content: barman_blood.content_model.Content, foreg
     (label, size.width, size.height)
 }
 
-/// Create the AppKit panel and place text, symbol and image content for visible
-/// layout items. Returns the window handle.
-pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, background: str, foreground: str) -> u64 needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
-    let window = barman_blood.appkit_bar.open_with(height, background.clone(), foreground.clone())?
-    let frame = barman_blood.appkit_bar.window_frame(window)
-    let screen_width = frame.size.width
+fn fill_window(window: u64, screen_width: f64, report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, foreground: str) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let group_widths: [f64; 3] = [0.0, 0.0, 0.0]
     let group0: Vec<u64> = []
     let group1: Vec<u64> = []
@@ -92,7 +87,29 @@ pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, pad
             x += width
         }
     }
+}
+
+/// Create one panel on the active/main screen.
+pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, background: str, foreground: str) -> u64 needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    let window = barman_blood.appkit_bar.open_with(height, background, foreground.clone())?
+    let frame = barman_blood.appkit_bar.window_frame(window)
+    fill_window(window, frame.size.width, report, height, padding, foreground)?
     window
+}
+
+/// Create panels for every selected screen and place the layout on each.
+pub fn render_screens(report: barman_blood.local_inspection.Inspection, displays_all: bool, height: f64, padding: f64, background: str, foreground: str) -> Vec<u64> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    let windows: Vec<u64> = []
+    let screens = barman_blood.appkit_bar.screen_pairs(displays_all)
+    if screens.is_empty() { return windows }
+    for pair in screens {
+        let frame = pair.0
+        let visible = pair.1
+        let window = barman_blood.appkit_bar.open_on_frame(frame, visible, height, background.clone(), foreground.clone())?
+        fill_window(window, frame.size.width, report.clone(), height, padding, foreground.clone())?
+        windows.push(window)
+    }
+    windows
 }
 
 test "flattens nested text and skips images" {
