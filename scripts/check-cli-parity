@@ -262,3 +262,4 @@ check_lock 'version=1
 check_lock 'version=1
 packages={a={revision=5}}
 '
+check server install --config "$work/missing-serve.toml" --plist "$work/serve.plist"
