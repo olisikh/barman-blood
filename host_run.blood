@@ -581,7 +581,7 @@ fn run_loop(mut server: barman_blood.daemon_runtime.HostServer, mut session: Ses
                        info.frame.size.width != panel.screen_frame.width || info.frame.size.height != panel.screen_frame.height ||
                        info.visible.origin.x != panel.visible.x || info.visible.origin.y != panel.visible.y ||
                        info.visible.size.width != panel.visible.width || info.visible.size.height != panel.visible.height ||
-                       info.number != panel.screen_number {
+                       info.name != panel.screen_name || info.number != panel.screen_number {
                         changed = true
                         break
                     }
@@ -653,7 +653,7 @@ fn close_session(move session: Session) needs { barman_blood.appkit_bar.ObjC } {
 fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let snapshot = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
+    let layered = barman_blood.config_layers.parse_at(user, snapshot.defaults, config_path.clone())?
     barman_blood.core_config.validate_value(layered.value.clone())?
     let report = barman_blood.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
     let bar = match barman_blood.config_parse.parse_value(layered.value.get("bar")) {

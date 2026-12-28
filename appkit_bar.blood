@@ -51,6 +51,7 @@ extern service ObjC {
     fn send_void_rect_flag(receiver: u64, selector: u64, move frame: Rect, flag: i8) = "objc_msgSend"
     fn send_void_point(receiver: u64, selector: u64, move point: Point) = "objc_msgSend"
     fn send_cstr_id(receiver: u64, selector: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
+    fn send_raw_ptr(receiver: u64, selector: u64) -> std.ffi.Ptr<u8> = "objc_msgSend"
     fn send_f64_id(receiver: u64, selector: u64, value: f64) -> u64 = "objc_msgSend"
     fn send_color(receiver: u64, selector: u64, red: f64, green: f64, blue: f64, alpha: f64) -> u64 = "objc_msgSend"
     fn send_next_event(receiver: u64, selector: u64, mask: u64, date: u64, mode: u64, dequeue: i8) -> u64 = "objc_msgSend"
@@ -184,7 +185,23 @@ pub fn set_window_background(window: u64, background: str) needs { ObjC } {
 pub struct ScreenInfo {
     pub frame: Rect
     pub visible: Rect
+    pub name: str
     pub number: u64
+}
+
+fn ns_string_text(value: u64) -> str needs { ObjC, std.Unsafe } {
+    if value == 0 { return "" }
+    let pointer = ObjC.send_raw_ptr(value, ObjC.selector(c"UTF8String"))
+    if pointer.is_null() { return "" }
+    let out = std.bytes.Bytes.new()
+    let index: u64 = 0
+    loop {
+        let byte = pointer.read_at(index)
+        if byte == 0 { break }
+        out.push_byte(byte)
+        index += 1
+    }
+    out.into_str_lossy()
 }
 
 fn screen_number(screen: u64) -> u64 needs { ObjC } {
@@ -209,6 +226,7 @@ pub fn screen_infos(displays_all: bool) -> Vec<ScreenInfo> needs { ObjC, std.Uns
             out.push(ScreenInfo {
                 frame: send_rect_abi(main, ObjC.selector(c"frame")),
                 visible: send_rect_abi(main, ObjC.selector(c"visibleFrame")),
+                name: ns_string_text(ObjC.send_id(main, ObjC.selector(c"localizedName"))),
                 number: screen_number(main),
             })
             return out
@@ -223,6 +241,7 @@ pub fn screen_infos(displays_all: bool) -> Vec<ScreenInfo> needs { ObjC, std.Uns
                 out.push(ScreenInfo {
                     frame: send_rect_abi(screen, ObjC.selector(c"frame")),
                     visible: send_rect_abi(screen, ObjC.selector(c"visibleFrame")),
+                    name: ns_string_text(ObjC.send_id(screen, ObjC.selector(c"localizedName"))),
                     number: screen_number(screen),
                 })
             }
@@ -231,18 +250,19 @@ pub fn screen_infos(displays_all: bool) -> Vec<ScreenInfo> needs { ObjC, std.Uns
     for i in 0..out.len() {
         let j = i
         while j > 0 {
-            let left = out[j - 1]
-            let right = out[j]
+            let left = out[j - 1].clone()
+            let right = out[j].clone()
             let l = left.frame
             let r = right.frame
             let swap = l.origin.x > r.origin.x ||
                 (l.origin.x == r.origin.x && l.origin.y > r.origin.y) ||
                 (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width > r.size.width) ||
                 (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height > r.size.height) ||
-                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height == r.size.height && left.number > right.number)
+                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height == r.size.height && left.name > right.name) ||
+                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height == r.size.height && left.name == right.name && left.number > right.number)
             if !swap { break }
-            let temp = out[j - 1]
-            out[j - 1] = out[j]
+            let temp = out[j - 1].clone()
+            out[j - 1] = out[j].clone()
             out[j] = temp
             j -= 1
         }
