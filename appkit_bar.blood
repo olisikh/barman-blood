@@ -47,6 +47,7 @@ extern service ObjC {
     fn send_bool(receiver: u64, selector: u64, value: i8) = "objc_msgSend"
     fn send_alloc_view(receiver: u64, selector: u64, move frame: Rect) -> u64 = "objc_msgSend"
     fn send_void_rect(receiver: u64, selector: u64, move frame: Rect) = "objc_msgSend"
+    fn send_void_rect_flag(receiver: u64, selector: u64, move frame: Rect, flag: i8) = "objc_msgSend"
     fn send_void_point(receiver: u64, selector: u64, move point: Point) = "objc_msgSend"
     fn send_cstr_id(receiver: u64, selector: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
     fn send_f64_id(receiver: u64, selector: u64, value: f64) -> u64 = "objc_msgSend"
@@ -163,6 +164,20 @@ fn ns_color(hex: str) -> u64 needs { ObjC } {
     let (r, g, b, a) = rgba(hex)
     let color_class = ObjC.get_class(c"NSColor")
     ObjC.send_color(color_class, ObjC.selector(c"colorWithSRGBRed:green:blue:alpha:"), r, g, b, a)
+}
+
+/// Move or resize an existing window to a new screen frame.
+pub fn set_window_frame(window: u64, frame: Rect) needs { ObjC } {
+    if window != 0 {
+        ObjC.send_void_rect_flag(window, ObjC.selector(c"setFrame:display:"), move frame, 1)
+    }
+}
+
+/// Update an existing window's background color.
+pub fn set_window_background(window: u64, background: str) needs { ObjC } {
+    if window != 0 {
+        ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
+    }
 }
 
 /// Return sorted (frame, visibleFrame) pairs for all screens or the active screen.
@@ -413,7 +428,18 @@ pub fn pressed_mouse_buttons() -> u64 needs { ObjC } {
 }
 
 pub fn remove_view(view: u64) needs { ObjC } {
-    if view != 0 { ObjC.send_close(view, ObjC.selector(c"removeFromSuperview")) }
+    if view != 0 {
+        ObjC.send_close(view, ObjC.selector(c"removeFromSuperview"))
+        // Views created by add_label/add_symbol/add_image are alloc-owned; balance
+        // that +1 after AppKit drops its superview retain.
+        ObjC.send_close(view, ObjC.selector(c"release"))
+    }
+}
+
+/// Return the keyCode of a dequeued NSEvent (53 is Escape).
+pub fn event_key_code(handle: u64) -> u64 needs { ObjC } {
+    if handle == 0 { return 0 }
+    ObjC.send_unsigned(handle, ObjC.selector(c"keyCode"))
 }
 
 pub fn set_label_text(view: u64, text: str, foreground: str) needs { ObjC, std.mem.Arena, std.Unsafe } {

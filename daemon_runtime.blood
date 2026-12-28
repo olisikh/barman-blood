@@ -199,6 +199,11 @@ pub fn close_host(move server: HostServer) needs { std.os.Libc, std.sys.Signals 
     release_slot_quiet(move slot)
 }
 
+/// Publish fresh live status/diagnostics for subsequent client requests.
+pub fn update_snapshot(mut server: HostServer, move snapshot: Snapshot) {
+    server.snapshot = snapshot
+}
+
 /// Process exactly one request from an already accepted stream. It never waits
 /// for another client; malformed requests receive a protocol error response.
 pub fn serve_client(fd: i32, snapshot: Snapshot) -> Result<ServeResult, str> needs { std.os.Libc, RuntimeSys } {
