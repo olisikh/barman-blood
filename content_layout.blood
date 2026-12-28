@@ -1,0 +1,150 @@
+namespace barman_blood.content_layout
+
+@derive(Copy)
+pub struct ContentMetrics {
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy)
+pub struct LeafPlacement {
+    pub leaf: u64
+    pub x: f64
+    pub top: f64
+    pub width: f64
+    pub height: f64
+}
+
+fn measure_node(content: barman_blood.content_model.Content, leaves: [ContentMetrics], move leaf: u64) -> (ContentMetrics, u64) {
+    match content {
+        .Text { .. } | .Icon { .. } | .Image { .. } => {
+            let metrics = if leaf < leaves.len() { leaves[leaf] } else { ContentMetrics { width: 0.0, height: 0.0 } }
+            (ContentMetrics { width: std.f64.max(metrics.width, 0.0), height: std.f64.max(metrics.height, 0.0) }, leaf + 1)
+        },
+        .Row { gap, children, .. } => {
+            let gap_value = (gap ?? 0).to_f64()
+            let width = 0.0
+            let height = 0.0
+            for i in 0..children.len() {
+                let (size, next) = measure_node(children[i].clone(), leaves, leaf)
+                leaf = next
+                width += size.width
+                if i + 1 < children.len() { width += gap_value }
+                height = std.f64.max(height, size.height)
+            }
+            (ContentMetrics { width, height }, leaf)
+        },
+        .Column { gap, children, .. } => {
+            let gap_value = (gap ?? 0).to_f64()
+            let width = 0.0
+            let height = 0.0
+            for i in 0..children.len() {
+                let (size, next) = measure_node(children[i].clone(), leaves, leaf)
+                leaf = next
+                width = std.f64.max(width, size.width)
+                height += size.height
+                if i + 1 < children.len() { height += gap_value }
+            }
+            (ContentMetrics { width, height }, leaf)
+        },
+    }
+}
+
+/// Natural size of a content tree given leaf sizes in traversal order.
+pub fn measure_content(content: barman_blood.content_model.Content, leaves: [ContentMetrics]) -> ContentMetrics {
+    let (size, _) = measure_node(content, leaves, 0)
+    size
+}
+
+fn place_node(content: barman_blood.content_model.Content, leaves: [ContentMetrics], move cursor: u64, x: f64, top: f64, inner_width: f64, inner_height: f64, move placements: Vec<LeafPlacement>) -> (ContentMetrics, u64, Vec<LeafPlacement>) {
+    let start = cursor
+    let (size, next) = measure_node(content.clone(), leaves, cursor)
+    cursor = next
+    match content {
+        .Text { .. } | .Icon { .. } | .Image { .. } => {
+            if top < inner_height && x < inner_width {
+                let width = std.f64.min(size.width, std.f64.max(inner_width - x, 0.0))
+                let height = std.f64.min(size.height, std.f64.max(inner_height - top, 0.0))
+                if width > 0.0 && height > 0.0 {
+                    placements.push(LeafPlacement { leaf: start, x, top, width, height })
+                }
+            }
+        },
+        .Row { gap, align, children, .. } => {
+            let gap_value = (gap ?? 0).to_f64()
+            let alignment = align ?? .Center
+            let child_cursor = start
+            let child_x = x
+            for child in children {
+                let (probe_size, _) = measure_node(child.clone(), leaves, child_cursor)
+                let child_top = top + match alignment {
+                    .Start => 0.0,
+                    .Center => (size.height - probe_size.height) / 2.0,
+                    .End => size.height - probe_size.height,
+                }
+                let (_, next_cursor, next_placements) = place_node(child, leaves, child_cursor, child_x, child_top, inner_width, inner_height, move placements)
+                placements = next_placements
+                child_cursor = next_cursor
+                child_x += probe_size.width + gap_value
+            }
+            cursor = child_cursor
+        },
+        .Column { gap, align, children, .. } => {
+            let gap_value = (gap ?? 0).to_f64()
+            let alignment = align ?? .Start
+            let child_cursor = start
+            let child_top = top
+            for child in children {
+                let (probe_size, _) = measure_node(child.clone(), leaves, child_cursor)
+                let child_x = x + match alignment {
+                    .Start => 0.0,
+                    .Center => (size.width - probe_size.width) / 2.0,
+                    .End => size.width - probe_size.width,
+                }
+                let (_, next_cursor, next_placements) = place_node(child, leaves, child_cursor, child_x, child_top, inner_width, inner_height, move placements)
+                placements = next_placements
+                child_cursor = next_cursor
+                child_top += probe_size.height + gap_value
+            }
+            cursor = child_cursor
+        },
+    }
+    (size, cursor, placements)
+}
+
+pub fn layout_content(content: barman_blood.content_model.Content, leaves: [ContentMetrics], inner_width: f64, inner_height: f64, item_align: barman_blood.style_model.TextAlign) -> Vec<LeafPlacement> {
+    let width = std.f64.max(inner_width, 0.0)
+    let height = std.f64.max(inner_height, 0.0)
+    let root = measure_content(content.clone(), leaves)
+    let root_x = match item_align {
+        .Left => 0.0,
+        .Center => std.f64.max((width - root.width) / 2.0, 0.0),
+        .Right => std.f64.max(width - root.width, 0.0),
+    }
+    let root_top = if root.height <= height { (height - root.height) / 2.0 } else { 0.0 }
+    let (_, _, placements) = place_node(content, leaves, 0, root_x, root_top, width, height, Vec.new<LeafPlacement>())
+    placements
+}
+
+fn text(move content: str) -> barman_blood.content_model.Content {
+    .Text { meta: barman_blood.content_model.empty_meta(), text: content }
+}
+
+fn row(move children: Vec<barman_blood.content_model.Content>, gap: Option<u32>, align: Option<barman_blood.content_model.ContentAlign>) -> barman_blood.content_model.Content {
+    .Row { meta: barman_blood.content_model.empty_meta(), gap, align, children }
+}
+
+test "measure and layout row column and clipping" {
+    let content = row([text("a"), .Column { meta: barman_blood.content_model.empty_meta(), gap: .Some(2), align: .None, children: [text("b"), text("c")] }], .Some(4), .None)
+    let leaves = [ContentMetrics { width: 10.0, height: 5.0 }, ContentMetrics { width: 8.0, height: 4.0 }, ContentMetrics { width: 6.0, height: 3.0 }]
+    let size = measure_content(content.clone(), leaves)
+    assert size.width == 22.0
+    assert size.height == 9.0
+    let placed = layout_content(content, leaves, 28.0, 9.0, .Left)
+    assert placed.len() == 3
+    assert placed[0].leaf == 0 && placed[0].x == 0.0
+    assert placed[1].leaf == 1 && placed[1].x == 14.0 && placed[1].top == 0.0
+    let clipped = layout_content(text("a"), [ContentMetrics { width: 10.0, height: 5.0 }], 4.0, 2.0, .Right)
+    assert clipped.len() == 1
+    assert clipped[0].width == 4.0 && clipped[0].height == 2.0
+}
