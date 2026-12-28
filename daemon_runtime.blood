@@ -227,6 +227,13 @@ pub fn serve_client_mode(fd: i32, snapshot: Snapshot, break_on_reload: bool) -> 
             },
             "plugins" => { write_plugins(fd, snapshot)?; .Ok(.Served) },
             "stop" | "quit" => { write_response(fd, validated.command, success_response("host stopping", "null"))?; .Ok(.Quit) },
+            "manage" => {
+                if validated.management_json is .None {
+                    write_error(fd, "manage", "missing management operation")
+                } else {
+                    write_error(fd, "manage", "management operations are not supported by this host")
+                }
+            },
             _ => write_error(fd, "unknown command", "unknown daemon command `${validated.command}`"),
         }
     }
