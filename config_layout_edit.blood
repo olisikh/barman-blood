@@ -93,7 +93,7 @@ fn insert_at(items: Vec<str>, move id: str, index: Option<u64>) -> Vec<str> {
     out
 }
 
-fn publish_user_text(path: str, text: str, mode: u32) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+pub fn publish_user_text(path: str, text: str, mode: u32) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
     let bytes = std.bytes.of_str(text)
     std.sys.Fs.write_atomic(path, bytes.view_of()) catch { e => return .Err("write config `${path}`: ${e.kind}") }
     let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC

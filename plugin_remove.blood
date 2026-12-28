@@ -1,0 +1,177 @@
+namespace barman_blood.plugin_remove
+
+struct RemoveArgs {
+    id: str
+    config: Option<str>
+}
+
+fn parse_args(args: [str]) -> Result<RemoveArgs, str> needs { std.sys.Env } {
+    let argument: Option<str> = .None
+    let config: Option<str> = .None
+    let widgets: u64 = 0
+    let verbose = false
+    let positional_only = false
+    let index = 1
+    while index < args.len() {
+        let value = args[index].clone()
+        if value == "--" && !positional_only {
+            positional_only = true
+        } else if (value == "--config" || value == "-c") && !positional_only {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+            config = .Some(args[index].clone())
+        } else if value == "--widget" && !positional_only {
+            index += 1
+            if index >= args.len() { return .Err("--widget requires ITEM=SECTION") }
+            widgets += 1
+        } else if value == "--verbose" && !positional_only {
+            verbose = true
+        } else if (!value.starts_with("-") || positional_only) && argument.is_none() {
+            argument = .Some(value)
+        } else {
+            return .Err("unknown argument `${value}`")
+        }
+        index += 1
+    }
+    if verbose { return .Err("--verbose is only supported for `plugin update`") }
+    if widgets > 0 { return .Err("invalid plugin action or options") }
+    let .Some(id) = argument else { return .Err("plugin command requires a source or ID") }
+    .Ok(RemoveArgs { id, config })
+}
+
+fn raw_string_array(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return false }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    let fd = std.os.unix_connect(socket) catch { _ => return false }
+    std.os.close_quiet(move fd)
+    true
+}
+
+fn filter_prefix(items: [str], prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !item.starts_with(prefix) { out.push(item.clone()) }
+    }
+    out
+}
+
+fn layout_arrays(value: toml.Value) -> Result<(Vec<str>, Vec<str>, Vec<str>), str> {
+    let .Some(layout) = value.get("layout") else { return .Ok(([], [], [])) }
+    .Ok((
+        barman_blood.config_layout.section(layout.clone(), "left")?,
+        barman_blood.config_layout.section(layout.clone(), "center")?,
+        barman_blood.config_layout.section(layout, "right")?,
+    ))
+}
+
+pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+    let opts = parse_args(args)?
+    let config_path = match opts.config.clone() {
+        .Some(value) => value,
+        .None => barman_blood.default_config_path()?,
+    }
+    let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
+    let user_text = match snap.user { .Some(text) => text, .None => "" }
+    let layered = barman_blood.config_layers.parse(user_text.clone(), snap.defaults.clone())?
+    barman_blood.core_config.validate_value(layered.value.clone())?
+    let report = barman_blood.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+    let index: Option<u64> = .None
+    for i in 0..report.plugin_ids.len() {
+        if report.plugin_ids[i] == opts.id { index = .Some(i) }
+    }
+    let .Some(plugin_index) = index else { return .Err("plugin `${opts.id}` is not installed") }
+    let specs: Vec<barman_blood.package_spec.PackageSpec> = []
+    if layered.value.get("packages") is .Some(raw) {
+        let .Array { items } = raw else { return .Err("packages must be an array") }
+        for item in items {
+            match item {
+                .Str { v } => specs.push(.Single(v.clone())),
+                .Table { .. } => {
+                    let source = item.get_str("source") ?? return .Err("missing field `source` in package")
+                    let .Some(plugin_values) = item.get("plugins") else { return .Err("missing field `plugins` in package") }
+                    let .Array { items: plist } = plugin_values else { return .Err("package.plugins must be an array") }
+                    let plugins: Vec<str> = []
+                    for p in plist {
+                        let .Str { v } = p else { return .Err("package.plugins entries must be strings") }
+                        plugins.push(v.clone())
+                    }
+                    specs.push(.Collection { source, plugins })
+                },
+                _ => return .Err("package must be a string or table"),
+            }
+        }
+    }
+    let effective = barman_blood.package_spec.effective_packages(specs.view_of())
+    if plugin_index >= effective.len() { return .Err("plugin `${opts.id}` is not installed") }
+    let target = effective[plugin_index].clone()
+    let new_specs: Vec<barman_blood.package_spec.PackageSpec> = []
+    for i in 0..specs.len() {
+        if i != target.spec_index { new_specs.push(specs[i].clone()); continue }
+        match specs[i] {
+            .Single(_) => (),
+            .Collection { source, plugins } => {
+                let remaining: Vec<str> = []
+                for plugin in plugins {
+                    if plugin != (target.plugin_id.clone() ?? "") { remaining.push(plugin.clone()) }
+                }
+                if !remaining.is_empty() { new_specs.push(.Collection { source: source.clone(), plugins: remaining.clone() }) }
+            },
+        }
+    }
+    let packages_raw = "["
+    for i in 0..new_specs.len() {
+        if i > 0 { packages_raw.push(", ") }
+        match new_specs[i] {
+            .Single(source) => packages_raw.push(toml.format_toml_string(source)),
+            .Collection { source, plugins } => {
+                packages_raw.push("{ source = ")
+                packages_raw.push(toml.format_toml_string(source))
+                packages_raw.push(", plugins = ")
+                packages_raw.push(raw_string_array(plugins))
+                packages_raw.push(" }")
+            },
+        }
+    }
+    packages_raw.push("]")
+    let edited = try { toml.set_value(user_text, "packages", packages_raw)? } catch { _ => return .Err("update packages failed") }
+    let edited = try { toml.delete_path_with(edited, "plugins.\"${opts.id}\"", true, toml.Spec.V1_1)? } catch { _ => return .Err("remove plugin settings failed") }
+    let (left, center, right) = layout_arrays(layered.value.clone())?
+    let prefix = "${opts.id}."
+    let new_left = filter_prefix(left, prefix.clone())
+    let new_center = filter_prefix(center, prefix.clone())
+    let new_right = filter_prefix(right, prefix.clone())
+    let edited = try { toml.set_value(edited, "layout.left", raw_string_array(new_left.view_of()))? } catch { _ => return .Err("update layout.left failed") }
+    let edited = try { toml.set_value(edited, "layout.center", raw_string_array(new_center.view_of()))? } catch { _ => return .Err("update layout.center failed") }
+    let edited = try { toml.set_value(edited, "layout.right", raw_string_array(new_right.view_of()))? } catch { _ => return .Err("update layout.right failed") }
+    for (qualified, _) in report.items {
+        if qualified.starts_with(prefix) {
+            let next = try { toml.delete_path_with(edited, "items.\"${qualified}\"", true, toml.Spec.V1_1)? } catch { e => { let _ = e; edited } }
+            edited = next
+        }
+    }
+    if host_running() { return .Err("plugin removal with a running host is not implemented yet") }
+    let mode = if snap.user is .Some(_) {
+        let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }
+        0o777 & std.sys.stat_mode(stat).to_u32()
+    } else { 0o600 }
+    barman_blood.config_layout_edit.publish_user_text(config_path, edited, mode)?
+    .Ok("plugin removed; Barman is not running\n")
+}
+
+test "remove argument parser rejects invalid actions" {
+    provide { std.sys.Host } {
+        assert parse_args(["remove"]).is_err()
+        assert parse_args(["remove", "--widget", "a=left", "x"]).is_err()
+        assert parse_args(["remove", "--verbose", "x"]).is_err()
+    }
+}
