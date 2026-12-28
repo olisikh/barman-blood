@@ -1,11 +1,13 @@
 namespace barman_blood
 
-// Not yet safe for the production plugin host: some Lua C API calls below can
-// allocate and longjmp on failure outside a protected Lua call. Keep this module
-// unwired until protected callbacks and allocator-failure tests are in place.
 extern service Lua54 {
     fn new_state() -> Option<std.ffi.Ptr<u8>> = "luaL_newstate"
     fn open_libs(state: std.ffi.Ptr<u8>) = "luaL_openlibs"
+    fn push_cclosure(state: std.ffi.Ptr<u8>, callback: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>, upvalues: i32) = "lua_pushcclosure"
+    fn push_integer(state: std.ffi.Ptr<u8>, value: i64) = "lua_pushinteger"
+    fn check_stack(state: std.ffi.Ptr<u8>, extra: i32) -> i32 = "lua_checkstack"
+    fn to_integer(state: std.ffi.Ptr<u8>, index: i32, is_number: Option<std.ffi.Ptr<u8>>) -> i64 = "lua_tointegerx"
+    fn push_value(state: std.ffi.Ptr<u8>, index: i32) = "lua_pushvalue"
     fn load_buffer(state: std.ffi.Ptr<u8>, source: [u8], name: std.ffi.CStr, mode: Option<std.ffi.CStr>) -> i32 = "luaL_loadbufferx"
     fn protected_call(state: std.ffi.Ptr<u8>, nargs: i32, results: i32, error_function: i32, context: i64, continuation: Option<std.ffi.Ptr<u8>>) -> i32 = "lua_pcallk"
     fn close(state: std.ffi.Ptr<u8>) = "lua_close"
@@ -15,6 +17,46 @@ extern service Lua54 {
     fn raw_get_integer(state: std.ffi.Ptr<u8>, index: i32, key: i64) -> i32 = "lua_rawgeti"
     fn push_string(state: std.ffi.Ptr<u8>, bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "lua_pushlstring"
     fn raw_get(state: std.ffi.Ptr<u8>, index: i32) -> i32 = "lua_rawget"
+}
+
+priv extern service LuaTrampolines {
+    @c_symbol("barman_lua_openlibs_trampoline")
+    fn openlibs() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
+    @c_symbol("barman_lua_reference_trampoline")
+    fn reference() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
+    @c_symbol("barman_lua_lookup_trampoline")
+    fn lookup() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
+}
+
+@c_fn("barman_lua_openlibs_trampoline")
+pub fn openlibs_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54 } {
+    let .Some(state) = ctx else { return 0 }
+    Lua54.open_libs(state)
+    0
+}
+
+@c_fn("barman_lua_reference_trampoline")
+pub fn reference_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54, LuaTrampolines } {
+    let .Some(state) = ctx else { return 0 }
+    let table_ref = Lua54.reference(state, -1001000)
+    Lua54.push_cclosure(state, LuaTrampolines.lookup(), 0)
+    let lookup_ref = Lua54.reference(state, -1001000)
+    Lua54.push_integer(state, table_ref.to_i64())
+    Lua54.push_integer(state, lookup_ref.to_i64())
+    2
+}
+
+@c_fn("barman_lua_lookup_trampoline")
+pub fn lookup_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54 } {
+    let .Some(state) = ctx else { return 0 }
+    let count = Lua54.to_integer(state, 2, .None).to_u64()
+    let key = Vec.new<u8>()
+    for i in 0..count {
+        key.push(Lua54.to_integer(state, i.to_i32() + 3, .None).to_u64().to_u8())
+    }
+    let .Some(_) = Lua54.push_string(state, key.view_of()) else { return 0 }
+    Lua54.raw_get(state, 1)
+    1i32
 }
 
 pub linear struct LuaState {
@@ -31,12 +73,15 @@ pub enum LuaError {
 pub linear struct LuaPlugin {
     priv state: LuaState
     priv table_ref: i32
+    priv lookup_ref: i32
 }
 
 /// Create an owned Lua state. Each plugin must use and close its own state.
-pub fn lua_create() -> LuaState needs { Lua54 } fails { LuaError } {
+pub fn lua_create() -> LuaState needs { Lua54, LuaTrampolines } fails { LuaError } {
     let .Some(handle) = Lua54.new_state() else { fail .AllocationFailed }
-    Lua54.open_libs(handle)
+    Lua54.push_cclosure(handle, LuaTrampolines.openlibs(), 0)
+    let opened = Lua54.protected_call(handle, 0, 0, 0, 0, .None)
+    if opened != 0 { Lua54.close(handle); fail .AllocationFailed }
     LuaState { handle }
 }
 
@@ -58,7 +103,7 @@ pub fn lua_close(move state: LuaState) needs { Lua54 } {
 }
 
 /// Execute one isolated chunk with the standard libraries enabled.
-pub fn run(source: str) -> i32 needs { Lua54 } {
+pub fn run(source: str) -> i32 needs { Lua54, LuaTrampolines } {
     let state = lua_create() catch {
         LuaError.AllocationFailed | LuaError.LoadFailed { .. } | LuaError.InitFailed { .. } | LuaError.EntrypointNotTable => return -1,
     }
@@ -68,7 +113,7 @@ pub fn run(source: str) -> i32 needs { Lua54 } {
 
 /// Execute a plugin entrypoint and retain its returned table in the Lua registry.
 /// The state remains exclusively owned by this plugin and must be closed.
-pub fn lua_load_plugin(source: str) -> LuaPlugin needs { Lua54 } fails { LuaError } {
+pub fn lua_load_plugin(source: str) -> LuaPlugin needs { Lua54, LuaTrampolines } fails { LuaError } {
     let state = lua_create()?
     errdefer lua_close(move state)
     let bytes = std.bytes.of_str(source)
@@ -77,57 +122,71 @@ pub fn lua_load_plugin(source: str) -> LuaPlugin needs { Lua54 } fails { LuaErro
     let called = Lua54.protected_call(state.handle, 0, 1, 0, 0, .None)
     if called != 0 { fail .InitFailed { status: called } }
     if Lua54.value_type(state.handle, -1) != 5 { fail .EntrypointNotTable }
-    let table_ref = Lua54.reference(state.handle, -1001000)
-    LuaPlugin { state: move state, table_ref }
+    Lua54.push_cclosure(state.handle, LuaTrampolines.reference(), 0)
+    Lua54.push_value(state.handle, -2)
+    let reference_status = Lua54.protected_call(state.handle, 1, 2, 0, 0, .None)
+    if reference_status != 0 { fail .InitFailed { status: reference_status } }
+    let table_ref = Lua54.to_integer(state.handle, -2, .None).to_i32()
+    let lookup_ref = Lua54.to_integer(state.handle, -1, .None).to_i32()
+    Lua54.set_top(state.handle, 0)
+    LuaPlugin { state: move state, table_ref, lookup_ref }
 }
 
 /// Test a callback without invoking a plugin-provided metatable.
-pub fn lua_plugin_has_callback(mut plugin: LuaPlugin, name: str) -> bool needs { Lua54 } {
+pub fn lua_plugin_has_callback(mut plugin: LuaPlugin, name: str) -> bool needs { Lua54, LuaTrampolines } {
     let handle = plugin.state.handle
-    Lua54.raw_get_integer(handle, -1001000, plugin.table_ref.to_i64())
     let key = std.bytes.of_str(name)
-    Lua54.push_string(handle, key.view_of())
-    let kind = Lua54.raw_get(handle, -2)
+    if Lua54.check_stack(handle, key.len().to_i32() + 3) == 0 { return false }
+    Lua54.raw_get_integer(handle, -1001000, plugin.lookup_ref.to_i64())
+    Lua54.raw_get_integer(handle, -1001000, plugin.table_ref.to_i64())
+    Lua54.push_integer(handle, key.len().to_i64())
+    for byte in key.view_of() { Lua54.push_integer(handle, byte.to_i64()) }
+    let status = Lua54.protected_call(handle, key.len().to_i32() + 2, 1, 0, 0, .None)
+    let found = status == 0 && Lua54.value_type(handle, -1) == 6
     Lua54.set_top(handle, 0)
-    kind == 6
+    found
 }
 
 /// Call a raw table callback with no arguments, returning Lua's status.
 /// Returns -2 when the field is absent or not a function.
-pub fn lua_plugin_call_noargs(mut plugin: LuaPlugin, name: str) -> i32 needs { Lua54 } {
+pub fn lua_plugin_call_noargs(mut plugin: LuaPlugin, name: str) -> i32 needs { Lua54, LuaTrampolines } {
     let handle = plugin.state.handle
-    Lua54.raw_get_integer(handle, -1001000, plugin.table_ref.to_i64())
     let key = std.bytes.of_str(name)
-    Lua54.push_string(handle, key.view_of())
-    let kind = Lua54.raw_get(handle, -2)
-    if kind != 6 {
-        Lua54.set_top(handle, 0)
-        return -2
-    }
+    if Lua54.check_stack(handle, key.len().to_i32() + 3) == 0 { return -1 }
+    Lua54.raw_get_integer(handle, -1001000, plugin.lookup_ref.to_i64())
+    Lua54.raw_get_integer(handle, -1001000, plugin.table_ref.to_i64())
+    Lua54.push_integer(handle, key.len().to_i64())
+    for byte in key.view_of() { Lua54.push_integer(handle, byte.to_i64()) }
+    let lookup_status = Lua54.protected_call(handle, key.len().to_i32() + 2, 1, 0, 0, .None)
+    if lookup_status != 0 { Lua54.set_top(handle, 0); return lookup_status }
+    if Lua54.value_type(handle, -1) != 6 { Lua54.set_top(handle, 0); return -2 }
+    // The returned callback is now at stack top and is invoked under pcall.
     let result = Lua54.protected_call(handle, 0, 0, 0, 0, .None)
     Lua54.set_top(handle, 0)
     result
 }
 
 pub fn lua_plugin_close(move plugin: LuaPlugin) needs { Lua54 } {
-    let LuaPlugin { state, table_ref: _ } = move plugin
+    let LuaPlugin { state, table_ref: _, lookup_ref: _ } = move plugin
     lua_close(move state)
 }
 
 test "Lua 5.4 syntax and standard library run" {
-    provide { Lua54 } {
+    provide { Lua54, LuaTrampolines } {
         let status = run("local function twice(x) return x * 2 end; assert(_VERSION == 'Lua 5.4'); assert(twice(21) == 42); assert(string.packsize('!I4') == 4); assert(table.unpack({ 'lua', '5.4' }) == 'lua', '5.4')")
         assert status == 0
     }
 }
 
 test "plugin table persists and callback lookup bypasses metatables" {
-    provide { Lua54 } {
-        let plugin = lua_load_plugin("local n=0; return setmetatable({on_event=function() n=n+1; if n>2 then error('limit') end end}, {__index=function() error('metatable invoked') end})")?
+    provide { Lua54, LuaTrampolines } {
+        let plugin = lua_load_plugin("local n=0; return setmetatable({on_event=function() n=n+1; if n>2 then error('limit') end end, ['café']=function() end}, {__index=function() error('metatable invoked') end})")?
         defer lua_plugin_close(move plugin)
         assert lua_plugin_has_callback(mut plugin, "on_event")
-        assert !lua_plugin_has_callback(mut plugin, "missing")
         assert lua_plugin_call_noargs(mut plugin, "missing") == -2
+        assert !lua_plugin_has_callback(mut plugin, "missing")
+        assert lua_plugin_has_callback(mut plugin, "café")
+        assert lua_plugin_call_noargs(mut plugin, "café") == 0
         assert lua_plugin_call_noargs(mut plugin, "on_event") == 0
         assert lua_plugin_call_noargs(mut plugin, "on_event") == 0
         assert lua_plugin_call_noargs(mut plugin, "on_event") != 0
@@ -135,7 +194,7 @@ test "plugin table persists and callback lookup bypasses metatables" {
 }
 
 test "plugin entrypoint must return a table" {
-    provide { Lua54 } {
+    provide { Lua54, LuaTrampolines } {
         let bad = try { lua_load_plugin("return 42")? }
         match move bad {
             .Ok(plugin) => {
@@ -148,7 +207,7 @@ test "plugin entrypoint must return a table" {
 }
 
 test "plugin syntax and initialization failures are distinct" {
-    provide { Lua54 } {
+    provide { Lua54, LuaTrampolines } {
         let syntax = try { lua_load_plugin("local = bad")? }
         match move syntax {
             .Ok(plugin) => {
@@ -169,7 +228,7 @@ test "plugin syntax and initialization failures are distinct" {
 }
 
 test "state persists across chunks and recovers after errors" {
-    provide { Lua54 } {
+    provide { Lua54, LuaTrampolines } {
         let state = lua_create()?
         defer lua_close(move state)
         assert lua_execute(mut state, "answer = 42") == 0
@@ -180,20 +239,20 @@ test "state persists across chunks and recovers after errors" {
 }
 
 test "runtime errors are reported without terminating the host" {
-    provide { Lua54 } {
+    provide { Lua54, LuaTrampolines } {
         assert run("error('expected test failure')") != 0
         assert run("assert(true)") == 0
     }
 }
 
 test "source is length-delimited rather than truncated at NUL" {
-    provide { Lua54 } {
+    provide { Lua54, LuaTrampolines } {
         assert run("return 1\0this is not valid Lua") != 0
     }
 }
 
 test "malformed Lua is rejected by the parser" {
-    provide { Lua54 } {
+    provide { Lua54, LuaTrampolines } {
         let status = run("local = not valid Lua")
         assert status != 0
     }
