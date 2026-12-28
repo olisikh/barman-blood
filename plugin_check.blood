@@ -1,23 +1,143 @@
 namespace barman_blood.plugin_check
 
-fn has_git_packages(value: toml.Value) -> bool {
-    let .Some(raw) = value.get("packages") else { return false }
-    let .Array { items } = raw else { return false }
-    for item in items {
-        match item {
-            .Str { v } => if v.starts_with("github:") || v.starts_with("git:") { return true },
-            .Table { .. } => {
-                if item.get_str("source") is .Some(source) {
-                    if source.starts_with("github:") || source.starts_with("git:") { return true }
-                }
-            },
-            _ => (),
-        }
-    }
-    false
+struct Update {
+    source: str
+    locked: Option<str>
+    latest: str
 }
 
-pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+fn package_sources(value: toml.Value) -> Result<Vec<str>, str> {
+    let specs: Vec<barman_blood.package_spec.PackageSpec> = []
+    if value.get("packages") is .Some(raw) {
+        let .Array { items } = raw else { return .Err("packages must be an array") }
+        for item in items {
+            match item {
+                .Str { v } => specs.push(.Single(v.clone())),
+                .Table { .. } => {
+                    let source = item.get_str("source") ?? return .Err("missing field `source` in package")
+                    let .Some(plugins) = item.get("plugins") else { return .Err("missing field `plugins` in package") }
+                    let .Array { items: plist } = plugins else { return .Err("package.plugins must be an array") }
+                    let selected: Vec<str> = []
+                    for p in plist {
+                        let .Str { v } = p else { return .Err("package.plugins entries must be strings") }
+                        selected.push(v.clone())
+                    }
+                    specs.push(.Collection { source, plugins: selected })
+                },
+                _ => return .Err("package must be a string or table"),
+            }
+        }
+    }
+    let effective = barman_blood.package_spec.effective_packages(specs.view_of())
+    let out: Vec<str> = []
+    for pkg in effective { out.push(pkg.source.clone()) }
+    .Ok(out)
+}
+
+fn valid_revision(text: str) -> bool {
+    if text.len() != 40 { return false }
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+fn remote_head(declaration: str, owner: str, repo: str) -> Result<str, str> needs { std.sys.Process } {
+    let url = "https://github.com/${owner}/${repo}.git"
+    let git = std.sys.command("/bin/sh")
+    git.args.push("-c")
+    git.args.push("GIT_TERMINAL_PROMPT=0 exec git ls-remote \"$1\" HEAD")
+    git.args.push("barman-git")
+    git.args.push(url)
+    let output = std.sys.Process.run(git) catch {
+        std.sys.Nonzero { output } => return .Err("fetch ${declaration}: ${output.stderr.trim()}"),
+        std.sys.IoError { .. } => return .Err("fetch ${declaration}: cannot execute git"),
+    }
+    let parts = output.stdout.trim().split("\t")
+    if parts.is_empty() { return .Err("Git source ${declaration} returned an invalid HEAD revision") }
+    let revision = parts[0].clone()
+    if !valid_revision(revision) { return .Err("Git source ${declaration} returned an invalid HEAD revision") }
+    .Ok(revision)
+}
+
+fn locked_revision(lock: barman_blood.package_lock.LockFile, canonical: str) -> Result<Option<str>, str> {
+    let legacy = "${canonical}.git"
+    let canonical_value: Option<str> = .None
+    let legacy_value: Option<str> = .None
+    for (key, revision) in lock.packages {
+        if key == canonical { canonical_value = .Some(revision.clone()) }
+        if key == legacy { legacy_value = .Some(revision.clone()) }
+    }
+    if canonical_value is .Some(a) && legacy_value is .Some(b) && a != b {
+        return .Err("lockfile pins conflicting revisions for `${canonical}` and `${legacy}`")
+    }
+    if canonical_value is .Some(_) { return .Ok(canonical_value) }
+    .Ok(legacy_value)
+}
+
+fn check_updates(config_path: str, sources: [str]) -> Result<Vec<Update>, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let git_sources = std.Map.new<str, (str, str)>()
+    for declaration in sources {
+        let parsed = match barman_blood.package_sources.source(declaration.clone()) {
+            .Ok(value) => value,
+            .Err(e) => return .Err(e.message),
+        }
+        match parsed {
+            .Local(_) => (),
+            .Git { repo_key, owner, repo, .. } => {
+                if !git_sources.contains(repo_key.clone()) { git_sources.insert(repo_key, (owner, repo)) }
+            },
+        }
+    }
+    if git_sources.is_empty() { return .Ok([]) }
+    let paths = match barman_blood.package_sources.paths_for_config(config_path) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let lock = if std.sys.Fs.exists(paths.lock.clone()) ?? false {
+        let text = std.sys.Fs.read_text(paths.lock.clone()) catch { _ => return .Err("read ${paths.lock}: failed") }
+        let parsed = barman_blood.package_lock.parse(text)?
+        if parsed.version != 1 { return .Err("unsupported package lock version ${parsed.version}") }
+        parsed
+    } else {
+        barman_blood.package_lock.LockFile { version: 1, packages: [] }
+    }
+    let keys = git_sources.keys_view().clone()
+    let out: Vec<Update> = []
+    for key in keys {
+        let .Some(pair) = git_sources.get_view(key) else { continue }
+        let owner = pair.0.clone()
+        let repo = pair.1.clone()
+        let latest = remote_head(key.clone(), owner, repo)?
+        let locked = locked_revision(lock.clone(), key.clone())?
+        let differs = match locked.clone() { .Some(value) => value != latest, .None => true }
+        if differs {
+            out.push(Update { source: key.clone(), locked: locked.clone(), latest })
+        }
+    }
+    .Ok(out)
+}
+
+fn short(revision: str) -> str {
+    if revision.len() <= 7 { return revision.clone() }
+    revision[0..7]
+}
+
+fn format_updates(updates: [Update]) -> str {
+    if updates.is_empty() { return "all Git plugins are up to date\n" }
+    let output = ""
+    for update in updates {
+        match update.locked {
+            .Some(locked) => output.push("${update.source}: update available (${short(locked)} -> ${short(update.latest)})\n"),
+            .None => output.push("${update.source}: not pinned (remote ${short(update.latest)})\n"),
+        }
+    }
+    output.push("hint: run `barman plugin update` or `barman plugin update <plugin-id>` to update\n")
+    output
+}
+
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman_blood.config_snapshot.ConfigSnapshotFlock } {
     let argument: Option<str> = .None
     let config: Option<str> = .None
     let widgets: u64 = 0
@@ -51,19 +171,22 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
         .Some(value) => value,
         .None => barman_blood.default_config_path()?,
     }
-    let snapshot = barman_blood.config_snapshot.snapshot_layered(path)?
+    let snapshot = barman_blood.config_snapshot.snapshot_layered(path.clone())?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
     let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
     barman_blood.core_config.validate_value(layered.value.clone())?
-    if has_git_packages(layered.value) { return .Err("Git plugin update checks are not implemented yet") }
-    .Ok("all Git plugins are up to date\n\n")
+    let sources = package_sources(layered.value)?
+    let updates = check_updates(path, sources)?
+    .Ok("${format_updates(updates)}\n")
 }
 
 test "check rejects arguments options and reports local packages up to date" {
     provide { std.sys.Host, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
-        assert command(["check", "--verbose"]).is_err()
-        assert command(["check", "id"]).is_err()
-        assert command(["check", "--widget", "a=left"]).is_err()
-        assert command(["check", "--unknown"]).is_err()
+        provide { std.sys.SystemProcess } {
+            assert command(["check", "--verbose"]).is_err()
+            assert command(["check", "id"]).is_err()
+            assert command(["check", "--widget", "a=left"]).is_err()
+            assert command(["check", "--unknown"]).is_err()
+        }
     }
 }
