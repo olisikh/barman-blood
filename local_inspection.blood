@@ -77,6 +77,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
     let effective = barman_blood.package_spec.effective_packages(specs.clone())
     let layout_items: Vec<barman_blood.LayoutItem> = []
     let item_visible = std.BTreeMap.new<str, bool>()
+    let all_items = std.BTreeMap.new<str, barman_blood.content_model.Item>()
     let seen_packages = std.BTreeMap.new<str, bool>()
     let plugin_ids: Vec<str> = []
     let packages: u64 = 0
@@ -95,7 +96,8 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
         for item in declaration.items {
             let qualified = "${declaration.id}.${item.id}"
             layout_items.push(barman_blood.LayoutItem { plugin: declaration.id.clone(), id: item.id.clone(), visible: item.visible })
-            item_visible.insert(qualified, item.visible)
+            item_visible.insert(qualified.clone(), item.visible)
+            all_items.insert(qualified, item.clone())
         }
     }
     if value.get("plugins") is .Some(raw_plugins) {
@@ -103,6 +105,34 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
         for entry in entries {
             if !seen_packages.contains(entry.key) {
                 return .Err("settings supplied for package `${entry.key}` which is not listed in `packages`")
+            }
+        }
+    }
+    if value.get("items") is .Some(raw_items) {
+        let .Table(item_entries) = raw_items else { return .Err("items must be a TOML table") }
+        for entry in item_entries {
+            let key = entry.key.clone()
+            let matching = all_items.get_view(key)
+            if matching.is_none() { return .Err("item configuration `${key}` does not match a configured item") }
+            let config = match barman_blood.content_model.parse_item(entry.value.clone()) {
+                .Ok(value) => value,
+                .Err(message) => return .Err("item `${key}`: ${message}"),
+            }
+            let .Some(item) = matching else { return .Err("item configuration `${key}` does not match a configured item") }
+            let node_ids = barman_blood.content_model.content_node_ids(item.content.clone())
+            for node_id in config.nodes.keys_view() {
+                if !node_ids.contains(node_id) { return .Err("item `${key}` node `${node_id}` does not match a content node") }
+            }
+            if config.popup is .Some(popup_config) {
+                match item.popup {
+                    .Some(popup) => {
+                        let popup_ids = barman_blood.content_model.content_node_ids(popup.content.clone())
+                        for node_id in popup_config.nodes.keys_view() {
+                            if !popup_ids.contains(node_id) { return .Err("item `${key}` popup node `${node_id}` does not match a popup content node") }
+                        }
+                    },
+                    .None => return .Err("item `${key}` popup configuration does not match a configured popup"),
+                }
             }
         }
     }

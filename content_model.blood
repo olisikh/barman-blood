@@ -49,6 +49,21 @@ pub struct Item {
 }
 
 pub fn empty_meta() -> NodeMeta { NodeMeta { id: .None, action: .None, style: barman_blood.style_model.empty_style(), states: Map.new(), state: .None } }
+pub fn content_node_ids(content: Content) -> std.BTreeMap<str, bool> {
+    let ids = std.BTreeMap.new<str, bool>()
+    collect_node_ids(content, mut ids)
+    ids
+}
+
+fn collect_node_ids(content: Content, mut ids: std.BTreeMap<str, bool>) {
+    let meta = match content { .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta }
+    if meta.id is .Some(id) { ids.insert(id.clone(), true) }
+    match content {
+        .Row { children, .. } | .Column { children, .. } => for child in children { collect_node_ids(child, mut ids) },
+        _ => (),
+    }
+}
+
 pub fn validate_content(content: Content) -> Result<(), str> {
     let ids = std.BTreeMap.new<str, bool>()
     let leaves: u64 = 0

@@ -52,12 +52,6 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
     if has_empty_runtime(layered.value.clone())? {
         return .Ok("configuration OK: 0 package(s), 0 visible item(s)\n")
     }
-    if layered.value.get("items") is .Some(raw_items) {
-        if raw_items is .Table(_) {
-            let .Table(entries) = raw_items else { return .Err("invalid item configuration") }
-            if !entries.is_empty() { return .Err("config check with item style overrides is not implemented yet") }
-        }
-    }
     let report = barman_blood.local_inspection.inspect_config(raw, layered.value)?
     .Ok("configuration OK: ${report.packages} package(s), ${report.visible_items} visible item(s)\n")
 }
