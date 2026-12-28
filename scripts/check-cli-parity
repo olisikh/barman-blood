@@ -82,6 +82,31 @@ EOF
 mkdir -p "$work/m-missing-init"
 printf 'id="p"\nversion="1"\napi_version=1\n' > "$work/m-missing-init/plugin.toml"
 printf 'packages = ["%s/m-missing-init"]\n' "$work" > "$work/m-missing-init.toml"
+make_bad_plugin() {
+  name=$1
+  mkdir -p "$work/p-$name"
+  printf 'id="p"\nversion="1"\napi_version=1\n' > "$work/p-$name/plugin.toml"
+  cat > "$work/p-$name/init.lua"
+  printf 'packages = ["%s/p-%s"]\n' "$work" "$name" > "$work/p-$name.toml"
+}
+make_bad_plugin syntax <<'EOF'
+return {
+EOF
+make_bad_plugin non-table <<'EOF'
+return 5
+EOF
+make_bad_plugin init-error <<'EOF'
+return {items={}, init=function() error("boom") end}
+EOF
+make_bad_plugin bad-content <<'EOF'
+return {items={{id="x",content={type="bogus"}}}}
+EOF
+make_bad_plugin bad-handler <<'EOF'
+return {items={{id="x",content={type="text",text="ok"}}}, handlers={x={click=5}}}
+EOF
+make_bad_plugin undeclared-handler <<'EOF'
+return {items={{id="x",content={type="text",text="ok"}}}, handlers={missing={click=function() end}}}
+EOF
 
 
 check() {
@@ -193,3 +218,9 @@ check config check --config "$work/m-unsafe-entrypoint.toml"
 check config check --config "$work/m-unsafe-id.toml"
 check config check --config "$work/m-bad-animation.toml"
 check config check --config "$work/m-missing-init.toml"
+check config check --config "$work/p-syntax.toml"
+check config check --config "$work/p-non-table.toml"
+check config check --config "$work/p-init-error.toml"
+check config check --config "$work/p-bad-content.toml"
+check config check --config "$work/p-bad-handler.toml"
+check config check --config "$work/p-undeclared-handler.toml"

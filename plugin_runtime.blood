@@ -21,6 +21,22 @@ fn validate_manifest_context(manifest: barman_blood.plugin_manifest.Manifest) ->
     .Ok(())
 }
 
+fn lua_load_error(plugin_id: str, error: barman_blood.LuaError) -> str {
+    match error {
+        .LoadFailed { message, .. } => "plugin `${plugin_id}`: syntax error: ${message}",
+        .InitFailed { message, .. } => "plugin `${plugin_id}`: runtime error: ${message}",
+        .EntrypointNotTable { kind } => "plugin `${plugin_id}`: error converting Lua ${kind} to table",
+        _ => "plugin `${plugin_id}` failed to load",
+    }
+}
+
+fn lua_init_error(plugin_id: str, error: barman_blood.LuaError) -> str {
+    match error {
+        .InitFailed { message, .. } | .LoadFailed { message, .. } => "plugin `${plugin_id}`: runtime error: ${message}",
+        _ => "plugin `${plugin_id}` failed to initialize",
+    }
+}
+
 fn check_callback_field(mut plugin: barman_blood.LuaPlugin, name: str) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let value = try { barman_blood.lua_plugin_read_field(mut plugin, name)? } catch { _ => return .Err("cannot read `${name}`") }
     match value {
@@ -148,14 +164,16 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
         std.sys.IoError { kind, .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: ${barman_blood.plugin_manifest.describe_io(kind)}"),
         std.Malformed { .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: stream did not contain valid UTF-8"),
     }
-    let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
+    let plugin = try { barman_blood.lua_load_plugin_at(source, entry.clone())? } catch {
+        error => return .Err(lua_load_error(manifest.id.clone(), error)),
+    }
     defer barman_blood.lua_plugin_close(move plugin)
     check_callback_field(mut plugin, "init")?
     check_callback_field(mut plugin, "on_event")?
     check_callback_field(mut plugin, "shutdown")?
     let init_status = match barman_blood.lua_plugin_init(mut plugin, config_literal, context_literal) {
         .Ok(status) => status,
-        .Err(_) => return .Err("plugin `${manifest.id}` failed to initialize"),
+        .Err(error) => return .Err(lua_init_error(manifest.id.clone(), error)),
     }
     if init_status != 0 { return .Err("plugin `${manifest.id}` failed to initialize") }
     let raw_items = try { barman_blood.lua_plugin_read_field(mut plugin, "items")? } catch { _ => return .Err("plugin `${manifest.id}` items are invalid") }
@@ -269,10 +287,12 @@ pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Ru
         std.sys.IoError { kind, .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: ${barman_blood.plugin_manifest.describe_io(kind)}"),
         std.Malformed { .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: stream did not contain valid UTF-8"),
     }
-    let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
+    let plugin = try { barman_blood.lua_load_plugin_at(source, entry.clone())? } catch {
+        error => return .Err(lua_load_error(manifest.id.clone(), error)),
+    }
     let init_status = match barman_blood.lua_plugin_init(mut plugin, config_literal, context_literal) {
         .Ok(status) => status,
-        .Err(_) => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` failed to initialize") },
+        .Err(error) => { barman_blood.lua_plugin_close(move plugin); return .Err(lua_init_error(manifest.id.clone(), error)) },
     }
     if init_status != 0 {
         barman_blood.lua_plugin_close(move plugin)
@@ -330,6 +350,7 @@ pub fn runtime_event(mut runtime: Runtime, kind: str, item: Option<str>, arg_lit
     }
     match barman_blood.lua_plugin_call_event(mut runtime.plugin, keys.view_of(), arg_literal) {
         .Ok(value) => .Ok(value),
+        .Err(.InitFailed { message, .. }) | .Err(.LoadFailed { message, .. }) => .Err("plugin `${runtime.id}`: runtime error: ${message}"),
         .Err(_) => .Err("plugin `${runtime.id}` event failed"),
     }
 }
