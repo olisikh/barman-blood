@@ -66,7 +66,7 @@ fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
     true
 }
 
-pub fn select_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn select_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
     let config_path = match opts.config {
         .Some(value) => value,
@@ -125,9 +125,11 @@ pub fn select_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.
     let edited = try { toml.set_value(edited, "layout.right", raw_array(right))? } catch { _ => return .Err("update layout.right failed") }
     let new_layers = barman_blood.config_layers.parse(edited.clone(), snap.defaults)?
     let _ = barman_blood.local_inspection.inspect_config(config_path.clone(), new_layers.value)?
-    if host_running() { return .Err("layout reload with a running host is not implemented yet") }
     let mode = if snap.user is .Some(_) { let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }; 0o777 & std.sys.stat_mode(stat).to_u32() } else { 0o600 }
     barman_blood.config_layout_edit.publish_user_text(config_path, edited, mode)?
+    if barman_blood.host_reload.reload_if_running()? {
+        return .Ok("layout updated and active host reloaded\n")
+    }
     .Ok("layout updated; Barman is not running\n")
 }
 

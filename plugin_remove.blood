@@ -74,7 +74,7 @@ fn layout_arrays(value: toml.Value) -> Result<(Vec<str>, Vec<str>, Vec<str>), st
     ))
 }
 
-pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
     let config_path = match opts.config.clone() {
         .Some(value) => value,
@@ -159,12 +159,14 @@ pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.
             edited = next
         }
     }
-    if host_running() { return .Err("plugin removal with a running host is not implemented yet") }
     let mode = if snap.user is .Some(_) {
         let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }
         0o777 & std.sys.stat_mode(stat).to_u32()
     } else { 0o600 }
     barman_blood.config_layout_edit.publish_user_text(config_path, edited, mode)?
+    if barman_blood.host_reload.reload_if_running()? {
+        return .Ok("plugin removed and active host reloaded\n")
+    }
     .Ok("plugin removed; Barman is not running\n")
 }
 

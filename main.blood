@@ -54,12 +54,12 @@ pub fn main() -> u8 {
             config_path(options.view_of())
         } else if args.len() >= 2 && args[0] == "config" && args[1] == "show" {
             let options = args.slice(2, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 config_show(options.view_of())
             }
         } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "update" {
             let options = args.slice(1, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.sys.SystemProcess } {
                     provide { std.Unsafe } {
                         provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
@@ -73,7 +73,7 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "install" {
             let options = args.slice(1, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.sys.SystemProcess } {
                     provide { std.Unsafe } {
                         provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
@@ -87,7 +87,7 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "remove" {
             let options = args.slice(1, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.Unsafe } {
                     provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                         match barman_blood.plugin_remove.remove_command(options.view_of()) {
@@ -99,7 +99,7 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "check" {
             let options = args.slice(1, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.sys.SystemProcess } {
                     match barman_blood.plugin_check.command(options.view_of()) {
                         .Ok(message) => CommandResult { message, exit_code: 0 },
@@ -169,7 +169,7 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "select" {
             let options = args.slice(3, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.Unsafe } {
                     provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                         match barman_blood.config_layout_select.select_command(options.view_of()) {
@@ -181,7 +181,7 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "move" {
             let options = args.slice(3, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 match barman_blood.config_layout_edit.move_command(options.view_of()) {
                     .Ok(message) => CommandResult { message, exit_code: 0 },
                     .Err(message) => error(message),
@@ -189,7 +189,7 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "show" {
             let options = args.slice(3, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 match barman_blood.config_layout.show(options.view_of()) {
                     .Ok(message) => CommandResult { message, exit_code: 0 },
                     .Err(message) => error(message),
@@ -197,7 +197,7 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 2 && args[0] == "config" && args[1] == "check" {
             let options = args.slice(2, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
           provide { std.Unsafe } {
             provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                 match barman_blood.config_check.command(options.view_of()) {
@@ -209,7 +209,7 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 2 && args[0] == "config" && args[1] == "view" {
             let options = args.slice(2, args.len())
-            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 match barman_blood.config_view.command(options.view_of()) {
                     .Ok(message) => CommandResult { message, exit_code: 0 },
                     .Err(message) => error(message),

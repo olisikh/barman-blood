@@ -1,8 +1,7 @@
 namespace barman_blood.host_run
 
-/// Foreground IPC host. It validates the configuration and local plugin
-/// declarations, owns the runtime lock/socket, and serves status/plugins/reload/
-/// stop. AppKit bar rendering and plugin init/event execution remain unwired.
+/// Foreground IPC and AppKit host. Loads configuration, opens the bar panel,
+/// serves status/plugins/reload/stop, and rebuilds on accepted reload requests.
 pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let path: Option<str> = .None
     let index = 0
@@ -21,30 +20,36 @@ pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.
         .Some(value) => value,
         .None => barman_blood.default_config_path()?,
     }
-    let snapshot = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
-    let user = match snapshot.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
-    barman_blood.core_config.validate_value(layered.value.clone())?
-    let report = barman_blood.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
-    let bar = match barman_blood.config_parse.parse_value(layered.value.get("bar")) {
-        .Ok(value) => value,
-        .Err(message) => return .Err(message),
-    }
-    let plugins = report.plugin_ids.clone()
-    let window = barman_blood.bar_render.render(report, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone()) catch { _ => 0u64 }
-    defer {
-        barman_blood.appkit_bar.close(window) catch { _ => () }
-    }
     let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
     let socket = std.path.join(home, ".config/barman/run/barman.sock")
-    let status = barman_blood.daemon_runtime.Snapshot {
-        pid: std.sys.Process.pid(),
-        state: "running",
-        config: config_path,
-        plugins: plugins,
-        diagnostics: [],
+    loop {
+        let snapshot = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
+        let user = match snapshot.user { .Some(text) => text, .None => "" }
+        let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
+        barman_blood.core_config.validate_value(layered.value.clone())?
+        let report = barman_blood.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+        let bar = match barman_blood.config_parse.parse_value(layered.value.get("bar")) {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message.clone()),
+        }
+        let plugins: Vec<(str, str)> = []
+        for plugin_id in report.plugin_ids.clone() { plugins.push((plugin_id.clone(), "running".clone())) }
+        let window = barman_blood.bar_render.render(report, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone()) catch { _ => 0u64 }
+        let status = barman_blood.daemon_runtime.Snapshot {
+            pid: std.sys.Process.pid(),
+            state: "running",
+            config: config_path.clone(),
+            plugins: plugins,
+            diagnostics: [],
+        }
+        let result = barman_blood.daemon_runtime.serve_at_with_appkit(socket.clone(), status)
+        barman_blood.appkit_bar.close(window) catch { _ => () }
+        match result {
+            .Ok(true) => continue,
+            .Ok(false) => return .Ok(()),
+            .Err(message) => return .Err(message.clone()),
+        }
     }
-    barman_blood.daemon_runtime.serve_at_with_appkit(socket, status)
 }
 
 test "rejects unknown host arguments" {

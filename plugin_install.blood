@@ -126,7 +126,7 @@ fn unique(items: [str], needle: str) -> bool {
     true
 }
 
-pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
     let config_path = match opts.config.clone() {
         .Some(value) => value,
@@ -340,12 +340,14 @@ pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std
     if git_prepared is .None {
         let _ = barman_blood.local_inspection.inspect_config(config_path.clone(), new_layers.value)?
     }
-    if host_running() { return .Err("plugin installation with a running host is not implemented yet") }
     let mode = if snap.user is .Some(_) { let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }; 0o777 & std.sys.stat_mode(stat).to_u32() } else { 0o600 }
     barman_blood.config_layout_edit.publish_user_text(config_path, edited, mode)?
     if git_prepared is .Some(prepared) {
         let .Some(git) = git_prepared else { return .Err("missing git preparation") }
         barman_blood.git_packages.write_lock_file(git.lock_path, git.lock)?
+    }
+    if barman_blood.host_reload.reload_if_running()? {
+        return .Ok("plugin installed and active host reloaded\n")
     }
     .Ok("plugin installed; Barman is not running\n")
 }

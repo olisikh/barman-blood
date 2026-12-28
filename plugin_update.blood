@@ -71,7 +71,7 @@ fn has_git_packages(specs: [barman_blood.package_spec.PackageSpec]) -> bool {
     false
 }
 
-pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
     let config_path = match opts.config {
         .Some(value) => value,
@@ -105,12 +105,18 @@ pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.
             .Git { .. } => {
                 let updated = barman_blood.git_packages.prepare_update(config_path, source)?
                 barman_blood.git_packages.write_lock_file(updated.lock_path, updated.lock)?
+                if barman_blood.host_reload.reload_if_running()? {
+                    return .Ok("plugin updated and active host reloaded\n")
+                }
                 .Ok("plugin updated; Barman is not running\n")
             },
         }
     } else {
         if !has_git_packages(specs.view_of()) {
             let _ = barman_blood.local_inspection.inspect_config(config_path, layered.value)?
+            if barman_blood.host_reload.reload_if_running()? {
+                return .Ok("Preparing plugin update...\nNo Git plugins to update; reloading configuration...\nValidating updated configuration...\nPublishing updated plugin state...\nplugin update sweep completed and active host reloaded\n")
+            }
             return .Ok("Preparing plugin update...\nNo Git plugins to update; reloading configuration...\nValidating updated configuration...\nPublishing updated plugin state...\nplugin update sweep completed; Barman is not running\n")
         }
         let repos: Vec<(str, str)> = []
@@ -134,6 +140,9 @@ pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.
             let updated = barman_blood.git_packages.prepare_update(config_path.clone(), source)?
             std.sys.Stdio.write_out("[${i + 1}/${repos.len()}] Updated source `${key}`...\n") catch { _ => () }
             barman_blood.git_packages.write_lock_file(updated.lock_path, updated.lock)?
+        }
+        if barman_blood.host_reload.reload_if_running()? {
+            return .Ok("plugin update sweep completed and active host reloaded\n")
         }
         .Ok("plugin update sweep completed; Barman is not running\n")
     }

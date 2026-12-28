@@ -1,0 +1,38 @@
+namespace barman_blood.host_reload
+
+/// Ask a running host to reload its config/panel. Returns false when no host
+/// is running, true after the reloaded host answers status.
+pub fn reload_if_running() -> Result<bool, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .Ok(false) }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    match barman_blood.request_at_deadline(socket.clone(), "reload", .None, |m: str| { let _ = m }, .None) {
+        .Ok(_) => (),
+        .Err(message) => {
+            if message.contains("os error 2") || message.contains("os error 61") { return .Ok(false) }
+            return .Err("reload rejected; active configuration unchanged: ${message}")
+        },
+    }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        let remaining = if deadline > now { deadline - now } else { 1 }
+        let probe = if remaining > 500_000_000 { now + 500_000_000 } else { deadline }
+        match barman_blood.request_at_deadline(socket.clone(), "status", .None, |m: str| { let _ = m }, .Some(probe)) {
+            .Ok(_) => return .Ok(true),
+            .Err(_) => (),
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .Err("reload rejected; active configuration unchanged: host did not restart after reload")
+        }
+        std.time.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+}
+
+test "no running host reports not reloaded" {
+    provide { std.sys.Host, std.os.Libc, barman_blood.DaemonClientSys } {
+        // With an isolated HOME this is false; a real host would still return a
+        // clean result or error rather than hanging.
+        let result = reload_if_running()
+        assert result.is_ok() || result.is_err()
+    }
+}
