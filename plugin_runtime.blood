@@ -246,6 +246,65 @@ pub fn runtime_event(mut runtime: Runtime, kind: str, item: Option<str>, arg_lit
     }
 }
 
+fn validate_update(update: barman_blood.content_model.ItemUpdate, items: [barman_blood.content_model.Item]) -> Result<(), str> {
+    let declared = false
+    for item in items { if item.id == update.id { declared = true } }
+    if update.id.is_empty() || !declared { return .Err("invalid event update item ID `${update.id}`") }
+    if update.display is .Some(.Set(selector)) && selector.trim().is_empty() {
+        return .Err("event update `${update.id}` display must be non-empty")
+    }
+    if update.content is .Some(content) {
+        if barman_blood.content_model.validate_content(content) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
+    }
+    if update.popup is .Some(popup) {
+        if barman_blood.content_model.validate_popup(popup) is .Err(e) { return .Err("event update `${update.id}` popup ${e}") }
+    }
+    if update.foreground is .Some(color) && !barman_blood.bar_config.valid_color(color) {
+        return .Err("event update `${update.id}` foreground must be a #RRGGBB or #RRGGBBAA color")
+    }
+    if update.background is .Some(color) && !barman_blood.bar_config.valid_color(color) {
+        return .Err("event update `${update.id}` background must be a #RRGGBB or #RRGGBBAA color")
+    }
+    if update.style is .Some(style) {
+        if barman_blood.style_model.validate_style(style) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
+    }
+    if update.states is .Some(states) {
+        for name in states.keys_view() {
+            if states.get_view(name) is .Some(style) {
+                if barman_blood.style_model.validate_style(style.clone()) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
+            }
+        }
+    }
+    if update.menu is .Some(menu) {
+        for entry in menu {
+            if entry.separator && (entry.id is .Some(_) || entry.title is .Some(_)) {
+                return .Err("event update `${update.id}` separator must not have id or title")
+            }
+            if !entry.separator {
+                let missing_id = match entry.id { .Some(id) => id.is_empty(), .None => true }
+                let missing_title = match entry.title { .Some(title) => title.is_empty(), .None => true }
+                if missing_id || missing_title { return .Err("event update `${update.id}` menu entries need id and title") }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Decode and validate a callback result as typed item updates.
+pub fn runtime_event_updates(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Vec<barman_blood.content_model.ItemUpdate>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+    let raw = runtime_event(mut runtime, kind, item, arg_literal)?
+    let .Some(value) = raw else { return .Ok([]) }
+    let converted = barman_blood.to_toml(move value)?
+    let updates = barman_blood.content_model.parse_updates(converted)?
+    let seen = std.BTreeMap.new<str, bool>()
+    for update in updates.clone() {
+        if seen.contains(update.id) { return .Err("invalid or repeated event update item ID `${update.id}`") }
+        seen.insert(update.id.clone(), true)
+        validate_update(update, runtime.items.view_of())?
+    }
+    .Ok(updates)
+}
+
 pub fn runtime_close(move runtime: Runtime) needs { barman_blood.Lua54 } {
     let Runtime { id: _, items: _, plugin } = move runtime
     barman_blood.lua_plugin_close(move plugin)
@@ -257,7 +316,7 @@ test "runtime dispatches on_event and item handlers with decoded updates" {
             let temp = std.r#test.TempDir.with_prefix("barman-plugin-events")?
             defer std.r#test.TempDir.close_quiet(move temp)
             std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?
-            std.sys.write_text("${temp.path()}/init.lua", "return {items={{id='time',content={type='text',text='x'}}}, on_event=function(ev) return {{id='time',text=ev.type}} end, handlers={time={click=function(ev) return {{id='time',text=ev.action}} end}}}")?
+            std.sys.write_text("${temp.path()}/init.lua", "return {items={{id='time',content={type='text',text='x'}}}, on_event=function(ev) return {{id='time',text=ev.type}} end, handlers={time={click=function(ev) return {{id='time',content={type='text',text=ev.action}}} end}}}")?
             let runtime = match load_runtime(temp.path(), .None) { .Ok(value) => value, .Err(_) => { assert false; return } }
             defer runtime_close(move runtime)
             let global = match runtime_event(mut runtime, "tick", .None, "{type='tick'}") { .Ok(value) => value, .Err(_) => { assert false; return } }
@@ -266,6 +325,9 @@ test "runtime dispatches on_event and item handlers with decoded updates" {
             assert item is .Some(.Table { .. })
             let none = match runtime_event(mut runtime, "click", .Some("time"), "{type='click',action='open'}") { .Ok(value) => value, .Err(_) => { assert false; return } }
             assert none is .Some(.Table { .. })
+            let updates = match runtime_event_updates(mut runtime, "click", .Some("time"), "{type='click',action='open'}") { .Ok(value) => value, .Err(_) => { assert false; return } }
+            assert updates.len() == 1
+            assert updates[0].id == "time"
         }
     }
 }

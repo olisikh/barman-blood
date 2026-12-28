@@ -446,6 +446,90 @@ test "content deserialization applies shape required and unknown-field rules" {
     let invalid = toml.parse("type='image'\nsource='x'\nwidth=1\nheight=1\ntext='x'\n") ?? .Bool(false)
     assert parse_content(invalid) == .Err("content `image` only accepts source, width, height, fit, template and style")
 }
+@derive(std.Eq)
+pub enum DisplayUpdate {
+    Set(str)
+    Clear
+}
+
+@derive(std.Eq)
+pub struct ItemUpdate {
+    pub id: str,
+    pub position: Option<Position>,
+    pub content: Option<Content>,
+    pub visible: Option<bool>,
+    pub padding: Option<u32>,
+    pub foreground: Option<str>,
+    pub background: Option<str>,
+    pub display: Option<DisplayUpdate>,
+    pub style: Option<barman_blood.style_model.Style>,
+    pub states: Option<Map<str, barman_blood.style_model.Style>>,
+    pub state: Option<str>,
+    pub menu: Option<Vec<MenuItemSpec>>,
+    pub popup: Option<Popup>,
+}
+
+pub fn parse_update(value: toml.Value) -> Result<ItemUpdate, str> {
+    if !is_table(value.clone()) { return .Err("event update must be a table") }
+    check_fields(value.clone(), "item update", ["id", "position", "content", "visible", "padding", "foreground", "background", "display", "style", "states", "state", "menu", "popup"])?
+    let id = value.get_str("id") ?? return .Err("missing field `id`")
+    let position: Option<Position> = .None
+    if value.get("position") is .Some(x) { position = .Some(parse_position(x)?) }
+    let content: Option<Content> = .None
+    if value.get("content") is .Some(x) { content = .Some(parse_content(x)?) }
+    let visible: Option<bool> = .None
+    if value.get("visible") is .Some(x) {
+        let .Bool(flag) = x else { return .Err("item.visible must be a boolean") }
+        visible = .Some(flag)
+    }
+    let padding = match optional_u32(value.clone(), "padding", "item.padding") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let foreground = match optional_string(value.clone(), "foreground", "item.foreground") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let background = match optional_string(value.clone(), "background", "item.background") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let display: Option<DisplayUpdate> = .None
+    if value.get("display") is .Some(x) {
+        if x is .Bool { let .Bool(false) = x else { return .Err("display must be a selector or false") }; display = .Some(.Clear) }
+        else if x is .Str(_) { let .Str(s) = x else { return .Err("display must be a selector or false") }; display = .Some(.Set(s.clone())) }
+        else { return .Err("display must be a selector or false") }
+    }
+    let style: Option<barman_blood.style_model.Style> = .None
+    if value.get("style") is .Some(x) { style = .Some(parse_style(x)?) }
+    let states: Option<Map<str, barman_blood.style_model.Style>> = .None
+    if value.get("states") is .Some(x) {
+        let .Table(entries) = x else { return .Err("states must be a table") }
+        let map = Map.new<str, barman_blood.style_model.Style>()
+        for entry in entries { map.insert(entry.key.clone(), parse_style(entry.value)?) }
+        states = .Some(map)
+    }
+    let state = match optional_string(value.clone(), "state", "item.state") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let menu: Option<Vec<MenuItemSpec>> = .None
+    if value.get("menu") is .Some(x) { menu = .Some(parse_menu(x)?) }
+    let popup: Option<Popup> = .None
+    if value.get("popup") is .Some(x) { popup = .Some(parse_popup(x)?) }
+    .Ok(ItemUpdate { id: id.clone(), position, content, visible, padding, foreground, background, display, style, states, state, menu, popup })
+}
+
+pub fn parse_updates(value: toml.Value) -> Result<Vec<ItemUpdate>, str> {
+    let .Array { items } = value else { return .Err("event updates must be an array") }
+    let out: Vec<ItemUpdate> = []
+    for item in items { out.push(parse_update(item)?) }
+    .Ok(out)
+}
+
+test "decodes item updates including display clear and selector" {
+    let update = toml.parse("id='time'\ndisplay='calendar'\ncontent={type='text',text='x'}\nstyle={foreground='#fff'}") ?? .Bool(false)
+    let parsed = parse_update(update)
+    assert parsed.is_ok()
+    let .Ok(value) = parsed else { return }
+    assert value.id == "time"
+    assert value.display is .Some(.Set(_))
+    let clear = toml.parse("id='time'\ndisplay=false\n") ?? .Bool(false)
+    assert parse_update(clear).is_ok()
+    let bad = toml.parse("id='time'\ndisplay=true\n") ?? .Bool(false)
+    assert parse_update(bad).is_err()
+    let invalid = toml.parse("id='time'\nextra=1\n") ?? .Bool(false)
+    assert parse_update(invalid).is_err()
+}
+
 test "decodes item declarations with style menu popup and visible defaults" {
     let doc = toml.parse("id='clock'\n[content]\ntype='text'\ntext='12:00'\n[[menu]]\nseparator=true\n[[menu]]\nid='open'\ntitle='Open'\nchecked=true\n[popup]\ntrigger='click'\nplacement='above'\n[popup.content]\ntype='text'\ntext='details'\n") ?? .Bool(false)
     let item = parse_item_declaration(doc)
