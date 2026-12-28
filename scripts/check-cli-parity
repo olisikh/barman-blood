@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Compare implemented CLI slices against a compiled reference Barman binary.
+set -eu
+if [ "$#" -ne 2 ]; then
+  echo "usage: $0 REFERENCE_BARMAN BLOOD_BARMAN" >&2
+  exit 2
+fi
+reference=$1
+port=$2
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/dir"
+printf 'value = 1\n' > "$work/dir/config.toml"
+ln -s "$work/dir/config.toml" "$work/link"
+ln -s "$work/missing" "$work/dangling"
+
+check() {
+  set +e
+  "$reference" "$@" >"$work/reference.out" 2>"$work/reference.err"
+  reference_status=$?
+  "$port" "$@" >"$work/port.out" 2>"$work/port.err"
+  port_status=$?
+  set -e
+  if [ "$reference_status" -ne "$port_status" ] ||
+    ! cmp -s "$work/reference.out" "$work/port.out" ||
+    ! cmp -s "$work/reference.err" "$work/port.err"; then
+    printf 'mismatch for:' >&2
+    printf ' %q' "$@" >&2
+    printf '\nreference exit %s, port exit %s\n' "$reference_status" "$port_status" >&2
+    diff -u "$work/reference.out" "$work/port.out" >&2 || :
+    diff -u "$work/reference.err" "$work/port.err" >&2 || :
+    exit 1
+  fi
+  printf 'ok:'
+  printf ' %q' "$@"
+  printf '\n'
+}
+
+check
+check invalid-command
+check config
+check config invalid-action
+check plugin
+check server
+check server help
+check server --help
+check server -h
+check config path
+check config path --config "$work/dir/config.toml"
+check config path --config "$work/link"
+check config path --config "$work/dangling"
+check config path -c "$work/missing"
+check config path --config
+check config path --unknown
+check config path --config first -c "$work/dir/config.toml"
