@@ -161,6 +161,18 @@ pub fn main() -> u8 {
                     .Err(message) => error(message),
                 }
             }
+        } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "select" {
+            let options = args.slice(3, args.len())
+            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+                provide { std.Unsafe } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                        match barman_blood.config_layout_select.select_command(options.view_of()) {
+                            .Ok(message) => CommandResult { message, exit_code: 0 },
+                            .Err(message) => error(message),
+                        }
+                    }
+                }
+            }
         } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "move" {
             let options = args.slice(3, args.len())
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
