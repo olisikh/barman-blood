@@ -26,6 +26,18 @@ extern service Lua54 {
     fn is_integer(state: std.ffi.Ptr<u8>, index: i32) -> i32 = "lua_isinteger"
     fn to_pointer(state: std.ffi.Ptr<u8>, index: i32) -> Option<std.ffi.Ptr<u8>> = "lua_topointer"
     fn copy(state: std.ffi.Ptr<u8>, from: i32, to: i32) = "lua_copy"
+    fn set_global(state: std.ffi.Ptr<u8>, name: std.ffi.CStr) = "lua_setglobal"
+    fn push_number(state: std.ffi.Ptr<u8>, value: f64) = "lua_pushnumber"
+}
+
+@repr(C)
+struct Timespec {
+    tv_sec: i64
+    tv_nsec: i64
+}
+
+extern service MonotonicSys {
+    fn clock_gettime(clock_id: i32, mut ts: Timespec) -> i32 = "clock_gettime"
 }
 
 pub extern service LuaTrampolines {
@@ -39,6 +51,10 @@ pub extern service LuaTrampolines {
     fn reserve() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
     @c_symbol("barman_lua_ref_trampoline")
     fn ref_top() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
+    @c_symbol("barman_lua_bootstrap_trampoline")
+    fn bootstrap() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
+    @c_symbol("barman_lua_monotonic_trampoline")
+    fn monotonic() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
 }
 
 @c_fn("barman_lua_openlibs_trampoline")
@@ -69,6 +85,24 @@ pub fn reserve_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54 } {
     let reserved = Lua54.check_stack(state, requested + 4)
     Lua54.push_integer(state, reserved.to_i64())
     1
+}
+
+@c_fn("barman_lua_monotonic_trampoline")
+pub fn monotonic_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54, MonotonicSys } {
+    let .Some(state) = ctx else { return 0 }
+    let ts = Timespec { tv_sec: 0, tv_nsec: 0 }
+    if MonotonicSys.clock_gettime(6, mut ts) != 0 { Lua54.push_number(state, 0.0); return 1 }
+    let seconds = ts.tv_sec.to_f64() + ts.tv_nsec.to_f64() / 1_000_000_000.0
+    Lua54.push_number(state, seconds)
+    1
+}
+
+@c_fn("barman_lua_bootstrap_trampoline")
+pub fn bootstrap_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54, LuaTrampolines } {
+    let .Some(state) = ctx else { return 0 }
+    Lua54.push_cclosure(state, LuaTrampolines.monotonic(), 0)
+    Lua54.set_global(state, c"__barman_monotonic")
+    0
 }
 
 @c_fn("barman_lua_ref_trampoline")
@@ -267,8 +301,11 @@ pub fn lua_plugin_read_field(mut plugin: LuaPlugin, name: str) -> Option<LuaValu
 /// Invoke the plugin's exported `init` function with config and context tables
 /// supplied as Lua table literals. Returns Lua's call status (0 on success or
 /// when init is absent). All Lua stack operations stay inside protected calls.
-pub fn lua_plugin_init(mut plugin: LuaPlugin, config_literal: str, context_literal: str) -> Result<i32, LuaError> needs { Lua54, LuaTrampolines, std.Unsafe } {
+pub fn lua_plugin_init(mut plugin: LuaPlugin, config_literal: str, context_literal: str) -> Result<i32, LuaError> needs { Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
     let handle = plugin.state.handle
+    Lua54.push_cclosure(handle, LuaTrampolines.bootstrap(), 0)
+    let bootstrap_status = Lua54.protected_call(handle, 0, 0, 0, 0, .None)
+    if bootstrap_status != 0 { Lua54.set_top(handle, 0); return .Err(.InitFailed { status: bootstrap_status }) }
     let chunk = "return ${config_literal}, ${context_literal}"
     let bytes = std.bytes.of_str(chunk)
     let loaded = Lua54.load_buffer(handle, bytes.view_of(), c"=barman-init-args", .None)
@@ -393,14 +430,14 @@ pub fn lua_plugin_close(move plugin: LuaPlugin) needs { Lua54 } {
 }
 
 test "Lua 5.4 syntax and standard library run" {
-    provide { Lua54, LuaTrampolines } {
+    provide { Lua54, LuaTrampolines, MonotonicSys } {
         let status = run("local function twice(x) return x * 2 end; assert(_VERSION == 'Lua 5.4'); assert(twice(21) == 42); assert(string.packsize('!I4') == 4); assert(table.unpack({ 'lua', '5.4' }) == 'lua', '5.4')")
         assert status == 0
     }
 }
 
 test "plugin table persists and callback lookup bypasses metatables" {
-    provide { Lua54, LuaTrampolines } {
+    provide { Lua54, LuaTrampolines, MonotonicSys } {
         let plugin = lua_load_plugin("local n=0; return setmetatable({on_event=function() n=n+1; if n>2 then error('limit') end end, ['café']=function() end}, {__index=function() error('metatable invoked') end})")?
         defer lua_plugin_close(move plugin)
         assert lua_plugin_has_callback(mut plugin, "on_event")
@@ -415,7 +452,7 @@ test "plugin table persists and callback lookup bypasses metatables" {
 }
 
 test "raw field snapshots preserve nested arrays maps and scalar types" {
-    provide { Lua54, LuaTrampolines, std.Unsafe } {
+    provide { Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
         let plugin = lua_load_plugin("return {label='ok',enabled=true,count=7,ratio=1.5,items={'a',false,3},run=function() end,nested={value='child'}}")?
         defer lua_plugin_close(move plugin)
         let missing = lua_plugin_read_field(mut plugin, "missing")?
@@ -440,7 +477,7 @@ test "raw field snapshots preserve nested arrays maps and scalar types" {
 }
 
 test "raw snapshot cycles and malformed utf8 fail and later reads recover" {
-    provide { Lua54, LuaTrampolines, std.Unsafe } {
+    provide { Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
         let plugin = lua_load_plugin("local t={}; t.self=t; return {cycle=t,bad=string.char(255),good={answer=42}}")?
         defer lua_plugin_close(move plugin)
         let cycle = try { lua_plugin_read_field(mut plugin, "cycle")? }
@@ -454,7 +491,7 @@ test "raw snapshot cycles and malformed utf8 fail and later reads recover" {
 }
 
 test "init receives config and context tables and mutates exported state" {
-    provide { Lua54, LuaTrampolines, std.Unsafe } {
+    provide { Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
         let plugin = lua_load_plugin("local e={items={}}; e.init=function(config,ctx) e.items[1]={id=ctx.plugin_id, text=config.greeting} end; return e")?
         defer lua_plugin_close(move plugin)
         let status = lua_plugin_init(mut plugin, "{greeting='hi'}", "{plugin_id='clock', cache_dir='/tmp'}") catch { _ => { assert false; return } }
@@ -469,7 +506,7 @@ test "init receives config and context tables and mutates exported state" {
 }
 
 test "nested callback receives literal argument and returns decoded updates" {
-    provide { Lua54, LuaTrampolines, std.Unsafe } {
+    provide { Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
         let plugin = lua_load_plugin("return {handlers={time={click=function(ev) return {{id='time', text='clicked:'..ev.kind}} end}}, on_event=function(ev) return nil end}")?
         defer lua_plugin_close(move plugin)
         let arg = "{kind='click'}"
@@ -484,7 +521,7 @@ test "nested callback receives literal argument and returns decoded updates" {
 }
 
 test "plugin entrypoint must return a table" {
-    provide { Lua54, LuaTrampolines } {
+    provide { Lua54, LuaTrampolines, MonotonicSys } {
         let bad = try { lua_load_plugin("return 42")? }
         match move bad {
             .Ok(plugin) => {
@@ -497,7 +534,7 @@ test "plugin entrypoint must return a table" {
 }
 
 test "plugin syntax and initialization failures are distinct" {
-    provide { Lua54, LuaTrampolines } {
+    provide { Lua54, LuaTrampolines, MonotonicSys } {
         let syntax = try { lua_load_plugin("local = bad")? }
         match move syntax {
             .Ok(plugin) => {
@@ -518,7 +555,7 @@ test "plugin syntax and initialization failures are distinct" {
 }
 
 test "state persists across chunks and recovers after errors" {
-    provide { Lua54, LuaTrampolines } {
+    provide { Lua54, LuaTrampolines, MonotonicSys } {
         let state = lua_create()?
         defer lua_close(move state)
         assert lua_execute(mut state, "answer = 42") == 0
@@ -529,20 +566,20 @@ test "state persists across chunks and recovers after errors" {
 }
 
 test "runtime errors are reported without terminating the host" {
-    provide { Lua54, LuaTrampolines } {
+    provide { Lua54, LuaTrampolines, MonotonicSys } {
         assert run("error('expected test failure')") != 0
         assert run("assert(true)") == 0
     }
 }
 
 test "source is length-delimited rather than truncated at NUL" {
-    provide { Lua54, LuaTrampolines } {
+    provide { Lua54, LuaTrampolines, MonotonicSys } {
         assert run("return 1\0this is not valid Lua") != 0
     }
 }
 
 test "malformed Lua is rejected by the parser" {
-    provide { Lua54, LuaTrampolines } {
+    provide { Lua54, LuaTrampolines, MonotonicSys } {
         let status = run("local = not valid Lua")
         assert status != 0
     }

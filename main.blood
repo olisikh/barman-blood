@@ -62,7 +62,7 @@ pub fn main() -> u8 {
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.sys.SystemProcess } {
                     provide { std.Unsafe } {
-                        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                             match barman_blood.plugin_update.update_command(options.view_of()) {
                                 .Ok(message) => CommandResult { message, exit_code: 0 },
                                 .Err(message) => error(message),
@@ -76,7 +76,7 @@ pub fn main() -> u8 {
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.sys.SystemProcess } {
                     provide { std.Unsafe } {
-                        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                             match barman_blood.plugin_install.install_command(options.view_of()) {
                                 .Ok(message) => CommandResult { message, exit_code: 0 },
                                 .Err(message) => error(message),
@@ -89,7 +89,7 @@ pub fn main() -> u8 {
             let options = args.slice(1, args.len())
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.Unsafe } {
-                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                         match barman_blood.plugin_remove.remove_command(options.view_of()) {
                             .Ok(message) => CommandResult { message, exit_code: 0 },
                             .Err(message) => error(message),
@@ -127,7 +127,7 @@ pub fn main() -> u8 {
             let options = args.slice(2, args.len())
             provide { std.Unsafe } {
                 provide { std.sys.SystemProcess, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena } {
-                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                         match barman_blood.host_run.run(options.view_of()) {
                             .Ok(_) => CommandResult { message: "", exit_code: 0 },
                             .Err(message) => error(message),
@@ -171,7 +171,7 @@ pub fn main() -> u8 {
             let options = args.slice(3, args.len())
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
                 provide { std.Unsafe } {
-                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                         match barman_blood.config_layout_select.select_command(options.view_of()) {
                             .Ok(message) => CommandResult { message, exit_code: 0 },
                             .Err(message) => error(message),
@@ -199,7 +199,7 @@ pub fn main() -> u8 {
             let options = args.slice(2, args.len())
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
           provide { std.Unsafe } {
-            provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+            provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
                 match barman_blood.config_check.command(options.view_of()) {
                     .Ok(message) => CommandResult { message, exit_code: 0 },
                     .Err(message) => error(message),

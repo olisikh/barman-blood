@@ -8,7 +8,7 @@ pub struct PluginDeclaration {
     pub items: Vec<barman_blood.content_model.Item>
 }
 
-fn check_callback_field(mut plugin: barman_blood.LuaPlugin, name: str) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+fn check_callback_field(mut plugin: barman_blood.LuaPlugin, name: str) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let value = try { barman_blood.lua_plugin_read_field(mut plugin, name)? } catch { _ => return .Err("cannot read `${name}`") }
     match value {
         .None => (),
@@ -19,7 +19,7 @@ fn check_callback_field(mut plugin: barman_blood.LuaPlugin, name: str) -> Result
     .Ok(())
 }
 
-fn validate_handlers(mut plugin: barman_blood.LuaPlugin, items: [barman_blood.content_model.Item]) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+fn validate_handlers(mut plugin: barman_blood.LuaPlugin, items: [barman_blood.content_model.Item]) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let handlers = try { barman_blood.lua_plugin_read_field(mut plugin, "handlers")? } catch { _ => return .Err("cannot read `handlers`") }
     let handlers = match handlers {
         .None => return .Ok(()),
@@ -117,7 +117,7 @@ fn cache_root() -> Result<str, str> needs { std.sys.Env } {
 }
 
 /// Load and validate a plugin's exported item declarations and callback shape.
-pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let (resolved, manifest) = match barman_blood.plugin_manifest.load(package_dir) {
         .Ok(value) => value,
         .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
@@ -128,7 +128,7 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
     let _ = barman_blood.launchd_install.ensure_owned_directory(root.clone())?
     let cache_dir = std.path.join(root, manifest.id.clone())
     let _ = barman_blood.launchd_install.ensure_owned_directory(cache_dir.clone())?
-    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=function() return os.clock() end}"
+    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=_G.__barman_monotonic}"
     let entry = std.path.join(resolved.clone(), manifest.entrypoint.clone())
     let source = std.sys.Fs.read_text(entry) catch { _ => return .Err("cannot read plugin entrypoint for `${manifest.id}`") }
     let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
@@ -154,11 +154,11 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
 
 test "init receives merged settings and context and mutates items" {
     provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
             let temp = std.r#test.TempDir.with_prefix("barman-plugin-init")?
             defer std.r#test.TempDir.close_quiet(move temp)
             std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n[defaults]\nformat='base'\n")?
-            std.sys.write_text("${temp.path()}/init.lua", "local e={items={}}; e.init=function(config,ctx) local out,ok=ctx.run('printf hi'); assert(ok and out=='hi'); local f=assert(io.open(ctx.cache_dir..'/context.txt','w')); f:write(ctx.plugin_id..':'..config.format); f:close(); e.items[1]={id='time',content={type='text',text=config.format}} end; return e")?
+            std.sys.write_text("${temp.path()}/init.lua", "local e={items={}}; e.init=function(config,ctx) local out,ok=ctx.run('printf hi'); assert(ok and out=='hi'); local t1=ctx.monotonic(); local t2=ctx.monotonic(); assert(t1>0 and t2>=t1); local f=assert(io.open(ctx.cache_dir..'/context.txt','w')); f:write(ctx.plugin_id..':'..config.format); f:close(); e.items[1]={id='time',content={type='text',text=config.format}} end; return e")?
             let settings = try { toml.parse("format='%H'")? } catch { _ => { assert false; return } }
             match load_declaration(temp.path(), .Some(settings)) {
                 .Ok(decl) => {
@@ -179,7 +179,7 @@ pub linear struct Runtime {
 }
 
 /// Load and initialize a plugin, keeping its Lua state for event callbacks.
-pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Runtime, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Runtime, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let (resolved, manifest) = match barman_blood.plugin_manifest.load(package_dir) {
         .Ok(value) => value,
         .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
@@ -190,7 +190,7 @@ pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Ru
     let _ = barman_blood.launchd_install.ensure_owned_directory(root.clone())?
     let cache_dir = std.path.join(root, manifest.id.clone())
     let _ = barman_blood.launchd_install.ensure_owned_directory(cache_dir.clone())?
-    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=function() return os.clock() end}"
+    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=_G.__barman_monotonic}"
     let entry = std.path.join(resolved, manifest.entrypoint.clone())
     let source = std.sys.Fs.read_text(entry) catch { _ => return .Err("cannot read plugin entrypoint for `${manifest.id}`") }
     let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
@@ -230,7 +230,7 @@ pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Ru
     .Ok(Runtime { id: manifest.id, items, plugin })
 }
 
-pub fn runtime_event(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Option<barman_blood.LuaValue>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+pub fn runtime_event(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Option<barman_blood.LuaValue>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let keys: Vec<str> = []
     match item {
         .Some(id) => {
@@ -291,7 +291,7 @@ fn validate_update(update: barman_blood.content_model.ItemUpdate, items: [barman
 }
 
 /// Decode and validate a callback result as typed item updates.
-pub fn runtime_event_updates(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Vec<barman_blood.content_model.ItemUpdate>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+pub fn runtime_event_updates(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Vec<barman_blood.content_model.ItemUpdate>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let raw = runtime_event(mut runtime, kind, item, arg_literal)?
     let .Some(value) = raw else { return .Ok([]) }
     let converted = barman_blood.to_toml(move value)?
@@ -312,7 +312,7 @@ pub fn runtime_close(move runtime: Runtime) needs { barman_blood.Lua54 } {
 
 test "runtime dispatches on_event and item handlers with decoded updates" {
     provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
             let temp = std.r#test.TempDir.with_prefix("barman-plugin-events")?
             defer std.r#test.TempDir.close_quiet(move temp)
             std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?
@@ -334,7 +334,7 @@ test "runtime dispatches on_event and item handlers with decoded updates" {
 
 test "loads a plugin declaration with items and validates handlers" {
         provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
         let temp = std.r#test.TempDir.with_prefix("barman-plugin-runtime")?
         defer std.r#test.TempDir.close_quiet(move temp)
         std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?

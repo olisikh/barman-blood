@@ -43,7 +43,7 @@ pub fn has_empty_runtime(value: toml.Value) -> Result<bool, str> {
 /// items or visible layout entries. Those configurations inspect to an empty
 /// report and produce the exact reference success line. Configurations that
 /// need package/plugin resolution fail explicitly until inspection is ported.
-pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let raw = barman_blood.config_argument(args)?
     let snapshot = barman_blood.config_snapshot.snapshot_layered(raw)?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
@@ -63,7 +63,7 @@ test "empty, bar and theme configurations match reference success" {
         let path = "${temp.path()}/config.toml"
         provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
           provide { std.Unsafe } {
-            provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+            provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
             std.sys.write_text(path, "[bar]\nheight = 30\n[theme]\nforeground = \"red\"\n")?
             assert command(["--config", path.clone()]) == .Ok("configuration OK: 0 package(s), 0 visible item(s)\n")
             std.sys.write_text(path, "packages = []\n[layout]\nleft = []\n")?

@@ -74,7 +74,7 @@ fn layout_arrays(value: toml.Value) -> Result<(Vec<str>, Vec<str>, Vec<str>), st
     ))
 }
 
-pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
     let config_path = match opts.config.clone() {
         .Some(value) => value,
