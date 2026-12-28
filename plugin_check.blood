@@ -137,7 +137,7 @@ fn format_updates(updates: [Update]) -> str {
     output
 }
 
-pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman_blood.flock_service.Flock } {
     let argument: Option<str> = .None
     let config: Option<str> = .None
     let widgets: u64 = 0
@@ -181,7 +181,7 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
 }
 
 test "check rejects arguments options and reports local packages up to date" {
-    provide { std.sys.Host, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+    provide { std.sys.Host, std.os.Libc, barman_blood.flock_service.Flock } {
         provide { std.sys.SystemProcess } {
             assert command(["check", "--verbose"]).is_err()
             assert command(["check", "id"]).is_err()

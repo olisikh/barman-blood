@@ -1,0 +1,5 @@
+namespace barman_blood.flock_service
+
+pub extern service Flock {
+    fn flock(fd: i32, operation: i32) -> i32 = "flock"
+}

@@ -126,7 +126,7 @@ fn unique(items: [str], needle: str) -> bool {
     true
 }
 
-fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let config_path = match opts.config.clone() {
         .Some(value) => value,
         .None => barman_blood.default_config_path()?,
@@ -374,7 +374,7 @@ fn seed_table(move mut_text: str, base_path: str, settings: toml.Value, existing
 }
 
 
-pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
     let running = barman_blood.host_reload.is_running()
     let result = install_command_impl(opts)

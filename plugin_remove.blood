@@ -74,7 +74,7 @@ fn layout_arrays(value: toml.Value) -> Result<(Vec<str>, Vec<str>, Vec<str>), st
     ))
 }
 
-fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let config_path = match opts.config.clone() {
         .Some(value) => value,
         .None => barman_blood.default_config_path()?,
@@ -170,7 +170,7 @@ fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env
 }
 
 
-pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
     let running = barman_blood.host_reload.is_running()
     let result = remove_command_impl(opts)

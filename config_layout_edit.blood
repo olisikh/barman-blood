@@ -113,7 +113,7 @@ fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
     true
 }
 
-fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
     let config_path = match opts.config {
         .Some(value) => value,
         .None => barman_blood.default_config_path()?,
@@ -163,7 +163,7 @@ fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, st
 }
 
 
-pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
     let opts = parse_args(args)?
     let running = barman_blood.host_reload.is_running()
     let result = move_command_impl(opts)

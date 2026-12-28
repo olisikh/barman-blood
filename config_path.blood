@@ -49,7 +49,7 @@ pub fn config_path(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs
 
 /// Show the stored configuration. A pending publication journal is rejected
 /// until transaction recovery has been ported.
-pub fn config_show(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+pub fn config_show(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
     let raw = match config_argument(args) {
         .Ok(value) => value,
         .Err(message) => return error(message),

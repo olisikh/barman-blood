@@ -22,7 +22,7 @@ pub fn section(value: toml.Value, name: str) -> Result<Vec<str>, str> {
 }
 
 /// Read-only layout inspection from the layered configuration.
-pub fn show(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+pub fn show(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
     let raw = barman_blood.config_argument(args)?
     let snapshot = barman_blood.config_snapshot.snapshot_layered(raw)?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
@@ -60,7 +60,7 @@ test "layout show renders sections and defaults" {
         let defaults = "${temp.path()}/default.toml"
         std.sys.write_text(defaults, "[layout]\nleft = [\"a\"]\n")?
         std.sys.write_text(config, "[layout]\ncenter = [\"b\"]\nright = [\"c\", \"d\"]\n")?
-        provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+        provide { std.os.Libc, barman_blood.flock_service.Flock } {
             match show(["--config", config]) {
                 .Ok(text) => assert text == "left:\n  a\ncenter:\n  b\nright:\n  c\n  d\n",
                 .Err(_) => assert false,

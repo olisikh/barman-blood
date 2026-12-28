@@ -13,8 +13,8 @@ struct Journal {
 }
 
 /// Recover a transaction only after acquiring the same per-config writer lock
-/// used by publishers. This module is deliberately not called by production code.
-pub fn recover(config_path: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, RecoveryFlock } {
+/// used by publishers. Configuration snapshots invoke this before reading.
+pub fn recover(config_path: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
     let parent = std.path.parent(config_path) catch { NotFound => "." }
     let name = std.path.file_name(config_path) catch { NotFound => return .Err("config path has no file name") }
     let journal_path = std.path.join(parent, ".${name}.barman.lock.transaction")
@@ -24,7 +24,7 @@ pub fn recover(config_path: str) -> Result<(), str> needs { std.sys.Fs, std.os.L
     validate_parent(parent)?
     let writer = acquire_writer(writer_path)?
     let result = recover_locked(config_path, lock_path, journal_path)
-    let unlock = RecoveryFlock.flock(std.os.Fd.borrow(writer).raw_fd(), std.os.LOCK_UN)
+    let unlock = barman_blood.flock_service.Flock.flock(std.os.Fd.borrow(writer).raw_fd(), std.os.LOCK_UN)
     std.sys.Fs.close_quiet(move writer)
     if result.is_err() { return result }
     if unlock != 0 { return .Err("unlock package state failed") }
@@ -97,7 +97,7 @@ fn exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
     .Ok(true)
 }
 
-fn acquire_writer(path: str) -> Result<std.os.Fd, str> needs { std.os.Libc, RecoveryFlock } {
+fn acquire_writer(path: str) -> Result<std.os.Fd, str> needs { std.os.Libc, barman_blood.flock_service.Flock } {
     let fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC, 0o600) catch {
         _ => return .Err("open package writer lock failed")
     }
@@ -113,7 +113,7 @@ fn acquire_writer(path: str) -> Result<std.os.Fd, str> needs { std.os.Libc, Reco
         return .Err("refusing unsafe package lock file")
     }
     let raw = std.os.Fd.borrow(fd).raw_fd()
-    if RecoveryFlock.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB) != 0 {
+    if barman_blood.flock_service.Flock.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB) != 0 {
         std.os.close_quiet(move fd)
         return .Err("lock package state: lock is unavailable")
     }
@@ -199,9 +199,7 @@ fn set_mode(path: str, mode: u64) -> Result<(), str> needs { std.os.Libc } {
     .Ok(())
 }
 
-pub extern service RecoveryFlock {
-    fn flock(fd: i32, operation: i32) -> i32 = "flock"
-}
+
 
 test "absent journal performs no writes" {
     provide { std.sys.Host } {
@@ -209,7 +207,7 @@ test "absent journal performs no writes" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let config = temp.join("config.toml")?
         std.sys.write_text(config, "before\n")?
-        provide { std.os.Libc, RecoveryFlock } {
+        provide { std.os.Libc, barman_blood.flock_service.Flock } {
             assert recover(config).is_ok()
             assert std.sys.Fs.read_text(config)? == "before\n"
         }
@@ -231,7 +229,7 @@ test "version two journal finishes interrupted publication" {
         std.sys.write_text(lock_path, "old lock\n")?
         let journal = Journal { version: 2, config_before: .Some(before), config_after: after, lock_before: .Some(prior_lock), lock_after: next_lock, config_mode: 0o640 }
         std.sys.write_text(journal_path, std.json.encode(journal))?
-        provide { std.os.Libc, RecoveryFlock } {
+        provide { std.os.Libc, barman_blood.flock_service.Flock } {
             assert recover(config).is_ok()
         }
         assert std.sys.Fs.read_text(config)? == "new config\n"
@@ -256,7 +254,7 @@ test "after-config phase journal is safely idempotent" {
         std.sys.write_text(lock_path, "new lock\n")?
         let journal = Journal { version: 2, config_before: .Some(std.bytes.of_str("old config\n")), config_after: std.bytes.of_str("new config\n"), lock_before: .Some(std.bytes.of_str("old lock\n")), lock_after: std.bytes.of_str("new lock\n"), config_mode: 0o600 }
         std.sys.write_text(journal_path, std.json.encode(journal))?
-        provide { std.os.Libc, RecoveryFlock } {
+        provide { std.os.Libc, barman_blood.flock_service.Flock } {
             assert recover(config).is_ok()
         }
         assert exists(journal_path) == .Ok(false)
@@ -275,7 +273,7 @@ test "external conflict preserves journal and both files" {
         std.sys.write_text(lock_path, "old lock\n")?
         let journal = Journal { version: 2, config_before: .Some(std.bytes.of_str("old config\n")), config_after: std.bytes.of_str("new config\n"), lock_before: .Some(std.bytes.of_str("old lock\n")), lock_after: std.bytes.of_str("new lock\n"), config_mode: 0o600 }
         std.sys.write_text(journal_path, std.json.encode(journal))?
-        provide { std.os.Libc, RecoveryFlock } {
+        provide { std.os.Libc, barman_blood.flock_service.Flock } {
             assert recover(config).is_err()
         }
         assert std.sys.Fs.read_text(config)? == "external edit\n"
@@ -291,7 +289,7 @@ test "corrupt journal is preserved and rejected" {
         let config = temp.join("config.toml")?
         let journal_path = temp.join(".config.toml.barman.lock.transaction")?
         std.sys.write_text(journal_path, "{broken")?
-        provide { std.os.Libc, RecoveryFlock } {
+        provide { std.os.Libc, barman_blood.flock_service.Flock } {
             assert recover(config).is_err()
         }
         assert exists(journal_path) == .Ok(true)
@@ -307,7 +305,7 @@ test "journal symlink is rejected without following it" {
         let journal_path = temp.join(".config.toml.barman.lock.transaction")?
         std.sys.write_text(target, "{}")?
         std.sys.Fs.symlink(target, journal_path)?
-        provide { std.os.Libc, RecoveryFlock } {
+        provide { std.os.Libc, barman_blood.flock_service.Flock } {
             assert recover(config).is_err()
         }
         assert std.sys.Fs.read_text(target)? == "{}"
@@ -323,11 +321,11 @@ test "writer lock contention leaves journal untouched" {
         let writer_path = temp.join(".config.toml.barman.writer.lock")?
         std.sys.write_text(journal_path, "{}")?
         std.sys.write_text(writer_path, "")?
-        provide { std.os.Libc, RecoveryFlock } {
+        provide { std.os.Libc, barman_blood.flock_service.Flock } {
             let fd = std.os.open(writer_path, std.os.O_RDWR, 0)?
-            assert RecoveryFlock.flock(std.os.Fd.borrow(fd).raw_fd(), std.os.LOCK_EX | std.os.LOCK_NB) == 0
+            assert barman_blood.flock_service.Flock.flock(std.os.Fd.borrow(fd).raw_fd(), std.os.LOCK_EX | std.os.LOCK_NB) == 0
             assert recover(config).is_err()
-            let _ = RecoveryFlock.flock(std.os.Fd.borrow(fd).raw_fd(), std.os.LOCK_UN)
+            let _ = barman_blood.flock_service.Flock.flock(std.os.Fd.borrow(fd).raw_fd(), std.os.LOCK_UN)
             std.os.close_quiet(move fd)
         }
         assert exists(journal_path) == .Ok(true)

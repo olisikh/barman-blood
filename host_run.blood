@@ -2,7 +2,7 @@ namespace barman_blood.host_run
 
 /// Foreground IPC and AppKit host. Loads configuration, opens the bar panel,
 /// serves status/plugins/reload/stop, and rebuilds on accepted reload requests.
-pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let path: Option<str> = .None
     let index = 0
     while index < args.len() {
@@ -56,7 +56,7 @@ pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.
 test "rejects unknown host arguments" {
     provide { std.sys.Host, std.os.Libc } {
         provide { std.Unsafe } {
-            provide { std.sys.SystemProcess, barman_blood.daemon_runtime.RuntimeSys, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.appkit_bar.ObjC, std.mem.Arena } {
+            provide { std.sys.SystemProcess, barman_blood.daemon_runtime.RuntimeSys, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.flock_service.Flock, barman_blood.appkit_bar.ObjC, std.mem.Arena } {
                 assert run(["--unknown"]).is_err()
                 assert run(["--config"]).is_err()
             }
