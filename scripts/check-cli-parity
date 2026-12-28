@@ -91,6 +91,11 @@ check config check --unknown
 check config check --config "$work/plugin-config.toml"
 check config check --config "$work/plugin-bad-layout.toml"
 check config check --config "$work/plugin-bad-settings.toml"
+check plugin check --config "$work/empty.toml"
+check plugins check --config "$work/plugin-config.toml"
+check plugin check --verbose
+check plugin check item
+check plugin check --widget a=left
 check server install --unknown
 check server install --config
 check server install --plist
