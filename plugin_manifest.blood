@@ -97,8 +97,10 @@ fn describe_io(kind: std.sys.IoKind) -> str {
 /// Resolve a package directory, load `plugin.toml`, and apply load-time checks.
 pub fn load(package_path: str) -> Result<(str, Manifest), ManifestError> needs { std.sys.Fs } {
     let package_dir = std.path.resolve(package_path) catch { _ => return .Err(.Invalid("cannot resolve package directory `${package_path}`")) }
-    let manifest_path = std.path.join(package_dir, "plugin.toml")
-    let text = std.sys.Fs.read_text(manifest_path.clone()) catch {
+    let message_dir = if package_path.starts_with("/") { package_path.clone() } else { package_dir.clone() }
+    let manifest_path = std.path.join(message_dir.clone(), "plugin.toml")
+    let read_path = std.path.join(if package_path.starts_with("/") { package_path.clone() } else { package_dir.clone() }, "plugin.toml")
+    let text = std.sys.Fs.read_text(read_path) catch {
         std.sys.IoError { kind, .. } => return .Err(.Read("cannot read ${manifest_path}: ${describe_io(kind)}")),
         std.Malformed { .. } => return .Err(.Read("cannot read ${manifest_path}: stream did not contain valid UTF-8")),
     }
