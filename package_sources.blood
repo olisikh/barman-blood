@@ -1,0 +1,258 @@
+namespace barman_blood.package_sources
+
+pub struct Error { pub message: str, }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+pub enum Source {
+    Local(str),
+    Git { declaration: str, repo_key: str, root_source: str, owner: str, repo: str, subdir: Vec<str> },
+}
+
+pub enum InstallSource {
+    Single(str),
+    Collection { source: str, plugin_id: str },
+}
+
+pub struct LockedPackage {
+    pub revision: str,
+}
+
+pub struct LockFile {
+    pub version: u64,
+    pub packages: std.Map<str, LockedPackage>,
+}
+
+pub struct ConfigPaths {
+    pub lock: str,
+    pub cache: str,
+    pub writer_lock: str,
+}
+
+pub fn safe_component(value: str) -> bool {
+    if value.is_empty() || value == "." || value == ".." || value.starts_with("-") { return false }
+    for c in value.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+pub fn github_parts(value: str, owner: str, repo_suffix: str) -> Result<(str, str), Error> {
+    if !safe_component(owner) { return .Err(error("invalid Git package source: $value")) }
+    let repo = if repo_suffix.ends_with(".git") { repo_suffix[0..repo_suffix.len() - 4] } else { repo_suffix }
+    if !safe_component(repo) { return .Err(error("invalid Git package source: $value")) }
+    .Ok((owner.clone(), repo.clone()))
+}
+
+pub fn plugin_subdir(value: str, parts: [str]) -> Result<Vec<str>, Error> {
+    let result = Vec.new<str>()
+    for part in parts {
+        if !safe_component(part) { return .Err(error("invalid Git package source: $value")) }
+        result.push(part.clone())
+    }
+    .Ok(result)
+}
+
+pub fn source(value: str) -> Result<Source, Error> {
+    if value.starts_with("github:") {
+        let rest = value[7..].clone()
+        let parts = rest.split("/")
+        if parts.len() < 2 { return .Err(error("invalid Git package source: $value")) }
+        let .Ok((owner, repo)) = github_parts(value, parts[0], parts[1]) else { return .Err(error("invalid Git package source: $value")) }
+        let .Ok(subdir) = plugin_subdir(value, parts.slice(2, parts.len())) else { return .Err(error("invalid Git package source: $value")) }
+        return .Ok(.Git {
+            declaration: value.clone(), repo_key: "git:github.com/$owner/$repo",
+            root_source: "github:$owner/$repo", owner, repo, subdir,
+        })
+    }
+    if !value.starts_with("git:") { return .Ok(.Local(value.clone())) }
+    let rest = value[4..].clone()
+    let parts = rest.split("/")
+    if parts.len() < 3 || parts[0] != "github.com" { return .Err(error("invalid Git package source: $value")) }
+    let .Ok((owner, repo)) = github_parts(value, parts[1], parts[2]) else { return .Err(error("invalid Git package source: $value")) }
+    let .Ok(subdir) = plugin_subdir(value, parts.slice(3, parts.len())) else { return .Err(error("invalid Git package source: $value")) }
+    .Ok(.Git {
+        declaration: value.clone(), repo_key: "git:github.com/$owner/$repo",
+        root_source: "git:github.com/$owner/$repo", owner, repo, subdir,
+    })
+}
+
+pub fn classify_install_source(value: str) -> Result<InstallSource, Error> {
+    let parsed = source(value)?
+    match parsed {
+        .Local(_) => .Ok(.Single(value.clone())),
+        .Git { root_source, subdir, .. } => {
+            if subdir.len() == 1 {
+                let plugin_id = subdir[0].clone()
+                let valid = try {
+                    barman_blood.package_spec.validate_collection(root_source, [plugin_id.clone()])?
+                    true
+                } catch {
+                    barman_blood.package_spec.PackageSpecError.EmptySource |
+                    barman_blood.package_spec.PackageSpecError.EmptySelection |
+                    barman_blood.package_spec.PackageSpecError.InvalidPluginId { .. } |
+                    barman_blood.package_spec.PackageSpecError.DuplicatePluginId { .. } => false,
+                }
+                if valid { .Ok(.Collection { source: root_source, plugin_id }) }
+                else { .Err(error("invalid Git package source: $value")) }
+            } else { .Ok(.Single(value.clone())) }
+        },
+    }
+}
+
+pub fn repo_key_of_source(value: str) -> Result<Option<str>, Error> {
+    match source(value)? {
+        .Local(_) => .Ok(.None),
+        .Git { repo_key, .. } => .Ok(.Some(repo_key)),
+    }
+}
+
+pub fn is_git_declaration(value: str) -> bool {
+    value.starts_with("git:") || value.starts_with("github:")
+}
+
+pub fn valid_revision(revision: str) -> bool {
+    if revision.len() != 40 { return false }
+    for c in revision.chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+pub fn checkout_path(cache: str, declaration: str, revision: str) -> str {
+    let source_key = "$declaration\n$revision"
+    // FNV-1a's prime is 435 + 2^40. Split the multiply into 32-bit
+    // limbs so the mathematically wrapping u64 product never overflows.
+    let mask: u64 = 0xffffffff
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..source_key.len() {
+        let mixed = hash ^ source_key.byte(i).to_u64()
+        let low_product = (mixed & mask) * 435
+        let high_product = ((mixed >> 32) * 435 + (low_product >> 32)) & mask
+        let shifted = (mixed & 0xffffff) * 256
+        hash = ((high_product + shifted) & mask) * 4294967296 + (low_product & mask)
+    }
+    let digits = "0123456789abcdef"
+    let encoded = ""
+    let shift: i64 = 60
+    loop {
+        let digit = ((hash >> shift.to_u64()) & 15)
+        encoded.push(digits[digit..digit + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    "${cache}/${encoded}/${revision}"
+}
+
+pub fn plugin_path(root: str, declaration: str, subdir: [str], allow_missing: bool) -> Result<str, Error> needs { std.sys.Fs, std.os.Libc } {
+    let path = root.clone()
+    for part in subdir {
+        if !safe_component(part) { return .Err(error("invalid Git package source: $declaration")) }
+        path.push("/$part")
+    }
+    if subdir.len() == 0 { return .Ok(path) }
+    // Canonical containment needs filesystem resolution; reject paths that do
+    // not exist here rather than silently accepting a traversal candidate.
+    let resolved_root = std.path.resolve(root) catch { _ => return .Err(error("resolve checkout for $declaration")) }
+    let resolved = std.path.resolve(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } if allow_missing => return .Ok(path),
+        _ => return .Err(error("resolve plugin directory `$declaration` inside its checkout")),
+    }
+    if resolved != resolved_root && !resolved.starts_with("${resolved_root}/") {
+        return .Err(error("plugin directory for $declaration escapes its checkout"))
+    }
+    let metadata = std.os.lstat(resolved) catch { _ => return .Err(error("inspect plugin directory for $declaration")) }
+    if std.sys.stat_mode(metadata) & 0o170000 != 0o040000 {
+        return .Err(error("plugin path for $declaration is not a directory"))
+    }
+    if resolved == resolved_root || resolved.starts_with("${resolved_root}/") {
+        .Ok(resolved)
+    } else {
+        .Err(error("plugin directory for $declaration escapes its checkout"))
+    }
+}
+
+pub fn paths_for_config(config_path: str) -> Result<ConfigPaths, Error> needs { std.sys.Fs, std.os.Libc } {
+    let parent = std.path.parent(config_path) catch { NotFound => "." }
+    let resolved_parent = std.path.resolve(parent) catch { _ => return .Err(error("resolve config parent")) }
+    let metadata = std.os.lstat(resolved_parent) catch { _ => return .Err(error("inspect config parent")) }
+    let owner = std.os.current_euid() ?? { return .Err(error("inspect config parent")) }
+    let mode = std.sys.stat_mode(metadata)
+    if mode & 0o170000 != 0o040000 || std.sys.stat_uid(metadata) != owner || mode & 0o022 != 0 {
+        return .Err(error("refusing unsafe config directory $resolved_parent"))
+    }
+    let name = std.path.file_name(config_path) catch { NotFound => return .Err(error("config path has no file name")) }
+    .Ok(ConfigPaths {
+        lock: std.path.join(resolved_parent, ".${name}.barman.lock"),
+        cache: std.path.join(resolved_parent, ".${name}.barman-packages"),
+        writer_lock: std.path.join(resolved_parent, ".${name}.barman.writer.lock"),
+    })
+}
+
+pub fn locked_key(lock: view LockFile, canonical: str) -> Result<Option<str>, Error> {
+    let legacy = "${canonical}.git"
+    let current = lock.packages.lookup(canonical)
+    let old = lock.packages.lookup(legacy)
+    match (current, old) {
+        (.Some(a), .Some(b)) if a.revision != b.revision => .Err(error("conflicting lock pins for $canonical and $legacy")),
+        (.Some(_), _) => .Ok(.Some(canonical.clone())),
+        (.None, .Some(_)) => .Ok(.Some(legacy)),
+        _ => .Ok(.None),
+    }
+}
+
+test "source accepts canonical github forms and classifies install paths" {
+    let .Ok(.Git { repo_key, root_source, subdir, .. }) = source("github:owner/repo.git/plugin") else { assert false; return }
+    assert repo_key == "git:github.com/owner/repo"
+    assert root_source == "github:owner/repo"
+    assert subdir.len() == 1 && subdir[0] == "plugin"
+    let .Ok(.Git { root_source: git_root, .. }) = source("git:github.com/owner/repo/sub/deep") else { assert false; return }
+    assert git_root == "git:github.com/owner/repo"
+    let .Ok(.Collection { source: base, plugin_id }) = classify_install_source("github:owner/repo/plugin") else { assert false; return }
+    assert base == "github:owner/repo" && plugin_id == "plugin"
+    let .Ok(.Single(deep)) = classify_install_source("git:github.com/owner/repo/a/b") else { assert false; return }
+    assert deep == "git:github.com/owner/repo/a/b"
+    let .Ok(.Single(local)) = classify_install_source("../local") else { assert false; return }
+    assert local == "../local"
+}
+
+test "source rejects malformed URL forms and traversal components" {
+    for value in ["github:owner", "github:/repo", "github:owner/repo/..", "github:owner/repo//x", "github:owner/repo/-bad", "git:gitlab.com/o/r", "git:github.com/o"] {
+        assert source(value).is_err()
+    }
+    let .Err(invalid) = source("github:owner/repo/../escape") else { assert false; return }
+    assert invalid.message == "invalid Git package source: github:owner/repo/../escape"
+    assert source("https://github.com/o/r").is_ok()
+    assert repo_key_of_source("github:o/r/x").is_ok()
+    assert repo_key_of_source("./local").is_ok()
+    assert is_git_declaration("github:bad")
+    assert is_git_declaration("git:bad")
+    assert !is_git_declaration("https://github.com/o/r")
+}
+
+test "safe components and revisions are strict" {
+    assert safe_component("plugin_1.v2")
+    for value in ["", ".", "..", "-x", "a/b", "a b", "a%2fb"] { assert !safe_component(value) }
+    assert valid_revision("0123456789abcdef0123456789ABCDEF01234567")
+    assert !valid_revision("0123456789abcdef")
+    assert !valid_revision("0123456789abcdef0123456789abcdef0123456g")
+}
+
+test "checkout path is stable and varies by source revision" {
+    let one = checkout_path("/cache", "github:o/r", "0123456789abcdef0123456789abcdef01234567")
+    assert one == checkout_path("/cache", "github:o/r", "0123456789abcdef0123456789abcdef01234567")
+    assert one == "/cache/c0cc5fbfb58dd4b2/0123456789abcdef0123456789abcdef01234567"
+    assert one != checkout_path("/cache", "github:o/r/x", "0123456789abcdef0123456789abcdef01234567")
+}
+
+test "lock key recognizes legacy pins and rejects conflicts" {
+    let packages = std.Map.new<str, LockedPackage>()
+    packages.insert("git:github.com/o/r.git", LockedPackage { revision: "a" })
+    let lock = LockFile { version: 1, packages }
+    let .Ok(.Some(legacy)) = locked_key(lock, "git:github.com/o/r") else { assert false; return }
+    assert legacy == "git:github.com/o/r.git"
+    let conflicting = lock
+    conflicting.packages.insert("git:github.com/o/r", LockedPackage { revision: "b" })
+    assert locked_key(conflicting, "git:github.com/o/r").is_err()
+}

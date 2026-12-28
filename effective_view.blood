@@ -1,0 +1,532 @@
+namespace barman_blood.effective_view
+
+pub enum Node {
+    Null
+    Str(str)
+    Int(i64)
+    Bool(bool)
+    Arr(Vec<Node>)
+    Obj(Vec<(str, Node)>)
+}
+
+fn field(node: Node, key: str, value: Node) -> Node {
+    let .Obj(entries) = node.clone() else { return Node.Obj([(key.clone(), value.clone())]) }
+    entries.push((key.clone(), value.clone()))
+    .Obj(entries)
+}
+
+fn opt_str(node: Node, key: str, value: Option<str>) -> Node {
+    match value.clone() { .Some(v) => field(node, key, .Str(v)), .None => node }
+}
+
+fn opt_u32(node: Node, key: str, value: Option<u32>) -> Node {
+    match value.clone() { .Some(v) => field(node, key, .Int(v.to_i64())), .None => node }
+}
+
+fn req_str(node: Node, key: str, value: Option<str>) -> Node {
+    match value.clone() { .Some(v) => field(node, key, .Str(v)), .None => field(node, key, Node.Null) }
+}
+
+fn req_u32(node: Node, key: str, value: Option<u32>) -> Node {
+    match value.clone() { .Some(v) => field(node, key, .Int(v.to_i64())), .None => field(node, key, Node.Null) }
+}
+
+fn font_node(font: barman_blood.style_model.FontSpec) -> Node {
+    match font.clone() {
+        .Name(name) => .Str(name),
+        .Detailed(details) => {
+            let out: Node = Node.Obj([])
+            out = req_str(out, "family", details.family)
+            out = req_str(out, "name", details.name)
+            out = req_u32(out, "size", details.size)
+            req_str(out, "weight", details.weight)
+        },
+    }
+}
+
+fn insets_node(insets: barman_blood.style_model.Insets) -> Node {
+    match insets.clone() {
+        .Uniform(v) => .Int(v.to_i64()),
+        .Edges(edges) => {
+            let out: Node = Node.Obj([])
+            out = opt_u32(out, "left", edges.left)
+            out = opt_u32(out, "right", edges.right)
+            out = opt_u32(out, "top", edges.top)
+            opt_u32(out, "bottom", edges.bottom)
+        },
+    }
+}
+
+fn style_is_empty(style: barman_blood.style_model.Style) -> bool {
+    style.font is .None && style.icon is .None && style.foreground is .None && style.background is .None &&
+    style.padding is .None && style.margin is .None && style.corner_radius is .None && style.border is .None &&
+    style.width is .None && style.height is .None && style.align is .None && style.gap is .None
+}
+
+fn align_name(align: barman_blood.style_model.TextAlign) -> str {
+    match align { .Left => "left", .Center => "center", .Right => "right" }
+}
+
+fn style_node(style: barman_blood.style_model.Style) -> Node {
+    let style = style.clone()
+    let out: Node = Node.Obj([])
+    if style.font is .Some(v) { out = field(out, "font", font_node(v.clone())) }
+    if style.icon is .Some(icon) {
+        let n: Node = Node.Obj([])
+        n = req_str(n, "color", icon.color)
+        match icon.font.clone() { .Some(v) => n = field(n, "font", font_node(v)), .None => n = field(n, "font", Node.Null) }
+        n = req_u32(n, "size", icon.size)
+        out = field(out, "icon", n)
+    }
+    out = opt_str(out, "foreground", style.foreground)
+    out = opt_str(out, "background", style.background)
+    if style.padding is .Some(v) { out = field(out, "padding", insets_node(v)) }
+    if style.margin is .Some(v) { out = field(out, "margin", insets_node(v)) }
+    out = opt_u32(out, "corner_radius", style.corner_radius)
+    if style.border is .Some(border) {
+        let b = border.clone()
+        let n: Node = Node.Obj([("color", .Str(b.color)), ("width", .Int(b.width.to_i64()))])
+        out = field(out, "border", n)
+    }
+    out = opt_u32(out, "width", style.width)
+    out = opt_u32(out, "height", style.height)
+    if style.align is .Some(v) { out = field(out, "align", .Str(align_name(v))) }
+    out = opt_u32(out, "gap", style.gap)
+    out
+}
+
+fn meta_fields(node: Node, meta: barman_blood.content_model.NodeMeta) -> Node {
+    let out = node.clone()
+    out = opt_str(out, "id", meta.id)
+    out = opt_str(out, "action", meta.action)
+    if !style_is_empty(meta.style.clone()) { out = field(out, "style", style_node(meta.style)) }
+    if !meta.states.is_empty() {
+        let states: Node = Node.Obj([])
+        for key in meta.states.keys_view() {
+            if meta.states.get_view(key) is .Some(style) { states = field(states, key, style_node(style.clone())) }
+        }
+        out = field(out, "states", states)
+    }
+    opt_str(out, "state", meta.state)
+}
+
+fn content_align_name(align: barman_blood.content_model.ContentAlign) -> str {
+    match align { .Start => "start", .Center => "center", .End => "end" }
+}
+
+fn fit_name(fit: barman_blood.content_model.ImageFit) -> str {
+    match fit { .Contain => "contain", .Cover => "cover", .Fill => "fill", .None => "none", .ScaleDown => "scale_down" }
+}
+
+fn content_node(content: barman_blood.content_model.Content) -> Node {
+    match content.clone() {
+        .Row { meta, gap, align, children } | .Column { meta, gap, align, children } => {
+            let kind = if content is .Row { "row" } else { "column" }
+            let out: Node = Node.Obj([("type", .Str(kind))])
+            out = meta_fields(out, meta)
+            match gap { .Some(v) => out = field(out, "gap", .Int(v.to_i64())), .None => out = field(out, "gap", Node.Null) }
+            match align { .Some(v) => out = field(out, "align", .Str(content_align_name(v))), .None => out = field(out, "align", Node.Null) }
+            if !children.is_empty() {
+                let list: Vec<Node> = []
+                for child in children { list.push(content_node(child)) }
+                out = field(out, "children", .Arr(list))
+            }
+            out
+        },
+        .Text { meta, text } => {
+            let out = meta_fields(Node.Obj([("type", .Str("text"))]), meta)
+            field(out, "text", .Str(text))
+        },
+        .Icon { meta, icon } => {
+            let out = meta_fields(Node.Obj([("type", .Str("icon"))]), meta)
+            match icon.clone() {
+                .Text(value) => field(out, "icon", .Str(value)),
+                .Structured(spec) => {
+                    let kind = match spec.kind { .Glyph => "glyph", .SfSymbol => "sf_symbol" }
+                    field(out, "icon", .Obj([("kind", .Str(kind)), ("value", .Str(spec.value))]))
+                },
+            }
+        },
+        .Image { meta, source, width, height, fit, template } => {
+            let out = meta_fields(Node.Obj([("type", .Str("image"))]), meta)
+            out = field(out, "source", .Str(source))
+            out = field(out, "width", .Int(width.to_i64()))
+            out = field(out, "height", .Int(height.to_i64()))
+            out = field(out, "fit", .Str(fit_name(fit)))
+            if template { out = field(out, "template", .Bool(true)) }
+            out
+        },
+    }
+}
+
+fn menu_node(item: barman_blood.content_model.MenuItemSpec) -> Node {
+    let item = item.clone()
+    let out: Node = Node.Obj([])
+    out = req_str(out, "id", item.id)
+    out = req_str(out, "title", item.title)
+    out = field(out, "separator", .Bool(item.separator))
+    out = field(out, "disabled", .Bool(item.disabled))
+    field(out, "checked", .Bool(item.checked))
+}
+
+fn popup_node(popup: barman_blood.content_model.Popup) -> Node {
+    let popup = popup.clone()
+    let out: Node = Node.Obj([])
+    let trigger = match popup.trigger { .Hover => "hover", .Click => "click", .RightClick => "right_click" }
+    let placement = match popup.placement { .Below => "below", .Above => "above" }
+    out = field(out, "trigger", .Str(trigger))
+    out = field(out, "placement", .Str(placement))
+    out = field(out, "content", content_node(popup.content))
+    if !style_is_empty(popup.style.clone()) { out = field(out, "style", style_node(popup.style)) }
+    if !popup.states.is_empty() {
+        let states: Node = Node.Obj([])
+        for key in popup.states.keys_view() {
+            if popup.states.get_view(key) is .Some(style) { states = field(states, key, style_node(style.clone())) }
+        }
+        out = field(out, "states", states)
+    }
+    opt_str(out, "state", popup.state)
+}
+
+fn position_name(position: barman_blood.content_model.Position) -> str {
+    match position { .Left => "left", .Center => "center", .Right => "right" }
+}
+
+fn item_node(item: barman_blood.content_model.Item) -> Node {
+    let item = item.clone()
+    let out: Node = Node.Obj([])
+    out = field(out, "id", .Str(item.id))
+    out = field(out, "position", .Str(position_name(item.position)))
+    out = field(out, "content", content_node(item.content))
+    out = field(out, "visible", .Bool(item.visible))
+    out = field(out, "padding", .Int(item.padding.to_i64()))
+    out = opt_str(out, "foreground", item.foreground)
+    out = opt_str(out, "background", item.background)
+    out = opt_str(out, "display", item.display)
+    if !style_is_empty(item.style.clone()) { out = field(out, "style", style_node(item.style)) }
+    if !item.states.is_empty() {
+        let states: Node = Node.Obj([])
+        for key in item.states.keys_view() {
+            if item.states.get_view(key) is .Some(style) { states = field(states, key, style_node(style.clone())) }
+        }
+        out = field(out, "states", states)
+    }
+    out = opt_str(out, "state", item.state)
+    if !item.menu.is_empty() {
+        let menu: Vec<Node> = []
+        for entry in item.menu { menu.push(menu_node(entry)) }
+        out = field(out, "menu", .Arr(menu))
+    }
+    if item.popup is .Some(v) { out = field(out, "popup", popup_node(v.clone())) }
+    out
+}
+
+fn report_node(report: barman_blood.local_inspection.Inspection) -> Node {
+    let packages: Vec<Node> = []
+    for pkg in report.package_reports.clone() {
+        let items: Vec<Node> = []
+        for item in pkg.items { items.push(item_node(item)) }
+        let out: Node = Node.Obj([])
+        if pkg.id is .Some(id) { out = field(out, "id", .Str(id.clone())) }
+        out = field(out, "path", .Str(pkg.path.clone()))
+        out = field(out, "items", .Arr(items))
+        if pkg.error is .Some(error) { out = field(out, "error", .Str(error.clone())) }
+        packages.push(out)
+    }
+    let layout: Vec<Node> = []
+    for group in report.groups.clone() { for id in group { layout.push(.Str(id.clone())) } }
+    let out: Node = Node.Obj([])
+    out = field(out, "packages", .Arr(packages))
+    out = field(out, "layout", .Arr(layout))
+    if report.layout_error is .Some(error) { out = field(out, "layout_error", .Str(error.clone())) }
+    let config_errors: Vec<Node> = []
+    for error in report.configuration_errors.clone() { config_errors.push(.Str(error.clone())) }
+    out = field(out, "configuration_errors", .Arr(config_errors))
+    out
+}
+
+fn json_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20 { out.push_str("\\u00"); let hex = "0123456789abcdef"; out.push_str(hex[(b / 16)..(b / 16) + 1]); out.push_str(hex[(b % 16)..(b % 16) + 1]) }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+fn json_write(mut out: std.bytes.Bytes, node: Node, depth: u64) {
+    match node.clone() {
+        .Null => out.push_str("null"),
+        .Str(text) => out.push_str(json_escape(text)),
+        .Int(v) => out.push_str("${v}"),
+        .Bool(v) => out.push_str(if v { "true" } else { "false" }),
+        .Arr(items) => {
+            if items.is_empty() { out.push_str("[]"); return }
+            out.push_str("[\n")
+            let pad = "  ".repeat(depth + 1)
+            for i in 0..items.len() {
+                out.push_str(pad)
+                json_write(mut out, items[i].clone(), depth + 1)
+                if i + 1 < items.len() { out.push_byte(',') }
+                out.push_byte('\n')
+            }
+            out.push_str("  ".repeat(depth))
+            out.push_byte(']')
+        },
+        .Obj(entries) => {
+            if entries.is_empty() { out.push_str("{}"); return }
+            out.push_str("{\n")
+            let pad = "  ".repeat(depth + 1)
+            for i in 0..entries.len() {
+                out.push_str(pad)
+                out.push_str(json_escape(entries[i].0))
+                out.push_str(": ")
+                json_write(mut out, entries[i].1.clone(), depth + 1)
+                if i + 1 < entries.len() { out.push_byte(',') }
+                out.push_byte('\n')
+            }
+            out.push_str("  ".repeat(depth))
+            out.push_byte('}')
+        },
+    }
+}
+
+fn json_report(node: Node) -> str {
+    let out = std.bytes.Bytes.new()
+    json_write(mut out, node, 0)
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+fn yaml_needs_quotes(text: str) -> bool {
+    if text.is_empty() { return true }
+    let first = std.text.byte(text, 0)
+    if "#-?:!&*|>'\"%@`{}[],".contains(std.text.from_utf8_lossy([first])) { return true }
+    if text.trim() != text { return true }
+    if text == "true" || text == "false" || text == "null" || text == "~" { return true }
+    if text.contains(": ") || text.contains(" #") { return true }
+    if first >= 48 && first <= 57 {
+        for i in 0..text.len() {
+            let b = std.text.byte(text, i)
+            if !((b >= 48 && b <= 57) || b == '.' || b == '+' || b == '-' || b == 'e' || b == 'E') { return false }
+        }
+        return true
+    }
+    false
+}
+
+fn yaml_string(mut out: std.bytes.Bytes, text: str) {
+    let control = false
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b < 0x20 || b == '\\' || b == '"' { control = true }
+    }
+    if control { out.push_str(json_escape(text)); return }
+    if yaml_needs_quotes(text) {
+        out.push_byte('\'')
+        for i in 0..text.len() {
+            let b = std.text.byte(text, i)
+            if b == '\'' { out.push_str("''") } else { out.push_byte(b) }
+        }
+        out.push_byte('\'')
+        return
+    }
+    out.push_str(text)
+}
+
+fn yaml_write(mut out: std.bytes.Bytes, node: Node, depth: u64) {
+    let pad = "  ".repeat(depth)
+    match node.clone() {
+        .Null => { out.push_str(pad); out.push_str("null\n") },
+        .Str(text) => { out.push_str(pad); yaml_string(mut out, text); out.push_byte('\n') },
+        .Int(v) => { out.push_str(pad); out.push_str("${v}\n") },
+        .Bool(v) => { out.push_str(pad); out.push_str(if v { "true\n" } else { "false\n" }) },
+        .Arr(items) => {
+            if items.is_empty() { out.push_str(pad); out.push_str("[]\n"); return }
+            for item in items {
+                match item.clone() {
+                    .Obj(_) | .Arr(_) => {
+                        // Render child lines then replace the first indentation with "- ".
+                        let child = std.bytes.Bytes.new()
+                        yaml_write(mut child, item.clone(), depth + 1)
+                        let text = child.into_str_lossy()
+                        out.push_str(pad)
+                        out.push_str("- ")
+                        out.push_str(text[depth * 2 + 2..text.len()].clone())
+                    },
+                    _ => {
+                        out.push_str(pad)
+                        out.push_str("- ")
+                        match item.clone() {
+                            .Str(t) => yaml_string(mut out, t),
+                            .Int(v) => out.push_str("${v}"),
+                            .Bool(v) => out.push_str(if v { "true" } else { "false" }),
+                            _ => (),
+                        }
+                        out.push_byte('\n')
+                    },
+                }
+            }
+        },
+        .Obj(entries) => {
+            if entries.is_empty() { out.push_str(pad); out.push_str("{}\n"); return }
+            for (key, value) in entries {
+                match value.clone() {
+                    .Obj(sub) => {
+                        if sub.is_empty() {
+                            out.push_str(pad); yaml_string(mut out, key); out.push_str(": {}\n")
+                        } else {
+                            out.push_str(pad); yaml_string(mut out, key); out.push_str(":\n")
+                            yaml_write(mut out, Node.Obj(sub.clone()), depth + 1)
+                        }
+                    },
+                    .Arr(items) => {
+                        if items.is_empty() {
+                            out.push_str(pad); yaml_string(mut out, key); out.push_str(": []\n")
+                        } else {
+                            out.push_str(pad); yaml_string(mut out, key); out.push_str(":\n")
+                            let seq = Node.Arr(items.clone())
+                            // Sequence dashes align with the mapping key indentation.
+                            yaml_sequence(mut out, seq, depth)
+                        }
+                    },
+                    .Null => { out.push_str(pad); yaml_string(mut out, key); out.push_str(": null\n") },
+                    .Str(text) => { out.push_str(pad); yaml_string(mut out, key); out.push_str(": "); yaml_string(mut out, text); out.push_byte('\n') },
+                    .Int(v) => { out.push_str(pad); yaml_string(mut out, key); out.push_str(": ${v}\n") },
+                    .Bool(v) => { out.push_str(pad); yaml_string(mut out, key); out.push_str(": "); out.push_str(if v { "true\n" } else { "false\n" }) },
+                }
+            }
+        },
+    }
+}
+
+fn yaml_sequence(mut out: std.bytes.Bytes, node: Node, depth: u64) {
+    let .Arr(items) = node else { return }
+    let pad = "  ".repeat(depth)
+    for item in items {
+        if item is .Obj(_) {
+            let child = std.bytes.Bytes.new()
+            yaml_write(mut child, item.clone(), depth + 1)
+            let text = child.into_str_lossy()
+            out.push_str(pad)
+            out.push_str("- ")
+            out.push_str(text[depth * 2 + 2..text.len()].clone())
+        } else if item is .Arr(_) {
+            out.push_str(pad)
+            out.push_str("-\n")
+            yaml_sequence(mut out, item, depth + 1)
+        } else {
+            out.push_str(pad)
+            out.push_str("- ")
+            match item.clone() {
+                .Str(t) => yaml_string(mut out, t),
+                .Int(v) => out.push_str("${v}"),
+                .Bool(v) => out.push_str(if v { "true" } else { "false" }),
+                _ => (),
+            }
+            out.push_byte('\n')
+        }
+    }
+}
+
+fn yaml_report(node: Node) -> str {
+    let out = std.bytes.Bytes.new()
+    yaml_write(mut out, node, 0)
+    out.into_str_lossy()
+}
+
+fn quote_toml(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+fn toml_scalar(node: Node) -> str {
+    match node.clone() {
+        .Str(text) => quote_toml(text),
+        .Int(v) => "${v}",
+        .Bool(v) => if v { "true" } else { "false" },
+        .Arr(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(toml_scalar(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Null => "",
+        .Obj(_) => "",
+    }
+}
+
+fn is_scalar(node: Node) -> bool {
+    match node.clone() {
+        .Null => false,
+        .Str(_) | .Int(_) | .Bool(_) => true,
+        .Arr(items) => {
+            for item in items { if item is .Obj(_) || item is .Arr(_) { return false } }
+            true
+        },
+        .Obj(_) => false,
+    }
+}
+
+fn toml_table(mut out: str, prefix: str, node: Node, header_kind: Option<str>) {
+    let .Obj(entries) = node.clone() else { return }
+    for (key, value) in entries.clone() {
+        if is_scalar(value) {
+            out.push("${key} = ${toml_scalar(value.clone())}\n")
+        }
+    }
+    for (key, value) in entries {
+        let path = if prefix.is_empty() { key.clone() } else { "${prefix}.${key}" }
+        match value.clone() {
+            .Obj(sub) => {
+                if header_kind is .None { if !prefix.is_empty() { out.push("\n") } }
+                out.push("\n[${path}]\n")
+                toml_table(mut out, path, Node.Obj(sub.clone()), .Some("table"))
+            },
+            .Arr(items) if !items.is_empty() && items[0] is .Obj(_) => {
+                for item in items {
+                    out.push("\n[[${path}]]\n")
+                    toml_table(mut out, path, item, .Some("array"))
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn toml_report(node: Node) -> str {
+    let out = ""
+    toml_table(mut out, "", node, .None)
+    out
+}
+
+pub fn render(report: barman_blood.local_inspection.Inspection, format: barman_blood.config_view.Format) -> str {
+    let node = report_node(report)
+    match format {
+        .Toml => toml_report(node),
+        .Json => json_report(node),
+        .Yaml => yaml_report(node),
+    }
+}

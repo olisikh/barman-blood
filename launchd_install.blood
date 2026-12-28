@@ -1,0 +1,157 @@
+namespace barman_blood.launchd_install
+
+/// Install a LaunchAgent plist without loading it. The caller supplies all paths,
+/// making HOME selection and executable discovery an integration concern.
+pub fn install(executable: str, config: str, log_dir: str, destination: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let logs = ensure_owned_directory(log_dir)?
+    let parent = std.path.parent(destination) catch { NotFound => "." }
+    let parent = prepare_launch_agent_parent(parent)?
+    let name = std.path.file_name(destination) catch { NotFound => return .Err("launch agent destination has no file name") }
+    let target = std.path.join(parent, name)
+    let contents = barman_blood.launchd.plist(executable, config, logs)?
+    validate_plist_target(target)?
+    // write_atomic stages beside the destination and atomically renames over it.
+    // Its replacement file mode matches the reference's mkstemp-equivalent 0600.
+    let bytes = std.bytes.of_str(contents)
+    std.sys.Fs.write_atomic(target, bytes.view_of()) catch {
+        std.sys.IoError { kind, .. } => return .Err("write launch agent ${target}: ${kind}"),
+    }
+    // Blood's path writer uses the process umask; the reference staged file is 0600.
+    let fd = std.os.open(target, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0) catch {
+        _ => return .Err("open installed launch agent for permissions failed")
+    }
+    std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), 0o600) catch {
+        _ => {
+            std.os.close_quiet(move fd)
+            return .Err("set installed launch agent permissions failed")
+        },
+    }
+    std.os.close_quiet(move fd)
+    .Ok(target)
+}
+
+/// Check an existing user-owned directory or recursively create missing components.
+pub fn ensure_owned_directory(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let resolved = create_missing_directory_path(path)?
+    let stat = std.os.lstat(resolved) catch { _ => return .Err("inspect directory ${resolved} failed") }
+    let owner = std.os.current_euid()
+    if std.sys.stat_mode(stat) & 0o170000 != 0o040000 || owner != .Some(std.sys.stat_uid(stat)) {
+        return .Err("refusing unsafe directory ${resolved}")
+    }
+    .Ok(resolved)
+}
+
+/// Resolve or create a safe parent for a LaunchAgents plist.
+pub fn prepare_launch_agent_parent(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let resolved = create_missing_directory_path(path)?
+    let stat = std.os.lstat(resolved) catch { _ => return .Err("inspect launch agent parent ${resolved} failed") }
+    let mode = std.sys.stat_mode(stat)
+    let owner = std.os.current_euid()
+    let user_owned = owner == .Some(std.sys.stat_uid(stat))
+    let sticky_shared_tmp = std.sys.stat_uid(stat) == 0 && mode & 0o1000 != 0 && mode & 0o002 != 0
+    if mode & 0o170000 != 0o040000 || (!(user_owned && (mode & 0o022 == 0 || mode & 0o1000 != 0)) && !sticky_shared_tmp) {
+        return .Err("launch agent parent is not a safe user-owned or sticky temporary directory: ${resolved}")
+    }
+    .Ok(resolved)
+}
+
+fn create_missing_directory_path(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let stat = std.os.lstat(path) catch {
+        e => {
+            if e.code != std.os.ENOENT { return .Err("inspect directory ${path} failed") }
+            let parent = std.path.parent(path) catch { NotFound => "." }
+            let safe_parent = create_missing_directory_path(parent)?
+            let name = std.path.file_name(path) catch { NotFound => return .Err("directory path has no name: ${path}") }
+            let child = std.path.join(safe_parent, name)
+            std.os.mkdir(child, 0o700) catch {
+                error => if error.code != std.os.EEXIST { return .Err("create directory ${child} failed") }
+            }
+            let child_stat = std.os.lstat(child) catch { _ => return .Err("inspect directory ${child} failed") }
+            let owner = std.os.current_euid()
+            if std.sys.stat_mode(child_stat) & 0o170000 != 0o040000 || owner != .Some(std.sys.stat_uid(child_stat)) {
+                return .Err("refusing unsafe directory ${child}")
+            }
+            let resolved = std.path.resolve(child) catch { _ => return .Err("resolve directory ${child} failed") }
+            return .Ok(resolved)
+        },
+    }
+    if std.sys.stat_mode(stat) & 0o170000 != 0o040000 {
+        return .Err("refusing unsafe directory ${path}")
+    }
+    let resolved = std.path.resolve(path) catch { _ => return .Err("resolve directory ${path} failed") }
+    .Ok(resolved)
+}
+
+/// Reject symlinks, directories, and files owned by another user at the target.
+pub fn validate_plist_target(destination: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let stat = std.os.lstat(destination) catch {
+        e => {
+            if e.code == std.os.ENOENT { return .Ok(()) }
+            return .Err("inspect launch agent target ${destination} failed")
+        },
+    }
+    let owner = std.os.current_euid()
+    if std.sys.stat_mode(stat) & 0o170000 != 0o100000 || owner != .Some(std.sys.stat_uid(stat)) {
+        return .Err("refusing to overwrite unsafe launch agent path ${destination}")
+    }
+    .Ok(())
+}
+
+test "creates log and plist parents and atomically installs formatted plist" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let temp = std.r#test.TempDir.with_prefix("barman-launchd-install")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let bin = temp.join("barman")?
+            let config = temp.join("config.toml")?
+            let destination = temp.join("Library/LaunchAgents/com.barman.agent.plist")?
+            std.sys.write_text(bin, "binary")?
+            std.sys.write_text(config, "config")?
+            let logs = temp.join("Library/Logs/Barman")?
+            let .Ok(installed) = install(bin, config, logs, destination) else { assert false; return }
+            assert installed.ends_with("com.barman.agent.plist")
+            let xml = std.sys.Fs.read_text(installed)?
+            assert xml.contains("<key>KeepAlive</key><false/>")
+            assert xml.contains("<string>${logs}/barman.log</string>")
+            let stat = std.os.lstat(installed)?
+            assert std.sys.stat_mode(stat) & 0o777 == 0o600
+            std.sys.write_text(config, "updated")?
+            let .Ok(replaced) = install(bin, config, logs, installed) else { assert false; return }
+            assert std.sys.Fs.read_text(replaced)?.contains(std.path.resolve(config)?)
+        }
+    }
+}
+
+test "rejects plist symlink and preserves its target" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let temp = std.r#test.TempDir.with_prefix("barman-launchd-link")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let bin = temp.join("barman")?
+            let config = temp.join("config.toml")?
+            let target = temp.join("victim")?
+            let link = temp.join("agent.plist")?
+            std.sys.write_text(bin, "binary")?
+            std.sys.write_text(config, "config")?
+            std.sys.write_text(target, "safe")?
+            std.os.symlink(target, link)?
+            let logs = temp.join("logs")?
+            assert install(bin, config, logs, link).is_err()
+            assert std.sys.Fs.read_text(target)? == "safe"
+        }
+    }
+}
+
+test "rejects non-directory and unsafe plist target" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let temp = std.r#test.TempDir.with_prefix("barman-launchd-unsafe")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let file = temp.join("file")?
+            std.sys.write_text(file, "x")?
+            assert prepare_launch_agent_parent(file).is_err()
+            let root = temp.path()
+            assert validate_plist_target(root).is_err()
+        }
+    }
+}

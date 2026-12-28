@@ -1,0 +1,218 @@
+namespace barman_blood.style_config
+
+/// Validate only TOML `theme` and `items` sections against the serde style schema.
+/// Missing sections retain serde defaults; unrelated top-level fields are ignored.
+pub fn validate_text(text: str) -> Result<(), str> {
+    let root = toml.parse(text) catch { e => return .Err("invalid TOML: ${std.text.show(e)}") }
+    let .Table(_) = root else { return .Err("configuration must be a table") }
+    if root.get("theme") is .Some(theme) { if validate_theme(theme) is .Err(e) { return .Err(e) } }
+    if root.get("items") is .Some(items) { if validate_items(items) is .Err(e) { return .Err(e) } }
+    .Ok(())
+}
+
+pub fn validate_theme(value: toml.Value) -> Result<(), str> {
+    if fields(value.clone(), "theme", ["font", "icon_font", "icon_color", "icon_size", "foreground", "background", "padding", "margin", "item_spacing", "corner_radius", "border"]) is .Err(e) { return .Err(e) }
+    if value.get("font") is .Some(v) { if font(v, "theme.font") is .Err(e) { return .Err(e) } }
+    if value.get("icon_font") is .Some(v) { if font(v, "theme.icon_font") is .Err(e) { return .Err(e) } }
+    for key in ["icon_color", "foreground", "background"] { if value.get(key) is .Some(v) { if (string(v, "theme.${key}")) is .Err(e) { return .Err(e) } } }
+    for key in ["icon_size", "item_spacing", "corner_radius"] { if value.get(key) is .Some(v) { if (uint(v, "theme.${key}")) is .Err(e) { return .Err(e) } } }
+    for key in ["padding", "margin"] { if value.get(key) is .Some(v) { if (insets(v, "theme.${key}")) is .Err(e) { return .Err(e) } } }
+    if value.get("border") is .Some(v) { if border(v, "theme.border") is .Err(e) { return .Err(e) } }
+    .Ok(())
+}
+
+pub fn validate_items(value: toml.Value) -> Result<(), str> {
+    let .Table(items) = value else { return .Err("items must be a table") }
+    for entry in items {
+        let path = "items.${entry.key}"
+        if item(entry.value, path) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+fn item(value: toml.Value, path: str) -> Result<(), str> {
+    if fields(value.clone(), path, ["style", "states", "nodes", "popup"]) is .Err(e) { return .Err(e) }
+    if value.get("style") is .Some(v) { if (style(v, "${path}.style")) is .Err(e) { return .Err(e) } }
+    if value.get("states") is .Some(v) { if (states(v, "${path}.states")) is .Err(e) { return .Err(e) } }
+    if value.get("nodes") is .Some(v) { if (nodes(v, "${path}.nodes")) is .Err(e) { return .Err(e) } }
+    if value.get("popup") is .Some(v) { if (popup(v, "${path}.popup")) is .Err(e) { return .Err(e) } }
+    .Ok(())
+}
+
+fn popup(value: toml.Value, path: str) -> Result<(), str> {
+    if fields(value.clone(), path, ["style", "states", "nodes"]) is .Err(e) { return .Err(e) }
+    if value.get("style") is .Some(v) { if (style(v, "${path}.style")) is .Err(e) { return .Err(e) } }
+    if value.get("states") is .Some(v) { if (states(v, "${path}.states")) is .Err(e) { return .Err(e) } }
+    if value.get("nodes") is .Some(v) { if (nodes(v, "${path}.nodes")) is .Err(e) { return .Err(e) } }
+    .Ok(())
+}
+
+fn nodes(value: toml.Value, path: str) -> Result<(), str> {
+    let .Table(entries) = value else { return .Err("${path} must be a table") }
+    for entry in entries {
+        let p = "${path}.${entry.key}"
+        if fields(entry.value.clone(), p, ["style", "states"]) is .Err(e) { return .Err(e) }
+        if entry.value.get("style") is .Some(v) { if (style(v, "${p}.style")) is .Err(e) { return .Err(e) } }
+        if entry.value.get("states") is .Some(v) { if (states(v, "${p}.states")) is .Err(e) { return .Err(e) } }
+    }
+    .Ok(())
+}
+
+fn states(value: toml.Value, path: str) -> Result<(), str> {
+    let .Table(entries) = value else { return .Err("${path} must be a table") }
+    for entry in entries {
+        let p = "${path}.${entry.key}"
+        if fields(entry.value.clone(), p, ["style"]) is .Err(e) { return .Err(e) }
+        if entry.value.get("style") is .Some(v) { if (style(v, "${p}.style")) is .Err(e) { return .Err(e) } }
+    }
+    .Ok(())
+}
+
+fn style(value: toml.Value, path: str) -> Result<(), str> {
+    if fields(value.clone(), path, ["font", "icon", "foreground", "background", "padding", "margin", "corner_radius", "border", "width", "height", "align", "gap"]) is .Err(e) { return .Err(e) }
+    if value.get("font") is .Some(v) { if (font(v, "${path}.font")) is .Err(e) { return .Err(e) } }
+    if value.get("icon") is .Some(v) { if (icon_style(v, "${path}.icon")) is .Err(e) { return .Err(e) } }
+    for key in ["foreground", "background"] { if value.get(key) is .Some(v) { if (string(v, "${path}.${key}")) is .Err(e) { return .Err(e) } } }
+    for key in ["corner_radius", "width", "height", "gap"] { if value.get(key) is .Some(v) { if (uint(v, "${path}.${key}")) is .Err(e) { return .Err(e) } } }
+    for key in ["padding", "margin"] { if value.get(key) is .Some(v) { if (insets(v, "${path}.${key}")) is .Err(e) { return .Err(e) } } }
+    if value.get("border") is .Some(v) { if (border(v, "${path}.border")) is .Err(e) { return .Err(e) } }
+    if value.get("align") is .Some(v) { if (enum_value(v, "${path}.align", ["left", "center", "right"])) is .Err(e) { return .Err(e) } }
+    .Ok(())
+}
+
+fn icon_style(value: toml.Value, path: str) -> Result<(), str> {
+    if fields(value.clone(), path, ["color", "font", "size"]) is .Err(e) { return .Err(e) }
+    if value.get("color") is .Some(v) { if (string(v, "${path}.color")) is .Err(e) { return .Err(e) } }
+    if value.get("font") is .Some(v) { if (font(v, "${path}.font")) is .Err(e) { return .Err(e) } }
+    if value.get("size") is .Some(v) { if (uint(v, "${path}.size")) is .Err(e) { return .Err(e) } }
+    .Ok(())
+}
+
+fn font(value: toml.Value, path: str) -> Result<(), str> {
+    let invalid = barman_blood.layered_error.format(path, "data did not match any variant of untagged enum FontSpec")
+    if value is .Str(_) { return .Ok(()) }
+    let .Table(entries) = value else { return .Err(invalid) }
+    for entry in entries {
+        if entry.key == "family" || entry.key == "name" || entry.key == "weight" {
+            if !(entry.value is .Str(_)) { return .Err(invalid) }
+        } else if entry.key == "size" {
+            match entry.value {
+                .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => (),
+                _ => return .Err(invalid),
+            }
+        } else {
+            return .Err(invalid)
+        }
+    }
+    .Ok(())
+}
+
+fn border(value: toml.Value, path: str) -> Result<(), str> {
+    if fields(value.clone(), path, ["color", "width"]) is .Err(e) { return .Err(e) }
+    if value.get("color") is .Some(v) {
+        if (string(v, "${path}.color")) is .Err(e) { return .Err(e) }
+    } else { return .Err(barman_blood.layered_error.format(path, "missing field `color`")) }
+    if value.get("width") is .Some(v) { if (uint(v, "${path}.width")) is .Err(e) { return .Err(e) } }
+    .Ok(())
+}
+
+fn insets(value: toml.Value, path: str) -> Result<(), str> {
+    if value is .Int(_) { return uint(value, path) }
+    if fields(value.clone(), path, ["left", "right", "top", "bottom"]) is .Err(e) { return .Err(e) }
+    for key in ["left", "right", "top", "bottom"] { if value.get(key) is .Some(v) { if (uint(v, "${path}.${key}")) is .Err(e) { return .Err(e) } } }
+    .Ok(())
+}
+
+fn fields(value: toml.Value, path: str, allowed: [str]) -> Result<(), str> {
+    let .Table(entries) = value else { return .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(value, "a map"))) }
+    for entry in entries {
+        if !has(allowed, entry.key) {
+            return .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.unknown_field(entry.key.clone(), allowed)))
+        }
+    }
+    .Ok(())
+}
+
+fn string(value: toml.Value, path: str) -> Result<(), str> {
+    if value is .Str(_) { .Ok(()) } else { .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(value, "a string"))) }
+}
+
+fn uint(value: toml.Value, path: str) -> Result<(), str> {
+    match value {
+        .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => .Ok(()),
+        other => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_u32(other))),
+    }
+}
+
+fn has(values: [str], needle: str) -> bool {
+    for value in values { if value == needle { return true } }
+    false
+}
+
+fn enum_value(value: toml.Value, path: str, values: [str]) -> Result<(), str> {
+    match value {
+        .Str(s) if has(values.clone(), s) => .Ok(()),
+        .Str(s) => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.unknown_variant(s, barman_blood.layered_error.expected_list(values)))),
+        other => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(other, "a string"))),
+    }
+}
+
+test "real theme and item style patterns validate" {
+    assert validate_text("""
+[theme]
+font = "SF Pro Text"
+icon_font = { family = "SF Symbols", size = 14 }
+foreground = "#eeeeee"
+padding = { left = 4, right = 5, top = 2, bottom = 3 }
+item_spacing = 8
+[theme.border]
+color = "#333333"
+
+[items.'clock.time'.style]
+font = { name = "Menlo", size = 12, weight = "medium" }
+background = "#222222"
+corner_radius = 4
+align = "center"
+[items.'clock.time'.states.active.style]
+foreground = "#ffffff"
+[items.'clock.time'.nodes.label.style]
+width = 80
+[items.'clock.time'.nodes.label.states.hover.style]
+margin = 3
+[items.'clock.time'.popup.style]
+height = 100
+""") == .Ok(())
+}
+
+test "empty defaults and uniform inset shorthand validate" {
+    assert validate_text("[theme]\npadding = 0\n[items.x]\n[items.x.style.border]\ncolor = 'red'\n") == .Ok(())
+    assert validate_text("[items.x.states.active]\n") == .Ok(())
+}
+
+test "rejects unknown fields in serde deny-unknown structs" {
+    assert validate_text("[theme]\nextra = true\n").is_err()
+    assert validate_text("[items.x.style]\nextra = true\n").is_err()
+    assert validate_text("[items.x.popup]\nextra = true\n").is_err()
+    assert validate_text("[items.x.nodes.n.states.s]\nextra = true\n").is_err()
+}
+
+test "rejects invalid scalar types, signed bounds and enum syntax" {
+    assert validate_text("[theme]\nicon_size = -1\n").is_err()
+    assert validate_text("[theme]\nitem_spacing = 4294967296\n").is_err()
+    assert validate_text("[items.x.style]\nfont = 12\n").is_err()
+    assert validate_text("[items.x.style]\nalign = 'middle'\n").is_err()
+    assert validate_text("[items.x.style]\nwidth = 1.5\n").is_err()
+}
+
+test "rejects malformed inset and font tables" {
+    assert validate_text("[theme.padding]\nleft = 1\nextra = 2\n").is_err()
+    assert validate_text("[theme.font]\nsize = -2\n").is_err()
+    assert validate_text("[items.x.style.border]\nwidth = true\n").is_err()
+    assert validate_text("[items.x.style.border]\nwidth = 2\n").is_err()
+}
+
+test "rejects arrays and wrong nested map shapes" {
+    assert validate_text("items = []\n").is_err()
+    assert validate_text("[items.x.states]\nactive = 'yes'\n").is_err()
+    assert validate_text("[items.x.nodes]\nlabel = []\n").is_err()
+}

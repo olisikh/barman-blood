@@ -1,0 +1,258 @@
+namespace barman_blood
+
+pub struct CommandResult {
+    pub message: str
+    pub exit_code: u8
+}
+
+priv fn error(message: str) -> CommandResult {
+    CommandResult { message: message.clone(), exit_code: 1 }
+}
+
+pub fn dispatch(args: Vec<str>) -> CommandResult {
+    if args.is_empty() {
+        return error("usage: barman <config|plugin|server> [options]")
+    }
+    let command = args[0]
+    if command == "config" {
+        if args.len() < 2 {
+            return error("usage: barman config <path|show|check|view|edit|layout> [options]")
+        }
+        let action = args[1]
+        if action != "path" && action != "show" && action != "check" && action != "view" && action != "edit" && action != "layout" {
+            return error("unknown config action `$action`")
+        }
+        return error("config `$action` is not implemented yet")
+    }
+    if command == "server" {
+        if args.len() < 2 {
+            return error("usage: barman server <run|start|status|plugins|reload|restart|stop|install> [options]")
+        }
+        let action = args[1]
+        if action == "help" || action == "--help" || action == "-h" {
+            return CommandResult {
+                message: "usage: barman server <run|start|status|plugins|reload|restart|stop|install> [options]\nstart runs directly if no plist is installed; install writes the login LaunchAgent; start after install loads it\n"
+                exit_code: 0
+            }
+        }
+        return error("server commands are not implemented yet")
+    }
+    if command == "plugin" || command == "plugins" {
+        if args.len() < 2 {
+            return error("usage: barman plugin <install SOURCE|remove ID|update [ID] [--verbose]|check> [options]")
+        }
+        return error("plugin commands are not implemented yet")
+    }
+    error("unknown command `$command`")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let result = if args.len() >= 2 && args[0] == "config" && args[1] == "path" {
+            let options = args.slice(2, args.len())
+            config_path(options.view_of())
+        } else if args.len() >= 2 && args[0] == "config" && args[1] == "show" {
+            let options = args.slice(2, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                config_show(options.view_of())
+            }
+        } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "update" {
+            let options = args.slice(1, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                provide { std.sys.SystemProcess } {
+                    provide { std.Unsafe } {
+                        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+                            match barman_blood.plugin_update.update_command(options.view_of()) {
+                                .Ok(message) => CommandResult { message, exit_code: 0 },
+                                .Err(message) => error(message),
+                            }
+                        }
+                    }
+                }
+            }
+        } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "install" {
+            let options = args.slice(1, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                provide { std.sys.SystemProcess } {
+                    provide { std.Unsafe } {
+                        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+                            match barman_blood.plugin_install.install_command(options.view_of()) {
+                                .Ok(message) => CommandResult { message, exit_code: 0 },
+                                .Err(message) => error(message),
+                            }
+                        }
+                    }
+                }
+            }
+        } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "remove" {
+            let options = args.slice(1, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                provide { std.Unsafe } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+                        match barman_blood.plugin_remove.remove_command(options.view_of()) {
+                            .Ok(message) => CommandResult { message, exit_code: 0 },
+                            .Err(message) => error(message),
+                        }
+                    }
+                }
+            }
+        } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "check" {
+            let options = args.slice(1, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                provide { std.sys.SystemProcess } {
+                    match barman_blood.plugin_check.command(options.view_of()) {
+                        .Ok(message) => CommandResult { message, exit_code: 0 },
+                        .Err(message) => error(message),
+                    }
+                }
+            }
+        } else if args.len() >= 2 && args[0] == "server" && (args[1] == "start" || args[1] == "stop" || args[1] == "restart") {
+            let options = args.slice(2, args.len())
+            let action = args[1].clone()
+            provide { std.sys.SystemProcess, std.os.Libc, barman_blood.DaemonClientSys } {
+                let result = if action == "start" {
+                    barman_blood.server_lifecycle.start(options.view_of())
+                } else if action == "stop" {
+                    barman_blood.server_lifecycle.stop(options.view_of())
+                } else {
+                    barman_blood.server_lifecycle.restart(options.view_of())
+                }
+                match result {
+                    .Ok(message) => CommandResult { message: "${message}\n", exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
+        } else if args.len() >= 2 && args[0] == "server" && args[1] == "run" {
+            let options = args.slice(2, args.len())
+            provide { std.Unsafe } {
+                provide { std.sys.SystemProcess, std.os.Libc, barman_blood.flock_service.Flock, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+                        match barman_blood.host_run.run(options.view_of()) {
+                            .Ok(_) => CommandResult { message: "", exit_code: 0 },
+                            .Err(message) => error(message),
+                        }
+                    }
+                }
+            }
+        } else if args.len() >= 2 && args[0] == "server" && (args[1] == "reload" || args[1] == "plugins") {
+            let options = args.slice(2, args.len())
+            provide { std.sys.SystemProcess, std.os.Libc, barman_blood.DaemonClientSys } {
+                match barman_blood.server_requests.run(args[1].clone(), options.view_of()) {
+                    .Ok(message) => CommandResult { message, exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
+        } else if args.len() >= 2 && args[0] == "server" && args[1] == "status" {
+            let options = args.slice(2, args.len())
+            provide { std.sys.SystemProcess, std.os.Libc, barman_blood.DaemonClientSys } {
+                match barman_blood.server_status_command.command(options.view_of()) {
+                    .Ok(message) => CommandResult { message, exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
+        } else if args.len() >= 2 && args[0] == "server" && args[1] == "install" {
+            let options = args.slice(2, args.len())
+            provide { std.os.Libc } {
+                match barman_blood.server_install.command(options.view_of()) {
+                    .Ok(message) => CommandResult { message: "${message}\n", exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
+        } else if args.len() >= 2 && args[0] == "config" && args[1] == "edit" {
+            let options = args.slice(2, args.len())
+            provide { std.os.Libc, std.sys.SystemProcess } {
+                match barman_blood.config_edit.command(options.view_of()) {
+                    .Ok(message) => CommandResult { message, exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
+        } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "select" {
+            let options = args.slice(3, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                provide { std.Unsafe } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+                        match barman_blood.config_layout_select.select_command(options.view_of()) {
+                            .Ok(message) => CommandResult { message, exit_code: 0 },
+                            .Err(message) => error(message),
+                        }
+                    }
+                }
+            }
+        } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "move" {
+            let options = args.slice(3, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                match barman_blood.config_layout_edit.move_command(options.view_of()) {
+                    .Ok(message) => CommandResult { message, exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
+        } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "show" {
+            let options = args.slice(3, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                match barman_blood.config_layout.show(options.view_of()) {
+                    .Ok(message) => CommandResult { message, exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
+        } else if args.len() >= 2 && args[0] == "config" && args[1] == "check" {
+            let options = args.slice(2, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+          provide { std.Unsafe } {
+            provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+                match barman_blood.config_check.command(options.view_of()) {
+                    .Ok(message) => CommandResult { message, exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
+          }
+            }
+        } else if args.len() >= 2 && args[0] == "config" && args[1] == "view" {
+            let options = args.slice(2, args.len())
+            provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+                provide { std.Unsafe } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+                        match barman_blood.config_view.command(options.view_of()) {
+                            .Ok(message) => CommandResult { message, exit_code: 0 },
+                            .Err(message) => error(message),
+                        }
+                    }
+                }
+            }
+        } else {
+            dispatch(args)
+        }
+        if result.exit_code == 0 {
+            std.sys.Stdio.write_out(result.message) catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+        } else {
+            std.sys.Stdio.eprintln("barman: ${result.message}")
+        }
+        result.exit_code
+    }
+}
+
+test "empty invocation matches original usage" {
+    let result = dispatch([])
+    assert result.exit_code == 1
+    assert result.message == "usage: barman <config|plugin|server> [options]"
+}
+
+test "unknown commands and config actions are rejected" {
+    assert dispatch(["nope"]).message == "unknown command `nope`"
+    assert dispatch(["config", "bad"]).message == "unknown config action `bad`"
+}
+
+test "server help succeeds" {
+    let result = dispatch(["server", "--help"])
+    assert result.exit_code == 0
+    assert result.message.starts_with("usage: barman server")
+    assert result.message.ends_with("\n")
+}
+
+test "unfinished commands fail explicitly" {
+    assert dispatch(["config", "check"]).exit_code == 1
+    assert dispatch(["plugins", "check"]).exit_code == 1
+    assert dispatch(["server", "start"]).exit_code == 1
+}

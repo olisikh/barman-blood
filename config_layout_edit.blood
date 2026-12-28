@@ -1,0 +1,182 @@
+namespace barman_blood.config_layout_edit
+
+fn arrays(value: toml.Value) -> Result<(Vec<str>, Vec<str>, Vec<str>), str> {
+    let .Some(layout) = value.get("layout") else { return .Ok(([], [], [])) }
+    .Ok((barman_blood.config_layout.section(layout.clone(), "left")?, barman_blood.config_layout.section(layout.clone(), "center")?, barman_blood.config_layout.section(layout, "right")?))
+}
+
+fn raw_array(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+struct MoveArgs {
+    item: str
+    section: Option<str>
+    before: Option<str>
+    after: Option<str>
+    config: Option<str>
+}
+
+fn parse_args(args: [str]) -> Result<MoveArgs, str> needs { std.sys.Env } {
+    let item: Option<str> = .None
+    let section: Option<str> = .None
+    let before: Option<str> = .None
+    let after: Option<str> = .None
+    let config: Option<str> = .None
+    let index = 0
+    while index < args.len() {
+        let value = args[index].clone()
+        if value == "--config" || value == "-c" {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+            config = .Some(args[index].clone())
+        } else if value == "--before" {
+            index += 1
+            if index >= args.len() { return .Err("--before requires an item") }
+            before = .Some(args[index].clone())
+        } else if value == "--after" {
+            index += 1
+            if index >= args.len() { return .Err("--after requires an item") }
+            after = .Some(args[index].clone())
+        } else if value.starts_with("-") {
+            return .Err("unknown argument `${value}`")
+        } else if item.is_none() {
+            item = .Some(value)
+        } else if section.is_none() && (value == "left" || value == "center" || value == "right") {
+            section = .Some(value)
+        } else {
+            return .Err("unexpected argument `${value}`")
+        }
+        index += 1
+    }
+    let .Some(item_value) = item else { return .Err("layout move requires an item ID") }
+    let targets: u64 = (if section is .Some(_) { 1 } else { 0 }) + (if before is .Some(_) { 1 } else { 0 }) + (if after is .Some(_) { 1 } else { 0 })
+    if targets != 1 {
+        return .Err("specify exactly one of a section (left|center|right), --before, or --after")
+    }
+    .Ok(MoveArgs { item: item_value, section, before, after, config })
+}
+
+fn find(items: [Vec<str>], id: str) -> Option<(u64, u64)> {
+    for s in 0..3 {
+        for i in 0..items[s].len() {
+            if items[s][i] == id { return .Some((s, i)) }
+        }
+    }
+    .None
+}
+
+fn copy_without(items: Vec<str>, move id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in items { if entry != id.clone() { out.push(entry.clone()) } }
+    out
+}
+
+fn insert_at(items: Vec<str>, move id: str, index: Option<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let inserted = false
+    let target = index ?? items.len()
+    for i in 0..items.len() {
+        if i == target {
+            out.push(id.clone())
+            inserted = true
+        }
+        out.push(items[i].clone())
+    }
+    if !inserted { out.push(id) }
+    out
+}
+
+pub fn publish_user_text(path: str, text: str, mode: u32) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch { e => return .Err("write config `${path}`: ${e.kind}") }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = std.os.open(path, flags, 0) catch { _ => return .Err("open config `${path}` for permissions failed") }
+    std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), mode) catch {
+        e => { std.os.close_quiet(move fd); return .Err("secure config `${path}` failed") }
+    }
+    std.os.close_quiet(move fd)
+    .Ok(())
+}
+
+fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return false }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    let fd = std.os.unix_connect(socket) catch { _ => return false }
+    std.os.close_quiet(move fd)
+    true
+}
+
+fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+    let config_path = match opts.config {
+        .Some(value) => value,
+        .None => barman_blood.default_config_path()?,
+    }
+    let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
+    let user_text = match snap.user { .Some(text) => text, .None => "" }
+    let layered = barman_blood.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
+    barman_blood.core_config.validate_value(layered.value.clone())?
+    let (left, center, right) = arrays(layered.value)?
+    let sections = [left, center, right]
+    let .Some((source_section, source_index)) = find(sections, opts.item) else {
+        return .Err("layout item `${opts.item}` is not configured")
+    }
+    let target_section: u64 = 0
+    let target_index: Option<u64> = .None
+    if opts.section is .Some(section) {
+        target_section = if section == "left" { 0 } else if section == "center" { 1 } else if section == "right" { 2 } else { return .Err("invalid layout section `${section}`") }
+    } else {
+        let anchor = match opts.before.clone() { .Some(v) => v, .None => opts.after.clone() ?? "" }
+        if anchor == opts.item { return .Err("cannot move a layout item relative to itself") }
+        let .Some((section, index)) = find(sections, anchor) else {
+            return .Err("layout item `${anchor}` is not configured")
+        }
+        target_section = section
+        let adjusted = if section == source_section && source_index < index { index - 1 } else { index } + if opts.after is .Some(_) { 1 } else { 0 }
+        target_index = .Some(adjusted)
+    }
+    let mut_left = copy_without(sections[0].clone(), opts.item.clone())
+    let mut_center = copy_without(sections[1].clone(), opts.item.clone())
+    let mut_right = copy_without(sections[2].clone(), opts.item.clone())
+    if target_section == 0 { mut_left = insert_at(mut_left, opts.item.clone(), target_index) }
+    else if target_section == 1 { mut_center = insert_at(mut_center, opts.item.clone(), target_index) }
+    else { mut_right = insert_at(mut_right, opts.item.clone(), target_index) }
+    let edited = try { toml.set_value(user_text.clone(), "layout.left", raw_array(mut_left))? } catch { _ => return .Err("update layout.left failed") }
+    let edited = try { toml.set_value(edited, "layout.center", raw_array(mut_center))? } catch { _ => return .Err("update layout.center failed") }
+    let edited = try { toml.set_value(edited, "layout.right", raw_array(mut_right))? } catch { _ => return .Err("update layout.right failed") }
+    let _ = barman_blood.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
+    let mode = if snap.user is .Some(_) {
+        let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }
+        0o777 & std.sys.stat_mode(stat).to_u32()
+    } else { 0o600 }
+    publish_user_text(config_path, edited, mode)?
+    if barman_blood.host_reload.reload_if_running()? {
+        return .Ok("layout updated and active host reloaded")
+    }
+    .Ok("layout updated; Barman is not running")
+}
+
+
+pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+    let opts = parse_args(args)?
+    let running = barman_blood.host_reload.is_running()
+    let result = move_command_impl(opts)
+    match result {
+        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
+        .Ok(value) => .Ok(value),
+    }
+}
+test "layout parser enforces target grammar" {
+    provide { std.sys.Host } {
+        assert parse_args([]).is_err()
+        assert parse_args(["a", "left", "--before", "b"]).is_err()
+        assert parse_args(["a"]).is_err()
+        assert parse_args(["--unknown"]).is_err()
+    }
+}

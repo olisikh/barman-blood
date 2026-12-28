@@ -1,0 +1,571 @@
+namespace barman_blood.style_model
+
+@derive(std.Eq)
+pub enum FontSpec {
+    Name(str)
+    Detailed(FontDetails)
+}
+
+@derive(std.Eq)
+pub struct FontDetails {
+    pub family: Option<str>
+    pub name: Option<str>
+    pub size: Option<u32>
+    pub weight: Option<str>
+}
+
+@derive(std.Eq)
+pub enum Insets {
+    Uniform(u32)
+    Edges(InsetEdges)
+}
+
+@derive(std.Eq)
+pub struct InsetEdges {
+    pub left: Option<u32>
+    pub right: Option<u32>
+    pub top: Option<u32>
+    pub bottom: Option<u32>
+}
+
+@derive(std.Eq)
+pub struct Border {
+    pub color: str
+    pub width: u32
+}
+
+@derive(std.Eq)
+pub struct IconStyle {
+    pub color: Option<str>
+    pub font: Option<FontSpec>
+    pub size: Option<u32>
+}
+
+@derive(Copy, std.Eq)
+pub enum TextAlign {
+    Left
+    Center
+    Right
+}
+
+@derive(std.Eq)
+pub struct Style {
+    pub font: Option<FontSpec>
+    pub icon: Option<IconStyle>
+    pub foreground: Option<str>
+    pub background: Option<str>
+    pub padding: Option<Insets>
+    pub margin: Option<Insets>
+    pub corner_radius: Option<u32>
+    pub border: Option<Border>
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub align: Option<TextAlign>
+    pub gap: Option<u32>
+}
+
+@derive(std.Eq)
+pub struct Theme {
+    pub font: Option<FontSpec>
+    pub icon_font: Option<FontSpec>
+    pub icon_color: Option<str>
+    pub icon_size: Option<u32>
+    pub foreground: Option<str>
+    pub background: Option<str>
+    pub padding: Option<Insets>
+    pub margin: Option<Insets>
+    pub item_spacing: Option<u32>
+    pub corner_radius: Option<u32>
+    pub border: Option<Border>
+}
+
+@derive(std.Eq)
+pub struct NodeConfig {
+    pub style: Style
+    pub states: Map<str, StateConfig>
+}
+
+@derive(std.Eq)
+pub struct PopupConfig {
+    pub style: Style
+    pub states: Map<str, StateConfig>
+    pub nodes: Map<str, NodeConfig>
+}
+
+@derive(std.Eq)
+pub struct ItemConfig {
+    pub style: Style
+    pub states: Map<str, StateConfig>
+    pub nodes: Map<str, NodeConfig>
+    pub popup: Option<PopupConfig>
+}
+
+@derive(std.Eq)
+pub struct StateConfig {
+    pub style: Style
+}
+
+@derive(std.Eq)
+pub struct ResolvedStyle {
+    pub font: Option<FontSpec>
+    pub icon_font: Option<FontSpec>
+    pub icon_color: Option<str>
+    pub icon_size: Option<u32>
+    pub foreground: str
+    pub background: Option<str>
+    pub padding_left: u32
+    pub padding_right: u32
+    pub padding_top: u32
+    pub padding_bottom: u32
+    pub margin_left: u32
+    pub margin_right: u32
+    pub margin_top: u32
+    pub margin_bottom: u32
+    pub corner_radius: u32
+    pub border: Option<Border>
+    pub item_spacing: u32
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub align: TextAlign
+    pub gap: Option<u32>
+}
+
+@derive(std.Eq)
+pub struct ResolvedContentStyle {
+    pub font: Option<FontSpec>
+    pub icon_font: Option<FontSpec>
+    pub icon_color: Option<str>
+    pub icon_size: Option<u32>
+    pub foreground: str
+}
+
+pub fn empty_style() -> Style {
+    Style { font: .None, icon: .None, foreground: .None, background: .None, padding: .None, margin: .None, corner_radius: .None, border: .None, width: .None, height: .None, align: .None, gap: .None }
+}
+
+pub fn empty_theme() -> Theme {
+    Theme { font: .None, icon_font: .None, icon_color: .None, icon_size: .None, foreground: .None, background: .None, padding: .None, margin: .None, item_spacing: .None, corner_radius: .None, border: .None }
+}
+
+pub fn empty_node() -> NodeConfig { NodeConfig { style: empty_style(), states: Map.new() } }
+pub fn empty_popup() -> PopupConfig { PopupConfig { style: empty_style(), states: Map.new(), nodes: Map.new() } }
+pub fn empty_item() -> ItemConfig { ItemConfig { style: empty_style(), states: Map.new(), nodes: Map.new(), popup: .None } }
+pub fn state(move style: Style) -> StateConfig { StateConfig { style } }
+
+pub fn initial(move foreground: str) -> ResolvedStyle {
+    ResolvedStyle { font: .None, icon_font: .None, icon_color: .None, icon_size: .None, foreground, background: .None, padding_left: 0, padding_right: 0, padding_top: 0, padding_bottom: 0, margin_left: 0, margin_right: 0, margin_top: 0, margin_bottom: 0, corner_radius: 0, border: .None, item_spacing: 0, width: .None, height: .None, align: .Left, gap: .None }
+}
+
+fn has_state(states: [str], needle: str) -> bool { for state in states { if state == needle { return true } }; false }
+
+fn edge(old: Option<u32>, patch: Option<u32>) -> Option<u32> { if patch is .Some(v) { .Some(v) } else { old } }
+
+pub fn merge_insets(current: Insets, patch: Insets) -> Insets {
+    match patch {
+        .Uniform(v) => .Uniform(v),
+        .Edges(p) => {
+            let old = match current {
+                .Uniform(v) => InsetEdges { left: .Some(v), right: .Some(v), top: .Some(v), bottom: .Some(v) },
+                .Edges(e) => e,
+            }
+            .Edges(InsetEdges { left: edge(old.left, p.left), right: edge(old.right, p.right), top: edge(old.top, p.top), bottom: edge(old.bottom, p.bottom) })
+        }
+    }
+}
+
+pub fn apply_insets(mut resolved: ResolvedStyle, padding: bool, value: Insets) {
+    match value {
+        .Uniform(v) => {
+            if padding { resolved.padding_left = v; resolved.padding_right = v; resolved.padding_top = v; resolved.padding_bottom = v }
+            else { resolved.margin_left = v; resolved.margin_right = v; resolved.margin_top = v; resolved.margin_bottom = v }
+        },
+        .Edges(e) => {
+            if padding {
+                if e.left is .Some(v) { resolved.padding_left = v }
+                if e.right is .Some(v) { resolved.padding_right = v }
+                if e.top is .Some(v) { resolved.padding_top = v }
+                if e.bottom is .Some(v) { resolved.padding_bottom = v }
+            } else {
+                if e.left is .Some(v) { resolved.margin_left = v }
+                if e.right is .Some(v) { resolved.margin_right = v }
+                if e.top is .Some(v) { resolved.margin_top = v }
+                if e.bottom is .Some(v) { resolved.margin_bottom = v }
+            }
+        }
+    }
+}
+
+/// Fieldwise style merge matching reference ItemUpdate style merging:
+/// overlay fields replace base fields when present, insets merge per edge,
+/// and icon fields merge individually.
+pub fn merge_style(base: Style, overlay: Style) -> Style {
+    let out = base.clone()
+    if overlay.font is .Some(value) { out.font = .Some(value.clone()) }
+    if overlay.icon is .Some(patch) {
+        let target = match out.icon.clone() {
+            .Some(existing) => existing,
+            .None => IconStyle { color: .None, font: .None, size: .None },
+        }
+        if patch.color is .Some(value) { target.color = .Some(value.clone()) }
+        if patch.font is .Some(value) { target.font = .Some(value.clone()) }
+        if patch.size is .Some(value) { target.size = .Some(value) }
+        out.icon = .Some(target)
+    }
+    if overlay.foreground is .Some(value) { out.foreground = .Some(value.clone()) }
+    if overlay.background is .Some(value) { out.background = .Some(value.clone()) }
+    if overlay.padding is .Some(patch) {
+        match out.padding.clone() {
+            .Some(current) => { out.padding = .Some(merge_insets(current, patch)) },
+            .None => { out.padding = .Some(patch) },
+        }
+    }
+    if overlay.margin is .Some(patch) {
+        match out.margin.clone() {
+            .Some(current) => { out.margin = .Some(merge_insets(current, patch)) },
+            .None => { out.margin = .Some(patch) },
+        }
+    }
+    if overlay.corner_radius is .Some(value) { out.corner_radius = .Some(value) }
+    if overlay.border is .Some(value) { out.border = .Some(value.clone()) }
+    if overlay.width is .Some(value) { out.width = .Some(value) }
+    if overlay.height is .Some(value) { out.height = .Some(value) }
+    if overlay.align is .Some(value) { out.align = .Some(value) }
+    if overlay.gap is .Some(value) { out.gap = .Some(value) }
+    out
+}
+
+pub fn apply_style(mut resolved: ResolvedStyle, style: Style) {
+    if style.font is .Some(v) { resolved.font = .Some(v.clone()) }
+    if style.icon is .Some(icon) {
+        if icon.color is .Some(v) { resolved.icon_color = .Some(v.clone()) }
+        if icon.font is .Some(v) { resolved.icon_font = .Some(v.clone()) }
+        if icon.size is .Some(v) { resolved.icon_size = .Some(v) }
+    }
+    if style.foreground is .Some(v) { resolved.foreground = v.clone() }
+    if style.background is .Some(v) { resolved.background = .Some(v.clone()) }
+    if style.padding is .Some(v) { apply_insets(mut resolved, true, v) }
+    if style.margin is .Some(v) { apply_insets(mut resolved, false, v) }
+    if style.corner_radius is .Some(v) { resolved.corner_radius = v }
+    if style.border is .Some(v) { resolved.border = .Some(v.clone()) }
+    if style.width is .Some(v) { resolved.width = .Some(v) }
+    if style.height is .Some(v) { resolved.height = .Some(v) }
+    if style.align is .Some(v) { resolved.align = v }
+    if style.gap is .Some(v) { resolved.gap = .Some(v) }
+}
+
+pub fn apply_theme(mut resolved: ResolvedStyle, theme: Theme) {
+    if theme.font is .Some(v) { resolved.font = .Some(v.clone()) }
+    if theme.icon_font is .Some(v) { resolved.icon_font = .Some(v.clone()) }
+    if theme.icon_color is .Some(v) { resolved.icon_color = .Some(v.clone()) }
+    if theme.icon_size is .Some(v) { resolved.icon_size = .Some(v) }
+    if theme.foreground is .Some(v) { resolved.foreground = v.clone() }
+    if theme.background is .Some(v) { resolved.background = .Some(v.clone()) }
+    if theme.padding is .Some(v) { apply_insets(mut resolved, true, v) }
+    if theme.margin is .Some(v) { apply_insets(mut resolved, false, v) }
+    if theme.item_spacing is .Some(v) { resolved.item_spacing = v }
+    if theme.corner_radius is .Some(v) { resolved.corner_radius = v }
+    if theme.border is .Some(v) { resolved.border = .Some(v.clone()) }
+}
+
+pub fn validate_style(style: Style) -> Result<(), str> {
+    if style.foreground is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
+    if style.background is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
+    if style.icon is .Some(icon) {
+        if icon.color is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("icon.color must be a #RRGGBB or #RRGGBBAA color") }
+        if icon.size == .Some(0) { return .Err("icon.size must be greater than 0") }
+        if icon.font is .Some(font) && font_size(font) == .Some(0) { return .Err("font.size must be greater than 0") }
+    }
+    if style.font is .Some(font) && font_size(font) == .Some(0) { return .Err("font.size must be greater than 0") }
+    if style.border is .Some(border) {
+        if !barman_blood.bar_config.valid_color(border.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
+        if border.width == 0 { return .Err("border.width must be greater than 0") }
+    }
+    if style.width == .Some(0) { return .Err("width must be greater than 0") }
+    if style.height == .Some(0) { return .Err("height must be greater than 0") }
+    .Ok(())
+}
+
+pub fn font_size(font: FontSpec) -> Option<u32> { match font { .Name(_) => .None, .Detailed(details) => details.size } }
+pub fn font_name(move font: FontSpec) -> Option<str> { match font { .Name(name) => .Some(name), .Detailed(details) => if details.name is .Some(name) { .Some(name) } else { details.family } } }
+
+pub fn validate_theme(theme: Theme) -> Result<(), str> {
+    if theme.icon_color is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("icon_color must be a #RRGGBB or #RRGGBBAA color") }
+    if theme.foreground is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
+    if theme.background is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
+    if theme.font is .Some(f) && font_size(f) == .Some(0) { return .Err("font.size must be greater than 0") }
+    if theme.icon_font is .Some(f) && font_size(f) == .Some(0) { return .Err("font.size must be greater than 0") }
+    if theme.icon_size == .Some(0) { return .Err("icon.size must be greater than 0") }
+    if theme.border is .Some(b) {
+        if !barman_blood.bar_config.valid_color(b.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
+        if b.width == 0 { return .Err("border.width must be greater than 0") }
+    }
+    .Ok(())
+}
+
+pub fn resolve_style(move foreground: str, theme: Theme, base: Style, base_states: Map<str, StateConfig>, user: Option<ItemConfig>, active: [str]) -> Result<ResolvedStyle, str> {
+    if validate_theme(theme.clone()) is .Err(e) { return .Err(e) }
+    if validate_style(base.clone()) is .Err(e) { return .Err(e) }
+    let resolved = initial(foreground)
+    apply_theme(mut resolved, theme)
+    apply_style(mut resolved, base)
+    for key in active {
+        if base_states.lookup(key) is .Some(s) { apply_style(mut resolved, s.style) }
+    }
+    if user is .Some(config) {
+        if validate_style(config.style.clone()) is .Err(e) { return .Err(e) }
+        apply_style(mut resolved, config.style)
+        for key in active {
+            if config.states.lookup(key) is .Some(s) {
+                if validate_style(s.style.clone()) is .Err(e) { return .Err(e) }
+                apply_style(mut resolved, s.style)
+            }
+        }
+    }
+    validate_resolved(resolved.clone())
+    .Ok(resolved)
+}
+
+pub fn resolve_popup_style(move foreground: str, theme: Theme, plugin: Option<(Style, Map<str, StateConfig>, Option<str>)>, user: Option<PopupConfig>, active: [str]) -> Result<ResolvedStyle, str> {
+    if validate_theme(theme.clone()) is .Err(e) { return .Err(e) }
+    let resolved = initial(foreground)
+    apply_theme(mut resolved, theme)
+    let states = Vec.new()
+    for key in active { states.push(key.clone()) }
+    if plugin is .Some((style, plugin_states, state)) {
+        if validate_style(style.clone()) is .Err(e) { return .Err(e) }
+        apply_style(mut resolved, style)
+        if state is .Some(s) && !has_state(states, s) { states.push(s.clone()) }
+        for key in states { if plugin_states.lookup(key) is .Some(st) { apply_style(mut resolved, st.style) } }
+    }
+    if user is .Some(config) {
+        if validate_style(config.style.clone()) is .Err(e) { return .Err(e) }
+        apply_style(mut resolved, config.style)
+        for key in states {
+            if config.states.lookup(key) is .Some(st) {
+                if validate_style(st.style.clone()) is .Err(e) { return .Err(e) }
+                apply_style(mut resolved, st.style)
+            }
+        }
+    }
+    validate_resolved(resolved.clone())
+    .Ok(resolved)
+}
+
+pub fn resolve_content_style(move parent: ResolvedStyle, style: Option<Style>) -> Result<ResolvedContentStyle, str> {
+    let out = ResolvedContentStyle { font: parent.font, icon_font: parent.icon_font, icon_color: parent.icon_color, icon_size: parent.icon_size, foreground: parent.foreground }
+    if style is .Some(s) {
+        if validate_style(s.clone()) is .Err(e) { return .Err(e) }
+        if s.font is .Some(v) { out.font = .Some(v.clone()) }
+        if s.icon is .Some(icon) {
+            if icon.color is .Some(v) { out.icon_color = .Some(v.clone()) }
+            if icon.font is .Some(v) { out.icon_font = .Some(v.clone()) }
+            if icon.size is .Some(v) { out.icon_size = .Some(v) }
+        }
+        if s.foreground is .Some(v) { out.foreground = v.clone() }
+    }
+    validate_content_resolved(out.clone())
+    .Ok(out)
+}
+
+pub fn inherited_resolved(move parent: ResolvedStyle) -> ResolvedStyle {
+    ResolvedStyle { font: parent.font, icon_font: parent.icon_font, icon_color: parent.icon_color, icon_size: parent.icon_size, foreground: parent.foreground, background: .None, padding_left: 0, padding_right: 0, padding_top: 0, padding_bottom: 0, margin_left: 0, margin_right: 0, margin_top: 0, margin_bottom: 0, corner_radius: 0, border: .None, item_spacing: 0, width: .None, height: .None, align: parent.align, gap: .None }
+}
+
+pub fn resolve_node_style(move parent: ResolvedStyle, meta_style: Style, meta_states: Map<str, Style>, explicit_state: Option<str>, config: Option<NodeConfig>, active: [str]) -> Result<ResolvedStyle, str> {
+    if validate_style(meta_style.clone()) is .Err(e) { return .Err(e) }
+    let states = Vec.new()
+    for key in active { states.push(key.clone()) }
+    if explicit_state is .Some(s) && !has_state(states, s) { states.push(s.clone()) }
+    let resolved = inherited_resolved(move parent)
+    apply_style(mut resolved, meta_style)
+    for key in states { if meta_states.lookup(key) is .Some(s) { apply_style(mut resolved, s) } }
+    if config is .Some(c) {
+        if validate_style(c.style.clone()) is .Err(e) { return .Err(e) }
+        apply_style(mut resolved, c.style)
+        for key in states {
+            if c.states.lookup(key) is .Some(s) {
+                if validate_style(s.style.clone()) is .Err(e) { return .Err(e) }
+                apply_style(mut resolved, s.style)
+            }
+        }
+    }
+    validate_resolved(resolved.clone())
+    .Ok(resolved)
+}
+
+fn validate_content_resolved(style: ResolvedContentStyle) -> Result<(), str> {
+    if !barman_blood.bar_config.valid_color(style.foreground) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
+    if style.icon_color is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("icon.color must be a #RRGGBB or #RRGGBBAA color") }
+    if style.font is .Some(f) && font_size(f) == .Some(0) { return .Err("font.size must be greater than 0") }
+    if style.icon_size == .Some(0) { return .Err("icon.size must be greater than 0") }
+    .Ok(())
+}
+
+fn validate_resolved(style: ResolvedStyle) -> Result<(), str> {
+    if validate_content_resolved(ResolvedContentStyle { font: style.font.clone(), icon_font: style.icon_font.clone(), icon_color: style.icon_color.clone(), icon_size: style.icon_size, foreground: style.foreground.clone() }) is .Err(e) { return .Err(e) }
+    if style.background is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
+    if style.border is .Some(b) && !barman_blood.bar_config.valid_color(b.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
+    if style.width == .Some(0) { return .Err("width must be greater than 0") }
+    if style.height == .Some(0) { return .Err("height must be greater than 0") }
+    .Ok(())
+}
+
+pub fn parse_theme(value: toml.Value) -> Result<Theme, str> {
+    if barman_blood.style_config.validate_theme(value.clone()) is .Err(e) { return .Err(e) }
+    let font = match parse_font_field(value.clone(), "font") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let icon_font = match parse_font_field(value.clone(), "icon_font") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(Theme { font, icon_font, icon_color: get_string(value.clone(), "icon_color"), icon_size: get_u32(value.clone(), "icon_size"), foreground: get_string(value.clone(), "foreground"), background: get_string(value.clone(), "background"), padding: parse_insets_field(value.clone(), "padding"), margin: parse_insets_field(value.clone(), "margin"), item_spacing: get_u32(value.clone(), "item_spacing"), corner_radius: get_u32(value.clone(), "corner_radius"), border: parse_border_field(value, "border") })
+}
+
+fn get_string(value: toml.Value, key: str) -> Option<str> { if value.get(key) is .Some(v) { if v is .Str(s) { return .Some(s) } }; .None }
+fn get_u32(value: toml.Value, key: str) -> Option<u32> { if value.get(key) is .Some(v) { if v is .Int(n) { if n >= 0 { return .Some(n.to_u32()) } } }; .None }
+fn parse_font_field(value: toml.Value, key: str) -> Result<Option<FontSpec>, str> {
+    if value.get(key) is .Some(v) {
+        if v is .Str(s) { return .Ok(.Some(.Name(s.clone()))) }
+        let family = get_string(v.clone(), "family")
+        let name = get_string(v.clone(), "name")
+        let weight = get_string(v.clone(), "weight")
+        return .Ok(.Some(.Detailed(FontDetails { family, name, size: get_u32(v.clone(), "size"), weight })))
+    }
+    .Ok(.None)
+}
+fn parse_border_field(value: toml.Value, key: str) -> Option<Border> {
+    if value.get(key) is .Some(v) {
+        let color = get_string(v.clone(), "color") ?? ""
+        let width = get_u32(v, "width") ?? 1
+        return .Some(Border { color, width })
+    }
+    .None
+}
+fn parse_insets_field(value: toml.Value, key: str) -> Option<Insets> {
+    if value.get(key) is .Some(v) {
+        if v is .Int(n) { if n >= 0 { return .Some(.Uniform(n.to_u32())) } }
+        return .Some(.Edges(InsetEdges { left: get_u32(v.clone(), "left"), right: get_u32(v.clone(), "right"), top: get_u32(v.clone(), "top"), bottom: get_u32(v, "bottom") }))
+    }
+    .None
+}
+
+// Resolution intentionally accepts typed style patches; TOML shape validation remains in style_config.
+test "insets merge and per-edge application preserve unspecified values" {
+    let merged = merge_insets(.Uniform(5), .Edges(InsetEdges { left: .Some(2), right: .None, top: .Some(3), bottom: .None }))
+    let .Edges(edges) = merged else { assert false; return }
+    assert edges.left == .Some(2)
+    assert edges.right == .Some(5)
+    assert edges.top == .Some(3)
+    assert edges.bottom == .Some(5)
+    let result = initial("#111111")
+    apply_insets(mut result, true, merged)
+    assert result.padding_left == 2
+    assert result.padding_right == 5
+}
+
+test "theme then item and matching state apply in precedence order" {
+    let theme = empty_theme()
+    theme.foreground = .Some("#101010")
+    theme.padding = .Some(.Uniform(2))
+    let base = empty_style()
+    base.foreground = .Some("#202020")
+    base.padding = .Some(.Uniform(4))
+    let active_style = empty_style()
+    active_style.foreground = .Some("#303030")
+    let base_states = Map.new()
+    base_states.insert("active", state(active_style))
+    let resolved = match resolve_style("#ffffff", theme, base, base_states, .None, ["active"]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert resolved.foreground == "#303030"
+    assert resolved.padding_left == 4
+}
+
+test "user item style and user state override plugin values" {
+    let user_style = empty_style()
+    user_style.foreground = .Some("#444444")
+    let user_state_style = empty_style()
+    user_state_style.foreground = .Some("#555555")
+    let states = Map.new()
+    states.insert("active", state(user_state_style))
+    let user = ItemConfig { style: user_style, states, nodes: Map.new(), popup: .None }
+    let resolved = match resolve_style("#ffffff", empty_theme(), empty_style(), Map.new(), .Some(user), ["active"]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert resolved.foreground == "#555555"
+}
+
+test "node inheritance carries only inherited typography and foreground" {
+    let parent = initial("#111111")
+    parent.font = .Some(.Name("Parent"))
+    parent.background = .Some("#222222")
+    parent.padding_left = 9
+    parent.align = .Center
+    let resolved = match resolve_node_style(move parent, empty_style(), Map.new(), .None, .None, []) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert resolved.font == .Some(.Name("Parent"))
+    assert resolved.foreground == "#111111"
+    assert resolved.background == .None
+    assert resolved.padding_left == 0
+    assert resolved.align == .Center
+}
+
+test "popup style uses plugin states before user popup overrides" {
+    let plugin_style = empty_style()
+    plugin_style.foreground = .Some("#222222")
+    let plugin_state = empty_style()
+    plugin_state.foreground = .Some("#333333")
+    let plugin_states = Map.new()
+    plugin_states.insert("open", state(plugin_state))
+    let user_style = empty_style()
+    user_style.foreground = .Some("#444444")
+    let popup = PopupConfig { style: user_style, states: Map.new(), nodes: Map.new() }
+    let resolved = match resolve_popup_style("#ffffff", empty_theme(), .Some((plugin_style, plugin_states, .Some("open"))), .Some(popup), []) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert resolved.foreground == "#444444"
+}
+
+test "style validation rejects bad colors and zero dimensions" {
+    let bad = empty_style()
+    bad.foreground = .Some("red")
+    assert validate_style(bad).is_err()
+    let bad = empty_style()
+    bad.width = .Some(0)
+    assert validate_style(bad).is_err()
+    let bad = empty_style()
+    bad.icon = .Some(IconStyle { color: .None, font: .None, size: .Some(0) })
+    assert validate_style(bad).is_err()
+}
+
+test "TOML theme conversion models font and uniform plus edge insets" {
+    let value = toml.parse("font = { family = 'SF', size = 12 }\npadding = { left = 3, bottom = 4 }\n") ?? { assert false; return }
+    let theme = match parse_theme(value) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert theme.font == .Some(.Detailed(FontDetails { family: .Some("SF"), name: .None, size: .Some(12), weight: .None }))
+    assert theme.padding == .Some(.Edges(InsetEdges { left: .Some(3), right: .None, top: .None, bottom: .Some(4) }))
+}
+
+test "merge_style merges fields, insets and icon patches like reference" {
+    let base = empty_style()
+    base.foreground = .Some("#111111")
+    base.padding = .Some(.Edges(InsetEdges { left: .Some(2), right: .Some(3), top: .None, bottom: .None }))
+    base.icon = .Some(IconStyle { color: .Some("#aaaaaa"), font: .None, size: .Some(10) })
+    let patch = empty_style()
+    patch.background = .Some("#222222")
+    patch.padding = .Some(.Edges(InsetEdges { left: .Some(5), right: .None, top: .Some(7), bottom: .None }))
+    patch.icon = .Some(IconStyle { color: .Some("#bbbbbb"), font: .None, size: .None })
+    let merged = merge_style(base, patch)
+    assert merged.foreground == .Some("#111111")
+    assert merged.background == .Some("#222222")
+    let .Some(.Edges(padding)) = merged.padding else { assert false; return }
+    assert padding.left == .Some(5)
+    assert padding.right == .Some(3)
+    assert padding.top == .Some(7)
+    assert padding.bottom == .None
+    let .Some(icon) = merged.icon else { assert false; return }
+    assert icon.color == .Some("#bbbbbb")
+    assert icon.size == .Some(10)
+    let replaced = empty_style()
+    replaced.padding = .Some(.Uniform(9))
+    let patch = empty_style()
+    patch.padding = .Some(.Edges(InsetEdges { left: .Some(1), right: .None, top: .None, bottom: .None }))
+    let merged = merge_style(replaced, patch)
+    let .Some(.Edges(padding)) = merged.padding else { assert false; return }
+    assert padding.left == .Some(1)
+    assert padding.right == .Some(9)
+    assert padding.top == .Some(9)
+    assert padding.bottom == .Some(9)
+    let patch = empty_style()
+    patch.padding = .Some(.Uniform(4))
+    let merged = merge_style(merged, patch)
+    assert merged.padding == .Some(.Uniform(4))
+}

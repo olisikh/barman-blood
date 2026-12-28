@@ -1,0 +1,146 @@
+namespace barman_blood.core_config
+
+/// Validates the deserialization shape of the core Barman configuration.
+/// This does not inspect plugins or replace the full `config check` command.
+pub fn validate(text: str) -> Result<(), str> {
+    let root = toml.parse(text) catch { e => return .Err("invalid TOML: ${std.text.show(e)}") }
+    validate_value(root)
+}
+
+/// Validates an already-layered TOML value without re-parsing or serializing it.
+pub fn validate_value(root: toml.Value) -> Result<(), str> {
+    let .Table(entries) = root else { return .Err("configuration must be a TOML table") }
+
+    for entry in entries {
+        let key = entry.key.clone()
+        let value = entry.value.clone()
+        if key == "packages" {
+            if validate_packages(value) is .Err(e) { return .Err(e) }
+        } else if key == "plugins" {
+            if !is_table(value) { return .Err("plugins must be a TOML table") }
+        } else if key == "layout" {
+            if validate_layout(value) is .Err(e) { return .Err(e) }
+        } else if key == "theme" {
+            if barman_blood.style_config.validate_theme(value) is .Err(e) { return .Err(e) }
+        } else if key == "items" {
+            if barman_blood.style_config.validate_items(value) is .Err(e) { return .Err(e) }
+        } else if key == "bar" {
+            if barman_blood.config_parse.parse_value(.Some(value)) is .Err(e) { return .Err(e) }
+        } else {
+            return .Err(barman_blood.layered_error.format_root(barman_blood.layered_error.unknown_field(key, ["packages", "plugins", "layout", "theme", "items", "bar"])))
+        }
+    }
+
+    .Ok(())
+}
+
+fn is_table(value: toml.Value) -> bool {
+    value is .Table(_)
+}
+
+fn validate_packages(value: toml.Value) -> Result<(), str> {
+    let .Array(packages) = value else { return .Err(barman_blood.layered_error.format("packages", barman_blood.layered_error.invalid_type(value, "a sequence"))) }
+    for package in packages {
+        match package {
+            .Str(_) => (),
+            .Table(fields) => {
+                let source_done = false
+                let plugins_done = false
+                let source: Option<str> = .None
+                let selected: Vec<str> = []
+                for field in fields {
+                    if field.key == "source" {
+                        if source_done { return .Err(barman_blood.layered_error.format("packages", "unknown field `source` in package")) }
+                        source_done = true
+                        let .Str(value) = field.value.clone() else { return .Err(barman_blood.layered_error.format("packages.source", barman_blood.layered_error.invalid_type(field.value.clone(), "a string"))) }
+                        source = .Some(value.clone())
+                    } else if field.key == "plugins" {
+                        if plugins_done { return .Err(barman_blood.layered_error.format("packages", "unknown field `plugins` in package")) }
+                        plugins_done = true
+                        let .Array(plugins) = field.value.clone() else { return .Err(barman_blood.layered_error.format("packages.plugins", barman_blood.layered_error.invalid_type(field.value.clone(), "a sequence"))) }
+                        for plugin in plugins {
+                            let .Str(value) = plugin else { return .Err(barman_blood.layered_error.format("packages.plugins", barman_blood.layered_error.invalid_type(plugin, "a string"))) }
+                            selected.push(value.clone())
+                        }
+                    } else {
+                        return .Err(barman_blood.layered_error.format("packages", barman_blood.layered_error.unknown_field(field.key.clone(), ["source", "plugins"])))
+                    }
+                }
+                if !source_done { return .Err(barman_blood.layered_error.format("packages", "missing field `source`")) }
+                if !plugins_done { return .Err(barman_blood.layered_error.format("packages", "missing field `plugins`")) }
+                let .Some(source_text) = source else { return .Err(barman_blood.layered_error.format("packages", "missing field `source`")) }
+                let _ = barman_blood.package_spec.validate_collection(source_text, selected.view_of()) catch {
+                    barman_blood.package_spec.PackageSpecError.EmptySource => return .Err(barman_blood.layered_error.format("packages", "collection package source must not be empty")),
+                    barman_blood.package_spec.PackageSpecError.EmptySelection => return .Err(barman_blood.layered_error.format("packages", "collection package `${source_text}` must select at least one plugin")),
+                    barman_blood.package_spec.PackageSpecError.InvalidPluginId(id) => return .Err(barman_blood.layered_error.format("packages", "collection package `${source_text}` has invalid plugin ID `${id}`")),
+                    barman_blood.package_spec.PackageSpecError.DuplicatePluginId(id) => return .Err(barman_blood.layered_error.format("packages", "collection package `${source_text}` selects plugin `${id}` more than once")),
+                }
+            },
+            _ => return .Err(barman_blood.layered_error.format("packages", barman_blood.layered_error.invalid_type(package, "a package source string or a table with source and plugins"))),
+        }
+    }
+    .Ok(())
+}
+
+fn validate_layout(value: toml.Value) -> Result<(), str> {
+    let .Table(fields) = value else { return .Err(barman_blood.layered_error.format("layout", barman_blood.layered_error.invalid_type(value, "a map"))) }
+    for field in fields {
+        if field.key == "left" || field.key == "center" || field.key == "right" {
+            let key = field.key.clone()
+            let .Array(items) = field.value.clone() else { return .Err(barman_blood.layered_error.format("layout.${key}", barman_blood.layered_error.invalid_type(field.value.clone(), "a sequence"))) }
+            for item in items {
+                if item is .Str(_) {} else { return .Err(barman_blood.layered_error.format("layout.${key}", barman_blood.layered_error.invalid_type(item, "a string"))) }
+            }
+        } else {
+            return .Err(barman_blood.layered_error.format("layout", barman_blood.layered_error.unknown_field(field.key.clone(), ["left", "center", "right"])))
+        }
+    }
+    .Ok(())
+}
+
+test "accepts serde defaults, package forms, arbitrary plugin TOML, and table hooks" {
+    assert validate("").is_ok()
+    assert validate("packages = [\"github:one/two\", { source = \"github:repo\", plugins = [\"clock\", \"weather\"] }]\nplugins.clock = { enabled = true, value = [1, \"x\"] }\nlayout.left = [\"clock.time\"]\ntheme = { foreground = \"#ffffff\" }\nitems.clock = { style = { width = 25 } }\nbar.height = 30\n").is_ok()
+}
+
+test "rejects unknown top-level and layout fields and non-string layout entries" {
+    assert validate("extra = true\n").is_err()
+    assert validate("[layout]\nextra = []\n").is_err()
+    assert validate("[layout]\nleft = [1]\n").is_err()
+}
+
+test "rejects package array, variant, required-field, key, and value errors" {
+    assert validate("packages = \"one\"\n").is_err()
+    assert validate("packages = [1]\n").is_err()
+    assert validate("packages = [{ source = \"x\" }]\n").is_err()
+    assert validate("packages = [{ plugins = [\"a\"] }]\n").is_err()
+    assert validate("packages = [{ source = \"x\", plugins = [1] }]\n").is_err()
+    assert validate("packages = [{ source = \"x\", plugins = [], other = 1 }]\n").is_err()
+    assert validate("packages = [{ source = \"  \", plugins = [\"a\"] }]\n").is_err()
+    assert validate("packages = [{ source = \"x\", plugins = [] }]\n").is_err()
+    assert validate("packages = [{ source = \"x\", plugins = [\"../bad\"] }]\n").is_err()
+    assert validate("packages = [{ source = \"x\", plugins = [\"a\", \"a\"] }]\n").is_err()
+}
+
+test "plugins remain arbitrary maps while items and theme enforce schemas" {
+    assert validate("plugins.clock = 5\n").is_ok()
+    assert validate("plugins = []\n").is_err()
+    assert validate("items = []\n").is_err()
+    assert validate("theme = 1\n").is_err()
+    assert validate("[theme]\nextra = true\n").is_err()
+    assert validate("[items.clock.style]\nwidth = -1\n").is_err()
+}
+
+test "validates the effective merged value rather than shadowed defaults" {
+    let .Ok(layered) = barman_blood.config_layers.parse("[bar]\nheight = 30\n", .Some("[bar]\nheight = \"wrong\"\npadding = 3\n")) else { assert false; return }
+    assert validate_value(layered.value).is_ok()
+    let .Ok(bad) = barman_blood.config_layers.parse("[bar]\npadding = 3\n", .Some("[bar]\nheight = \"wrong\"\n")) else { assert false; return }
+    assert validate_value(bad.value).is_err()
+}
+
+test "bar parsing preserves type and semantic validation" {
+    assert validate("bar = 2\n").is_err()
+    assert validate("[bar]\nextra = true\n").is_err()
+    assert validate("[bar]\nheight = 26.0\n").is_err()
+    assert validate("[bar]\nheight = 0\n").is_err()
+}

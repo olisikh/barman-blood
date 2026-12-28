@@ -1,0 +1,846 @@
+namespace barman_blood.host_run
+
+const TICK_NS: u64 = 1_000_000_000
+const HOVER_CLOSE_NS: u64 = 200_000_000
+const MAX_EVENTS_PER_PUMP: u64 = 64
+const NS_ESCAPE_KEY_CODE: u64 = 53
+
+struct Session {
+    items: Vec<(str, barman_blood.content_model.Item)>
+    panels: Vec<barman_blood.bar_render.PanelView>
+    popup: Option<barman_blood.bar_render.PanelView>
+    menu: Option<barman_blood.bar_render.MenuPanelView>
+    state: barman_blood.bar_interaction.State
+    package_reports: Vec<barman_blood.local_inspection.PackageInfo>
+    groups: Vec<Vec<str>>
+    diagnostics: Vec<str>
+    pid: u32
+    config_path: str
+    bar: barman_blood.bar_config.BarConfig
+    style_context: barman_blood.bar_render.StyleContext
+    animation_schedule: std.BTreeMap<str, barman_blood.plugin_runtime.AnimationSlot>
+    next_tick: u64
+    next_screen_check: u64
+    popup_dirty: bool
+    popup_inside: bool
+    hover_popup_deadline: Option<u64>
+    menu_pressed: bool
+    menu_pressed_id: Option<str>
+    snapshot_dirty: bool
+}
+
+fn clone_opt_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+fn contains_str(values: [str], needle: str) -> bool {
+    for value in values {
+        if value == needle { return true }
+    }
+    false
+}
+
+fn geo_contains(rect: barman_blood.geometry.Rect, x: f64, y: f64) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+fn find_item(items: [(str, barman_blood.content_model.Item)], id: str) -> Option<barman_blood.content_model.Item> {
+    for (qualified, item) in items {
+        if qualified == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+fn find_item_index(items: [(str, barman_blood.content_model.Item)], id: str) -> Option<u64> {
+    let index: u64 = 0
+    for (qualified, _) in items {
+        if qualified == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+fn find_panel(panels: [barman_blood.bar_render.PanelView], window: u64) -> Option<barman_blood.bar_render.PanelView> {
+    for panel in panels {
+        if panel.window == window { return .Some(panel.clone()) }
+    }
+    .None
+}
+
+fn push_diagnostic(mut diagnostics: Vec<str>, message: str) {
+    if message.is_empty() { return }
+    if !diagnostics.contains(message.clone()) { diagnostics.push(message.clone()) }
+}
+
+fn plugin_settings_for(value: toml.Value, id: str) -> Option<toml.Value> {
+    if value.get("plugins") is .Some(plugins) {
+        if plugins is .Table(_) {
+            if plugins.get(id) is .Some(found) { return .Some(found.clone()) }
+        }
+    }
+    .None
+}
+
+fn runtime_ids(set: barman_blood.plugin_runtime.PluginSet) -> Vec<str> {
+    let out: Vec<str> = []
+    for runtime in set.runtimes { out.push(runtime.id.clone()) }
+    out
+}
+
+fn plugin_status_list(package_reports: [barman_blood.local_inspection.PackageInfo], set: barman_blood.plugin_runtime.PluginSet) -> Vec<(str, str)> {
+    let ids = runtime_ids(set)
+    let out: Vec<(str, str)> = []
+    for report in package_reports {
+        if report.id is .Some(id) {
+            let failed_package = report.error is .Some(_)
+            let running = !failed_package && contains_str(ids.view_of(), id)
+            out.push((id.clone(), if running { "running".clone() } else { "failed".clone() }))
+        }
+    }
+    out
+}
+
+fn initial_diagnostics(report: barman_blood.local_inspection.Inspection, set: barman_blood.plugin_runtime.PluginSet) -> Vec<str> {
+    let out: Vec<str> = []
+    for error in report.package_errors { push_diagnostic(mut out, error.clone()) }
+    for error in report.configuration_errors { push_diagnostic(mut out, error.clone()) }
+    if report.layout_error is .Some(error) { push_diagnostic(mut out, error.clone()) }
+    for error in set.failed { push_diagnostic(mut out, error.clone()) }
+    out
+}
+
+fn lower_ascii(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = std.text.byte(value, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+fn is_font_path(path: str) -> bool {
+    let dot: i64 = -1
+    for i in 0..path.len() {
+        if std.text.byte(path, i) == '.' { dot = i.to_i64() }
+    }
+    if dot < 0 { return false }
+    let ext = lower_ascii(path[(dot + 1).to_u64()..].clone())
+    ext == "ttf" || ext == "otf" || ext == "ttc"
+}
+
+fn collect_font_files(directory: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(directory) catch { _ => return }
+    for entry in entries {
+        if entry.kind is .Symlink { continue }
+        let path = std.path.join(directory.clone(), entry.name.clone())
+        if entry.kind is .Dir {
+            collect_font_files(path, mut out)
+        } else if entry.kind is .File && is_font_path(path.clone()) {
+            out.push(path)
+        }
+    }
+}
+
+fn register_package_fonts(report: barman_blood.local_inspection.Inspection) needs { std.sys.Fs, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let files: Vec<str> = []
+    for package in report.package_reports {
+        if package.error is .None {
+            collect_font_files(package.path, mut files)
+        }
+    }
+    for path in files {
+        let _ = barman_blood.appkit_bar.register_font_file(path)
+    }
+}
+
+fn modifier_names(flags: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if (flags & 131072) != 0 { out.push("shift".clone()) }
+    if (flags & 262144) != 0 { out.push("ctrl".clone()) }
+    if (flags & 524288) != 0 { out.push("option".clone()) }
+    if (flags & 1048576) != 0 { out.push("command".clone()) }
+    out
+}
+
+fn event_screen_point(event: barman_blood.appkit_bar.NativeEvent) -> (f64, f64) needs { barman_blood.appkit_bar.ObjC, std.Unsafe } {
+    if event.window != 0 {
+        let frame = barman_blood.appkit_bar.window_frame(event.window)
+        (frame.origin.x + event.x, frame.origin.y + event.y)
+    } else {
+        let point = barman_blood.appkit_bar.mouse_location()
+        (point.x, point.y)
+    }
+}
+
+fn popup_interaction(session: Session, item_id: str) -> barman_blood.bar_render.InteractionSpec {
+    let hovered_root = session.popup_inside
+    let pressed_root = false
+    let hovered_path: Option<Vec<u64>> = .None
+    let pressed_path: Option<Vec<u64>> = .None
+    if session.state.hovered_popup is .Some(found) {
+        if found.item == item_id {
+            hovered_root = true
+            if found.node_id is .Some(node_id) {
+                if find_item(session.items.view_of(), found.item) is .Some(item) {
+                    if item.popup is .Some(popup) {
+                        hovered_path = barman_blood.bar_render.node_path(popup.content, node_id)
+                    }
+                }
+            }
+        }
+    }
+    if session.state.pressed_popup is .Some(found) {
+        if found.item == item_id {
+            pressed_root = true
+            if found.node_id is .Some(node_id) {
+                if find_item(session.items.view_of(), found.item) is .Some(item) {
+                    if item.popup is .Some(popup) {
+                        pressed_path = barman_blood.bar_render.node_path(popup.content, node_id)
+                    }
+                }
+            }
+        }
+    }
+    let hovered_item: Option<str> = if hovered_root { .Some(item_id.clone()) } else { .None }
+    let pressed_item: Option<str> = if pressed_root { .Some(item_id.clone()) } else { .None }
+    barman_blood.bar_render.InteractionSpec { hovered_item, pressed_item, hovered_path, pressed_path }
+}
+
+fn refresh_changed(mut session: Session, changed: [str]) -> Result<(), str> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let spec = barman_blood.bar_render.interaction_from_selection(session.state, session.items.view_of())
+    let index: u64 = 0
+    while index < session.panels.len() {
+        let old = session.panels[index].clone()
+        match barman_blood.bar_render.refresh_panel_with_context(old, session.items.view_of(), changed, session.bar.foreground.clone(), spec.clone(), session.style_context.clone()) {
+            .Ok(updated) => session.panels[index] = updated,
+            .Err(_) => return .Err("cannot refresh bar panel"),
+        }
+        index += 1
+    }
+    .Ok(())
+}
+
+fn apply_plugin_outcome(mut session: Session, before_ids: [str], after_ids: [str], move updates: Vec<(str, barman_blood.content_model.ItemUpdate)>, errors: Vec<str>) -> Result<(), str> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, std.sys.Stdio } {
+    let changed: Vec<str> = []
+    let outcome: Result<(), str> = .Ok(())
+    for failed_id in before_ids {
+        if !contains_str(after_ids, failed_id) {
+            let prefix = "${failed_id}."
+            let remaining = Vec.new<(str, barman_blood.content_model.Item)>()
+            for (qualified, item) in session.items.view_of() {
+                if qualified.starts_with(prefix.clone()) {
+                    if !contains_str(changed.view_of(), qualified) { changed.push(qualified.clone()) }
+                } else {
+                    remaining.push((qualified.clone(), item.clone()))
+                }
+            }
+            session.items = remaining
+        }
+    }
+    for error in errors {
+        push_diagnostic(mut session.diagnostics, error.clone())
+        std.sys.Stdio.eprintln("barman: ${error}")
+        session.snapshot_dirty = true
+    }
+    for (plugin_id, update) in move updates {
+        let qualified = "${plugin_id}.${update.id}"
+        if find_item_index(session.items.view_of(), qualified.clone()) is .Some(index) {
+            let current = session.items[index].1.clone()
+            match barman_blood.content_apply.apply_item_update(current, update) {
+                .Ok(updated) => {
+                    session.items[index].1 = updated
+                    if !contains_str(changed.view_of(), qualified) { changed.push(qualified.clone()) }
+                },
+                .Err(message) => {
+                    push_diagnostic(mut session.diagnostics, "event update failed: ${message}")
+                    session.snapshot_dirty = true
+                },
+            }
+        }
+    }
+    if !changed.is_empty() {
+        match refresh_changed(mut session, changed.view_of()) {
+            .Ok(_) => (),
+            .Err(message) => { outcome = .Err(message.clone()) },
+        }
+        if session.state.popup is .Some(open) {
+            if contains_str(changed.view_of(), open.item) { session.popup_dirty = true }
+        }
+        if session.state.menu is .Some(open) {
+            if contains_str(changed.view_of(), open.item) { session.state.menu = .None }
+        }
+    }
+    outcome
+}
+
+fn dispatch_spec(mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet, event: barman_blood.plugin_runtime.EventSpec) -> (barman_blood.plugin_runtime.PluginSet, Result<(), str>) needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.sys.Stdio } {
+    let before_ids = runtime_ids(plugins)
+    let (next_set, updates, errors) = barman_blood.plugin_runtime.dispatch_event(move plugins, event)
+    let after_ids = runtime_ids(next_set)
+    let result = apply_plugin_outcome(mut session, before_ids.view_of(), after_ids.view_of(), move updates, errors)
+    (next_set, result)
+}
+
+fn dispatch_animation(mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet) -> (barman_blood.plugin_runtime.PluginSet, Result<(), str>) needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.sys.Stdio, std.sys.Clock } {
+    let before_ids = runtime_ids(plugins)
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let (next_set, next_schedule, updates, errors) = barman_blood.plugin_runtime.dispatch_animation(move plugins, now_ms, move session.animation_schedule)
+    session.animation_schedule = next_schedule
+    let after_ids = runtime_ids(next_set)
+    let result = apply_plugin_outcome(mut session, before_ids.view_of(), after_ids.view_of(), move updates, errors)
+    (next_set, result)
+}
+
+fn handle_input(mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet, input: barman_blood.bar_interaction.Input) -> (barman_blood.plugin_runtime.PluginSet, Result<(), str>) needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.sys.Stdio } {
+    let current = plugins
+    let outcome: Result<(), str> = .Ok(())
+    let panels = barman_blood.bar_render.interaction_panels(session.panels.view_of(), session.popup)
+    let effects = barman_blood.bar_interaction.step(mut session.state, input, panels.view_of(), session.items.view_of())
+    for effect in effects {
+        match effect {
+            .Dispatch(spec) => {
+                let plugin_event = barman_blood.plugin_runtime.EventSpec {
+                    kind: spec.kind.clone(),
+                    item: clone_opt_str(spec.item),
+                    target: clone_opt_str(spec.target),
+                    action: clone_opt_str(spec.action),
+                    button: spec.button,
+                    modifiers: spec.modifiers.clone(),
+                }
+                let (next, result) = dispatch_spec(mut session, move current, plugin_event)
+                current = next
+                match result {
+                    .Ok(_) => (),
+                    .Err(message) => { outcome = .Err(message.clone()); break },
+                }
+            },
+            .TogglePopup(_) => { session.popup_dirty = true },
+            .OpenMenu { .. } => (),
+            .ClosePopup => { session.popup_dirty = true },
+            .Redraw(ids) => {
+                match refresh_changed(mut session, ids.view_of()) {
+                    .Ok(_) => (),
+                    .Err(message) => { outcome = .Err(message.clone()); break },
+                }
+                if session.state.popup is .Some(open) {
+                    if contains_str(ids.view_of(), open.item) { session.popup_dirty = true }
+                }
+                if session.state.menu is .Some(open) {
+                    if contains_str(ids.view_of(), open.item) { session.state.menu = .None }
+                }
+            },
+        }
+    }
+    (current, outcome)
+}
+
+fn sync_popup(mut session: Session) -> Result<(), str> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    if !session.popup_dirty { return .Ok(()) }
+    session.popup_dirty = false
+    if session.state.popup is .None {
+        if session.popup is .Some(panel) { barman_blood.bar_render.close_panel(panel) }
+        session.popup = .None
+        session.popup_inside = false
+        return .Ok(())
+    }
+    let .Some(open) = session.state.popup else { return .Ok(()) }
+    let invalid = false
+    let item: Option<barman_blood.content_model.Item> = .None
+    if find_item(session.items.view_of(), open.item) is .Some(found) {
+        if found.visible && found.popup is .Some(_) { item = .Some(found) } else { invalid = true }
+    } else { invalid = true }
+    if invalid || item is .None || find_panel(session.panels.view_of(), open.panel) is .None {
+        session.state.popup = .None
+        if session.popup is .Some(panel) { barman_blood.bar_render.close_panel(panel) }
+        session.popup = .None
+        session.popup_inside = false
+        return .Ok(())
+    }
+    let .Some(owner) = find_panel(session.panels.view_of(), open.panel) else { return .Ok(()) }
+    let .Some(item_value) = item else { return .Ok(()) }
+    let interaction = popup_interaction(session, open.item)
+    if session.popup is .Some(old) {
+        let old_panel = old.clone()
+        match barman_blood.bar_render.refresh_popup_panel(old_panel, owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone()) {
+            .Ok(updated) => { session.popup = .Some(updated) },
+            .Err(_) => return .Err("cannot refresh popup panel"),
+        }
+    } else {
+        match barman_blood.bar_render.render_popup_panel(owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone()) {
+            .Ok(created) => { session.popup = .Some(created) },
+            .Err(_) => return .Err("cannot open popup panel"),
+        }
+    }
+    .Ok(())
+}
+
+fn sync_menu(mut session: Session) needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let desired = session.state.menu.clone()
+    let keep = match desired.clone() {
+        .Some(menu_open) => match session.menu {
+            .Some(panel) => panel.owner_panel == menu_open.panel && panel.owner_item == menu_open.item,
+            .None => false,
+        },
+        .None => session.menu is .None,
+    }
+    if keep { return }
+    if session.menu is .Some(panel) { barman_blood.bar_render.close_menu_panel(panel) }
+    session.menu = .None
+    session.menu_pressed = false
+    session.menu_pressed_id = .None
+    if desired is .Some(menu_open) {
+        let item: Option<barman_blood.content_model.Item> = .None
+        if find_item(session.items.view_of(), menu_open.item) is .Some(found) {
+            if found.visible && !found.menu.is_empty() { item = .Some(found) }
+        }
+        if item is .None || find_panel(session.panels.view_of(), menu_open.panel) is .None {
+            session.state.menu = .None
+            return
+        }
+        let .Some(owner) = find_panel(session.panels.view_of(), menu_open.panel) else { session.state.menu = .None; return }
+        let .Some(item_value) = item else { session.state.menu = .None; return }
+        match barman_blood.bar_render.render_menu_panel(owner, menu_open.item.clone(), item_value.menu.view_of(), session.bar.foreground.clone(), session.bar.background.clone()) {
+            .Ok(panel) => { session.menu = .Some(panel) },
+            .Err(_) => { session.state.menu = .None },
+        }
+    }
+}
+
+fn close_popup_panel(mut session: Session) needs { barman_blood.appkit_bar.ObjC } {
+    if session.popup is .Some(panel) { barman_blood.bar_render.close_panel(panel) }
+    session.popup = .None
+    session.popup_inside = false
+    session.hover_popup_deadline = .None
+}
+
+fn update_popup_presence(mut session: Session, mouse_x: f64, mouse_y: f64, now: u64) needs { barman_blood.appkit_bar.ObjC } {
+    let inside = false
+    if session.popup is .Some(panel) { inside = geo_contains(panel.frame, mouse_x, mouse_y) }
+    if inside != session.popup_inside {
+        session.popup_inside = inside
+        if session.popup is .Some(_) { session.popup_dirty = true }
+    }
+    if session.state.menu is .Some(_) { return }
+    if session.state.popup is .Some(open) {
+        if open.trigger == .Hover {
+            let hovered_owner = false
+            if session.state.hovered is .Some(found) {
+                if found.panel == open.panel && found.item == open.item { hovered_owner = true }
+            }
+            if hovered_owner || inside {
+                session.hover_popup_deadline = .None
+            } else if session.hover_popup_deadline is .Some(deadline) {
+                if now >= deadline {
+                    session.state.popup = .None
+                    session.state.hovered_popup = .None
+                    session.state.pressed_popup = .None
+                    session.hover_popup_deadline = .None
+                    session.popup_dirty = true
+                }
+            } else {
+                session.hover_popup_deadline = .Some(now + HOVER_CLOSE_NS)
+            }
+        } else {
+            session.hover_popup_deadline = .None
+        }
+    } else {
+        session.hover_popup_deadline = .None
+        if session.state.hovered is .Some(found) {
+            if find_item(session.items.view_of(), found.item) is .Some(item) {
+                if item.visible {
+                    if item.popup is .Some(popup) {
+                        if popup.trigger == .Hover {
+                            session.state.popup = .Some(barman_blood.bar_interaction.OpenPopup { panel: found.panel, item: found.item.clone(), trigger: .Hover })
+                            session.state.pressed_popup = .None
+                            session.state.hovered_popup = .None
+                            session.hover_popup_deadline = .None
+                            session.popup_dirty = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_native_event(mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet, event: barman_blood.appkit_bar.NativeEvent) -> (barman_blood.plugin_runtime.PluginSet, Result<(), str>) needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.sys.Stdio } {
+    let current = plugins
+    let modifiers = modifier_names(event.modifiers)
+    let input: Option<barman_blood.bar_interaction.Input> = .None
+    if event.kind == 1 {
+        let (x, y) = event_screen_point(event)
+        if session.state.menu is .Some(_) {
+            let menu_option: Option<barman_blood.bar_render.MenuPanelView> = match session.menu { .Some(menu) => .Some(menu.clone()), .None => .None }
+            if menu_option is .Some(menu) {
+                if barman_blood.bar_render.menu_contains(menu, x, y) {
+                    let hit = barman_blood.bar_render.menu_hit(menu, x, y)
+                    session.menu_pressed = true
+                    session.menu_pressed_id = .None
+                    if hit is .Some(entry) {
+                        if !entry.disabled && !entry.separator {
+                            if entry.id is .Some(entry_id) { session.menu_pressed_id = .Some(entry_id.clone()) }
+                        }
+                    }
+                    return (current, .Ok(()))
+                }
+            }
+        }
+        input = .Some(barman_blood.bar_interaction.Input.PointerDown { x, y, modifiers })
+    } else if event.kind == 2 {
+        let (x, y) = event_screen_point(event)
+        if session.state.menu is .Some(_) && session.menu_pressed {
+            session.menu_pressed = false
+            let pressed_id = clone_opt_str(session.menu_pressed_id)
+            session.menu_pressed_id = .None
+            let menu_option: Option<barman_blood.bar_render.MenuPanelView> = match session.menu { .Some(menu) => .Some(menu.clone()), .None => .None }
+            if menu_option is .Some(menu) {
+                let hit = barman_blood.bar_render.menu_hit(menu, x, y)
+                if hit is .Some(entry) {
+                    if !entry.disabled && !entry.separator {
+                        if entry.id is .Some(entry_id) {
+                            if pressed_id is .Some(expected) {
+                                if expected == entry_id {
+                                    input = .Some(barman_blood.bar_interaction.Input.MenuSelect { panel: menu.owner_panel, item: menu.owner_item.clone(), action: entry_id.clone(), modifiers })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if input is .None {
+                session.state.menu = .None
+                return (current, .Ok(()))
+            }
+        } else {
+            input = .Some(barman_blood.bar_interaction.Input.PointerUp { x, y, modifiers })
+        }
+    } else if event.kind == 3 {
+        let (x, y) = event_screen_point(event)
+        input = .Some(barman_blood.bar_interaction.Input.RightClick { x, y, modifiers })
+    } else if event.kind == 10 {
+        if barman_blood.appkit_bar.event_key_code(event.handle) == NS_ESCAPE_KEY_CODE {
+            input = .Some(barman_blood.bar_interaction.Input.Key { key: "escape".clone(), modifiers: Vec.new<str>() })
+        }
+    }
+    if input is .Some(value) {
+        handle_input(mut session, move current, value)
+    } else {
+        (current, .Ok(()))
+    }
+}
+
+fn publish_snapshot(mut server: barman_blood.daemon_runtime.HostServer, session: Session, plugins: barman_blood.plugin_runtime.PluginSet) {
+    let status_plugins = plugin_status_list(session.package_reports.view_of(), plugins)
+    let snapshot = barman_blood.daemon_runtime.Snapshot {
+        pid: session.pid,
+        state: "running",
+        config: session.config_path.clone(),
+        plugins: status_plugins,
+        diagnostics: session.diagnostics.clone(),
+    }
+    barman_blood.daemon_runtime.update_snapshot(mut server, move snapshot)
+}
+
+fn run_loop(mut server: barman_blood.daemon_runtime.HostServer, mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet) -> Result<bool, str> needs { std.os.Libc, std.sys.Signals, std.sys.Clock, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.sys.Stdio } {
+    let current = plugins
+    let outcome: Result<bool, str> = .Ok(false)
+    loop {
+        let pump_failed = false
+        let event_count: u64 = 0
+        while event_count < MAX_EVENTS_PER_PUMP {
+            match barman_blood.appkit_bar.next_event() {
+                .Some(event) => {
+                    let (next, handled) = handle_native_event(mut session, move current, event)
+                    current = next
+                    barman_blood.appkit_bar.send_event(event.handle)
+                    match handled {
+                        .Ok(_) => (),
+                        .Err(message) => {
+                            outcome = .Err(message.clone())
+                            pump_failed = true
+                            break
+                        },
+                    }
+                    event_count += 1
+                },
+                .None => break,
+            }
+        }
+        if pump_failed { break }
+        let point = barman_blood.appkit_bar.mouse_location()
+        let input = barman_blood.bar_interaction.Input.PointerMove { x: point.x, y: point.y, modifiers: Vec.new<str>() }
+        let (next, handled) = handle_input(mut session, move current, input)
+        current = next
+        match handled {
+            .Ok(_) => (),
+            .Err(message) => { outcome = .Err(message.clone()); break },
+        }
+        let buttons = barman_blood.appkit_bar.pressed_mouse_buttons()
+        let still_pressed = (session.state.pressed is .Some(_)) || (session.state.pressed_popup is .Some(_))
+        if (buttons & 1) == 0 && still_pressed {
+            let input = barman_blood.bar_interaction.Input.PointerUp { x: point.x, y: point.y, modifiers: Vec.new<str>() }
+            let (next, handled) = handle_input(mut session, move current, input)
+            current = next
+            match handled {
+                .Ok(_) => (),
+                .Err(message) => { outcome = .Err(message.clone()); break },
+            }
+        }
+        let now = std.sys.Clock.now()
+        update_popup_presence(mut session, point.x, point.y, now)
+        if now >= session.next_tick {
+            session.next_tick = now + TICK_NS
+            let event = barman_blood.plugin_runtime.EventSpec { kind: "tick".clone(), item: .None, target: .None, action: .None, button: .None, modifiers: Vec.new<str>() }
+            let (next, handled) = dispatch_spec(mut session, move current, event)
+            current = next
+            match handled {
+                .Ok(_) => (),
+                .Err(message) => { outcome = .Err(message.clone()); break },
+            }
+        }
+        let (next, handled) = dispatch_animation(mut session, move current)
+        current = next
+        match handled {
+            .Ok(_) => (),
+            .Err(message) => { outcome = .Err(message.clone()); break },
+        }
+        match sync_popup(mut session) {
+            .Ok(_) => (),
+            .Err(message) => { outcome = .Err(message.clone()); break },
+        }
+        sync_menu(mut session)
+        if now >= session.next_screen_check {
+            session.next_screen_check = now + 250_000_000
+            let displays_all = match session.bar.displays { .All => true, .Active => false }
+            let infos = barman_blood.appkit_bar.screen_infos(displays_all)
+            let changed = infos.len() != session.panels.len()
+            if !changed {
+                let i: u64 = 0
+                while i < infos.len() {
+                    let info = infos[i].clone()
+                    let panel = session.panels[i].clone()
+                    if info.frame.origin.x != panel.screen_frame.x || info.frame.origin.y != panel.screen_frame.y ||
+                       info.frame.size.width != panel.screen_frame.width || info.frame.size.height != panel.screen_frame.height ||
+                       info.visible.origin.x != panel.visible.x || info.visible.origin.y != panel.visible.y ||
+                       info.visible.size.width != panel.visible.width || info.visible.size.height != panel.visible.height ||
+                       info.name != panel.screen_name || info.number != panel.screen_number {
+                        changed = true
+                        break
+                    }
+                    i += 1
+                }
+            }
+            if changed {
+                if session.menu is .Some(menu_panel) { barman_blood.bar_render.close_menu_panel(menu_panel) }
+                session.menu = .None
+                if session.popup is .Some(popup_panel) { barman_blood.bar_render.close_panel(popup_panel) }
+                session.popup = .None
+                session.state = barman_blood.bar_interaction.new_state()
+                let spec = barman_blood.bar_render.interaction_from_selection(session.state, session.items.view_of())
+                match barman_blood.bar_render.render_panels_for_groups(session.groups.view_of(), session.items.view_of(), displays_all, session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec, session.style_context.clone()) {
+                    .Ok(next_panels) => {
+                        for old_panel in session.panels { barman_blood.bar_render.close_panel(old_panel) }
+                        session.panels = next_panels
+                    },
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("barman: screen update error: cannot render bar panels")
+                    },
+                }
+            }
+        }
+        if session.snapshot_dirty {
+            session.snapshot_dirty = false
+            publish_snapshot(mut server, session, current)
+        }
+        match barman_blood.daemon_runtime.poll_host(mut server, 50) {
+            .Ok(.Quit) => { outcome = .Ok(false); break },
+            .Ok(.Reload) => { outcome = .Ok(true); break },
+            .Ok(.Idle) => (),
+            .Ok(.Served) => (),
+            .Err(message) => { outcome = .Err(message.clone()); break },
+        }
+    }
+    barman_blood.plugin_runtime.close_plugin_set(move current)
+    outcome
+}
+
+fn close_session(move session: Session) needs { barman_blood.appkit_bar.ObjC } {
+    let Session {
+        items: _,
+        panels,
+        popup,
+        menu,
+        state: _,
+        package_reports: _,
+        groups: _,
+        diagnostics: _,
+        pid: _,
+        config_path: _,
+        bar: _,
+        style_context: _,
+        animation_schedule: _,
+        next_tick: _,
+        next_screen_check: _,
+        popup_dirty: _,
+        popup_inside: _,
+        hover_popup_deadline: _,
+        menu_pressed: _,
+        menu_pressed_id: _,
+        snapshot_dirty: _,
+    } = move session
+    if menu is .Some(panel) { barman_blood.bar_render.close_menu_panel(panel) }
+    if popup is .Some(panel) { barman_blood.bar_render.close_panel(panel) }
+    for panel in panels { barman_blood.bar_render.close_panel(panel) }
+}
+
+fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let snapshot = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
+    let user = match snapshot.user { .Some(text) => text, .None => "" }
+    let layered = barman_blood.config_layers.parse_at(user, snapshot.defaults, config_path.clone())?
+    barman_blood.core_config.validate_value(layered.value.clone())?
+    let report = barman_blood.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+    let bar = match barman_blood.config_parse.parse_value(layered.value.get("bar")) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message.clone()),
+    }
+    let theme = match layered.value.get("theme") {
+        .Some(value) => barman_blood.style_model.parse_theme(value)?,
+        .None => barman_blood.style_model.empty_theme(),
+    }
+    let item_configs: Vec<(str, barman_blood.style_model.ItemConfig)> = []
+    if layered.value.get("items") is .Some(raw_items) {
+        let .Table(entries) = raw_items else { return .Err("items must be a TOML table") }
+        for entry in entries {
+            let config = barman_blood.content_model.parse_item(entry.value.clone())?
+            item_configs.push((entry.key.clone(), config))
+        }
+    }
+    let style_context = barman_blood.bar_render.StyleContext { theme, item_configs }
+    let entries: Vec<(str, Option<toml.Value>)> = []
+    for report_pkg in report.package_reports.clone() {
+        if report_pkg.id is .Some(id) {
+            if report_pkg.error is .None {
+                entries.push((report_pkg.path.clone(), plugin_settings_for(layered.value.clone(), id)))
+            }
+        }
+    }
+    let plugin_set = match barman_blood.plugin_runtime.load_plugin_set(entries.view_of()) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message.clone()),
+    }
+    register_package_fonts(report.clone())
+    let displays_all = match bar.displays { .All => true, .Active => false }
+    let panels = match barman_blood.bar_render.render_panels_with_context(report.clone(), displays_all, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone(), barman_blood.bar_render.no_interaction(), style_context.clone()) {
+        .Ok(value) => value,
+        .Err(_) => {
+            barman_blood.plugin_runtime.close_plugin_set(move plugin_set)
+            return .Err("cannot render bar panels")
+        },
+    }
+    let diagnostics = initial_diagnostics(report.clone(), plugin_set)
+    let status_plugins = plugin_status_list(report.package_reports.view_of(), plugin_set)
+    let pid = std.sys.Process.pid()
+    let status = barman_blood.daemon_runtime.Snapshot {
+        pid,
+        state: "running",
+        config: config_path.clone(),
+        plugins: status_plugins,
+        diagnostics: diagnostics.clone(),
+    }
+    let server = match barman_blood.daemon_runtime.start_host(socket.clone(), status) {
+        .Ok(value) => value,
+        .Err(message) => {
+            barman_blood.plugin_runtime.close_plugin_set(move plugin_set)
+            for panel in panels { barman_blood.bar_render.close_panel(panel) }
+            return .Err(message)
+        },
+    }
+    let now = std.sys.Clock.now()
+    let animation_schedule = std.BTreeMap.new<str, barman_blood.plugin_runtime.AnimationSlot>()
+    let session = Session {
+        items: report.items.clone(),
+        panels,
+        popup: .None,
+        menu: .None,
+        state: barman_blood.bar_interaction.new_state(),
+        package_reports: report.package_reports.clone(),
+        groups: report.groups.clone(),
+        diagnostics,
+        pid,
+        config_path: config_path.clone(),
+        bar,
+        style_context,
+        animation_schedule,
+        next_tick: now + TICK_NS,
+        next_screen_check: now + 250_000_000,
+        popup_dirty: false,
+        popup_inside: false,
+        hover_popup_deadline: .None,
+        menu_pressed: false,
+        menu_pressed_id: .None,
+        snapshot_dirty: false,
+    }
+    let outcome = run_loop(mut server, mut session, move plugin_set)
+    close_session(move session)
+    barman_blood.daemon_runtime.close_host(move server)
+    outcome
+}
+
+/// Foreground IPC and AppKit host. Loads configuration, opens the bar panels,
+/// runs live pointer/plugin interaction, serves status/plugins/reload/stop,
+/// and rebuilds on accepted reload requests.
+pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let path: Option<str> = .None
+    let index = 0
+    while index < args.len() {
+        let value = args[index].clone()
+        if value == "--config" || value == "-c" {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+            path = .Some(args[index].clone())
+        } else {
+            return .Err("unknown argument `${value}`")
+        }
+        index += 1
+    }
+    let config_path = match path {
+        .Some(value) => value,
+        .None => barman_blood.default_config_path()?,
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    loop {
+        match run_once(config_path.clone(), socket.clone()) {
+            .Ok(true) => continue,
+            .Ok(false) => return .Ok(()),
+            .Err(message) => return .Err(message.clone()),
+        }
+    }
+}
+
+test "rejects unknown host arguments" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.Unsafe } {
+            provide { std.sys.SystemProcess, barman_blood.daemon_runtime.RuntimeSys, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.flock_service.Flock, barman_blood.appkit_bar.ObjC, std.mem.Arena } {
+                assert run(["--unknown"]).is_err()
+                assert run(["--config"]).is_err()
+            }
+        }
+    }
+}
+
+test "modifier names follow reference ordering and bits" {
+    assert modifier_names(131072) == ["shift"]
+    assert modifier_names(131072 | 262144 | 524288 | 1048576) == ["shift", "ctrl", "option", "command"]
+    assert modifier_names(0).len() == 0
+}
+
+test "plugin settings lookup reads nested plugin tables" {
+    let value = toml.parse("[plugins.clock]\nformat='%H'\n") ?? .Bool(false)
+    let settings = plugin_settings_for(value.clone(), "clock")
+    assert settings is .Some(_)
+    assert plugin_settings_for(value, "missing") is .None
+}

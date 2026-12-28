@@ -1,0 +1,185 @@
+namespace barman_blood.content_apply
+
+/// Apply a typed plugin ItemUpdate to an item. Mirrors reference
+/// `bar.rs:apply_update`: partial fields replace only when present, styles and
+/// per-state styles merge fieldwise, content/menu/popup replace wholesale, and
+/// display selectors update or clear the item's display filter. The update id
+/// must match the item's own id, as plugin update validation requires.
+pub fn apply_item_update(item: barman_blood.content_model.Item, update: barman_blood.content_model.ItemUpdate) -> Result<barman_blood.content_model.Item, str> {
+    if update.id.is_empty() || update.id != item.id {
+        return .Err("invalid event update item ID `${update.id}`")
+    }
+    let out = item.clone()
+    if update.visible is .Some(value) { out.visible = value }
+    if update.position is .Some(value) { out.position = value }
+    if update.padding is .Some(value) { out.padding = value }
+    if update.foreground is .Some(value) { out.foreground = .Some(value.clone()) }
+    if update.background is .Some(value) { out.background = .Some(value.clone()) }
+    if update.display is .Some(display) {
+        match display {
+            .Set(selector) => { out.display = .Some(selector.clone()) },
+            .Clear => { out.display = .None },
+        }
+    }
+    if update.style is .Some(style) {
+        out.style = barman_blood.style_model.merge_style(out.style.clone(), style)
+    }
+    if update.states is .Some(states) {
+        for name in states.keys_view() {
+            if states.lookup(name.clone()) is .Some(patch) {
+                let merged = match out.states.lookup(name.clone()) {
+                    .Some(existing) => barman_blood.style_model.merge_style(existing, patch),
+                    .None => patch,
+                }
+                out.states.insert(name.clone(), merged)
+            }
+        }
+    }
+    if update.state is .Some(value) { out.state = .Some(value.clone()) }
+    if update.menu is .Some(menu) { out.menu = menu.clone() }
+    if update.content is .Some(content) { out.content = content.clone() }
+    if update.popup is .Some(popup) { out.popup = .Some(popup.clone()) }
+    .Ok(out)
+}
+
+fn base_item() -> barman_blood.content_model.Item {
+    barman_blood.content_model.Item {
+        id: "time",
+        position: .Right,
+        content: .Text { meta: barman_blood.content_model.empty_meta(), text: "old" },
+        visible: true,
+        padding: 2,
+        foreground: .Some("#111111"),
+        background: .None,
+        display: .None,
+        style: barman_blood.style_model.empty_style(),
+        states: Map.new<str, barman_blood.style_model.Style>(),
+        state: .None,
+        menu: [],
+        popup: .None,
+    }
+}
+
+fn empty_update(id: str) -> barman_blood.content_model.ItemUpdate {
+    barman_blood.content_model.ItemUpdate {
+        id: id.clone(),
+        position: .None,
+        content: .None,
+        visible: .None,
+        padding: .None,
+        foreground: .None,
+        background: .None,
+        display: .None,
+        style: .None,
+        states: .None,
+        state: .None,
+        menu: .None,
+        popup: .None,
+    }
+}
+
+test "apply item update merges partial scalar fields and display selectors" {
+    let update = empty_update("time")
+    update.position = .Some(.Left)
+    update.visible = .Some(false)
+    update.padding = .Some(7)
+    update.foreground = .Some("#222222")
+    update.background = .Some("#333333")
+    update.display = .Some(.Set("id:main"))
+    update.state = .Some("warning")
+    let updated = apply_item_update(base_item(), update)
+    assert updated.is_ok()
+    let .Ok(item) = updated else { return }
+    assert item.position == .Left
+    assert !item.visible
+    assert item.padding == 7
+    assert item.foreground == .Some("#222222")
+    assert item.background == .Some("#333333")
+    assert item.display == .Some("id:main")
+    assert item.state == .Some("warning")
+    let clear = empty_update("time")
+    clear.display = .Some(.Clear)
+    let cleared = apply_item_update(item, clear)
+    let .Ok(item) = cleared else { assert false; return }
+    assert item.display is .None
+}
+
+test "apply item update merges item style and state styles fieldwise" {
+    let base = base_item()
+    base.style.foreground = .Some("#111111")
+    base.style.padding = .Some(.Edges(barman_blood.style_model.InsetEdges { left: .Some(2), right: .Some(3), top: .None, bottom: .None }))
+    let base_hover = barman_blood.style_model.empty_style()
+    base_hover.foreground = .Some("#444444")
+    base_hover.background = .Some("#555555")
+    base.states.insert("hover", base_hover)
+    let other = barman_blood.style_model.empty_style()
+    other.foreground = .Some("#999999")
+    base.states.insert("active", other)
+    let update = empty_update("time")
+    let patch = barman_blood.style_model.empty_style()
+    patch.background = .Some("#777777")
+    patch.padding = .Some(.Edges(barman_blood.style_model.InsetEdges { left: .Some(5), right: .None, top: .Some(1), bottom: .None }))
+    update.style = .Some(patch)
+    let states = Map.new<str, barman_blood.style_model.Style>()
+    let hover_patch = barman_blood.style_model.empty_style()
+    hover_patch.foreground = .Some("#666666")
+    states.insert("hover", hover_patch)
+    let pressed_patch = barman_blood.style_model.empty_style()
+    pressed_patch.foreground = .Some("#888888")
+    states.insert("pressed", pressed_patch)
+    update.states = .Some(states)
+    let updated = apply_item_update(base, update)
+    let .Ok(item) = updated else { assert false; return }
+    assert item.style.foreground == .Some("#111111")
+    assert item.style.background == .Some("#777777")
+    let .Some(.Edges(padding)) = item.style.padding else { assert false; return }
+    assert padding.left == .Some(5) && padding.right == .Some(3) && padding.top == .Some(1)
+    let .Some(hover) = item.states.get_view("hover") else { assert false; return }
+    assert hover.foreground == .Some("#666666")
+    assert hover.background == .Some("#555555")
+    let .Some(pressed) = item.states.get_view("pressed") else { assert false; return }
+    assert pressed.foreground == .Some("#888888")
+    let .Some(active) = item.states.get_view("active") else { assert false; return }
+    assert active.foreground == .Some("#999999")
+}
+
+test "apply item update replaces content menu and popup when provided" {
+    let update = empty_update("time")
+    update.content = .Some(.Column { meta: barman_blood.content_model.empty_meta(), gap: .None, align: .None, children: [
+        .Text { meta: barman_blood.content_model.empty_meta(), text: "one" },
+        .Text { meta: barman_blood.content_model.empty_meta(), text: "two" },
+    ] })
+    update.menu = .Some([
+        barman_blood.content_model.MenuItemSpec { id: .Some("open"), title: .Some("Open"), separator: false, disabled: false, checked: false },
+        barman_blood.content_model.MenuItemSpec { id: .None, title: .None, separator: true, disabled: false, checked: false },
+    ])
+    update.popup = .Some(barman_blood.content_model.Popup {
+        trigger: .Click,
+        placement: .Above,
+        content: .Text { meta: barman_blood.content_model.empty_meta(), text: "details" },
+        style: barman_blood.style_model.empty_style(),
+        states: Map.new<str, barman_blood.style_model.Style>(),
+        state: .None,
+    })
+    let updated = apply_item_update(base_item(), update)
+    let .Ok(item) = updated else { assert false; return }
+    match item.content {
+        .Column { children, .. } => assert children.len() == 2,
+        _ => assert false,
+    }
+    assert item.menu.len() == 2
+    assert item.menu[0].id == .Some("open")
+    assert item.menu[1].separator
+    let .Some(popup) = item.popup else { assert false; return }
+    assert popup.trigger == .Click
+    assert popup.placement == .Above
+}
+
+test "apply item update rejects mismatched or empty item ids" {
+    let wrong = empty_update("other")
+    assert apply_item_update(base_item(), wrong).is_err()
+    let empty = empty_update("")
+    assert apply_item_update(base_item(), empty).is_err()
+    let qualified = empty_update("clock.time")
+    assert apply_item_update(base_item(), qualified).is_err()
+}
