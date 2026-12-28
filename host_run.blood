@@ -3,7 +3,7 @@ namespace barman_blood.host_run
 /// Foreground IPC host. It validates the configuration and local plugin
 /// declarations, owns the runtime lock/socket, and serves status/plugins/reload/
 /// stop. AppKit bar rendering and plugin init/event execution remain unwired.
-pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let path: Option<str> = .None
     let index = 0
     while index < args.len() {

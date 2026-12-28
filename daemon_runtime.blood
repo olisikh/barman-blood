@@ -71,7 +71,7 @@ pub fn serve_at(socket_path: str, snapshot: Snapshot) -> Result<(), str> needs {
 }
 
 /// Serve while draining AppKit events on the main thread between polls.
-pub fn serve_at_with_appkit(socket_path: str, snapshot: Snapshot) -> Result<(), str> needs { std.os.Libc, RuntimeSys, barman_blood.appkit_bar.ObjC, std.Unsafe } {
+pub fn serve_at_with_appkit(socket_path: str, snapshot: Snapshot) -> Result<(), str> needs { std.os.Libc, RuntimeSys, barman_blood.appkit_bar.ObjC, std.sys.Signals, std.Unsafe } {
     let dir = std.path.parent(socket_path) catch { NotFound { .. } => return .Err("socket path has no parent") }
     let slot = barman_blood.try_acquire_at(dir) catch { e => return .Err("cannot acquire host slot: ${e}") }
     let .Some(slot) = slot else { return .Err("Barman host is already running") }
@@ -87,7 +87,11 @@ pub fn serve_at_with_appkit(socket_path: str, snapshot: Snapshot) -> Result<(), 
     std.os.fchmod(std.os.Fd.borrow(listener).raw_fd(), 0o600) catch {
         e => if e.code != 22 { return .Err("cannot secure host socket: ${e}") },
     }
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { _ => return .Err("cannot watch host shutdown signals") }
+    defer std.sys.SignalWatcher.close(move watcher) catch { _ => () }
     loop {
+        let signal = std.sys.Signals.try_recv(watcher) catch { _ => return .Err("sample host signals failed") }
+        if signal is .Some(_) { return .Ok(()) }
         barman_blood.appkit_bar.pump_events()
         let batch = std.os.poll_batch_fd(std.os.Fd.borrow(listener), POLLIN)
         let ready = RuntimeSys.poll(mut batch, std.ffi.CNfds.from_u64(1), 50) catch {
