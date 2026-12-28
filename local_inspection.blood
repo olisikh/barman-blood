@@ -3,6 +3,7 @@ namespace barman_blood.local_inspection
 pub struct Inspection {
     pub packages: u64
     pub visible_items: u64
+    pub plugin_ids: Vec<str>
 }
 
 fn config_strings(value: toml.Value, name: str) -> Result<Vec<str>, str> {
@@ -77,6 +78,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
     let layout_items: Vec<barman_blood.LayoutItem> = []
     let item_visible = std.BTreeMap.new<str, bool>()
     let seen_packages = std.BTreeMap.new<str, bool>()
+    let plugin_ids: Vec<str> = []
     let packages: u64 = 0
     for package in effective {
         let resolved = resolve_package_source(config_path, package.source.clone())?
@@ -88,6 +90,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
         if seen_packages.contains(manifest.id) { return .Err("duplicate package ID `${manifest.id}` in configuration") }
         seen_packages.insert(manifest.id.clone(), true)
         let declaration = barman_blood.plugin_runtime.load_declaration(resolved, settings)?
+        plugin_ids.push(declaration.id.clone())
         packages += 1
         for item in declaration.items {
             let qualified = "${declaration.id}.${item.id}"
@@ -119,7 +122,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
             if item_visible.get_view(id) is .Some(flag) && flag { visible += 1 }
         }
     }
-    .Ok(Inspection { packages, visible_items: visible })
+    .Ok(Inspection { packages, visible_items: visible, plugin_ids })
 }
 
 test "loads a local plugin and counts visible layout items" {
