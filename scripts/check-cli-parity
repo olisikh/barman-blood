@@ -24,6 +24,62 @@ printf 'packages = ["%s/plugin"]\n[layout]\nleft = ["clock.time"]\n' "$work" > "
 printf 'packages = ["%s/plugin"]\n[layout]\nleft = ["clock.missing"]\n' "$work" > "$work/plugin-bad-layout.toml"
 printf 'packages = ["%s/plugin"]\n[plugins.other]\nx = 1\n' "$work" > "$work/plugin-bad-settings.toml"
 printf 'packages = ["%s/missing-package"]\n' "$work" > "$work/missing-package.toml"
+make_manifest() {
+  name=$1
+  mkdir -p "$work/m-$name"
+  printf "return {items={}}\n" > "$work/m-$name/init.lua"
+  cat > "$work/m-$name/plugin.toml"
+  printf 'packages = ["%s/m-%s"]\n' "$work" "$name" > "$work/m-$name.toml"
+}
+make_manifest unknown <<'EOF'
+id="p"
+version="1"
+api_version=1
+extra=true
+EOF
+make_manifest missing-id <<'EOF'
+version="1"
+api_version=1
+EOF
+make_manifest bad-api-type <<'EOF'
+id="p"
+version="1"
+api_version="x"
+EOF
+make_manifest bad-id-type <<'EOF'
+id=5
+version="1"
+api_version=1
+EOF
+make_manifest negative-api <<'EOF'
+id="p"
+version="1"
+api_version=-1
+EOF
+make_manifest unsupported-api <<'EOF'
+id="p"
+version="1"
+api_version=2
+EOF
+make_manifest unsafe-entrypoint <<'EOF'
+id="p"
+version="1"
+api_version=1
+entrypoint="../escape.lua"
+EOF
+make_manifest unsafe-id <<'EOF'
+id="../bad"
+version="1"
+api_version=1
+EOF
+make_manifest bad-animation <<'EOF'
+id="p"
+version="1"
+api_version=1
+[defaults]
+animation_interval_ms=0
+EOF
+
 
 check() {
   set +e
@@ -124,3 +180,12 @@ check config view --config "$work/missing-package.toml" --effective --yaml
 check config view --config "$work/plugin-bad-layout.toml" --effective
 check config view --config "$work/plugin-bad-layout.toml" --effective --json
 check config view --config "$work/plugin-bad-layout.toml" --effective --yaml
+check config check --config "$work/m-unknown.toml"
+check config check --config "$work/m-missing-id.toml"
+check config check --config "$work/m-bad-api-type.toml"
+check config check --config "$work/m-bad-id-type.toml"
+check config check --config "$work/m-negative-api.toml"
+check config check --config "$work/m-unsupported-api.toml"
+check config check --config "$work/m-unsafe-entrypoint.toml"
+check config check --config "$work/m-unsafe-id.toml"
+check config check --config "$work/m-bad-animation.toml"

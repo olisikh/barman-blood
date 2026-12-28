@@ -126,7 +126,7 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
                 let message = match error {
                     .Read(detail) | .Parse(detail) => "cannot load manifest at ${manifest_path}: ${detail}",
                     .Invalid(detail) => "cannot load manifest at ${manifest_path}: ${detail}",
-                    .ApiVersion { package: id, found, supported } => "package `${id}` uses unsupported API version ${found} (host supports 1)",
+                    .ApiVersion { package: id, found, supported: _ } => "plugin `${id}` failed: package `${id}` uses unsupported API version ${found} (host supports 1)",
                 }
                 package_errors.push(message)
                 package_reports.push(PackageInfo { id: .None, path: resolved.clone(), items: [], error: .Some(package_errors[package_errors.len() - 1].clone()) })

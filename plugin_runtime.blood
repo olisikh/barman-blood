@@ -8,6 +8,19 @@ pub struct PluginDeclaration {
     pub items: Vec<barman_blood.content_model.Item>
 }
 
+fn validate_manifest_context(manifest: barman_blood.plugin_manifest.Manifest) -> Result<(), str> {
+    if !barman_blood.plugin_manifest.safe_package_id(manifest.id.clone()) {
+        return .Err("plugin `${manifest.id}` context error: unsafe package ID `${manifest.id}` cannot be used as a cache directory name")
+    }
+    if !barman_blood.plugin_manifest.safe_entrypoint(manifest.entrypoint.clone()) {
+        return .Err("plugin `${manifest.id}` has invalid declaration: entrypoint `${manifest.entrypoint}` must stay inside the package directory")
+    }
+    if barman_blood.plugin_manifest.animation_interval_ms(manifest.clone()) is .Err(message) {
+        return .Err("plugin `${manifest.id}` has invalid declaration: ${message}")
+    }
+    .Ok(())
+}
+
 fn check_callback_field(mut plugin: barman_blood.LuaPlugin, name: str) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let value = try { barman_blood.lua_plugin_read_field(mut plugin, name)? } catch { _ => return .Err("cannot read `${name}`") }
     match value {
@@ -37,13 +50,13 @@ fn validate_handlers(mut plugin: barman_blood.LuaPlugin, items: [barman_blood.co
         if !declared { return .Err("handlers reference undeclared item `${item_id}`") }
         let .Table { entries: callbacks } = entry.value else { return .Err("item handlers must be a table") }
         for callback in callbacks {
-            match callback.key {
-                .String { .. } => (),
+            let event_name = match callback.key {
+                .String { value } => value.clone(),
                 _ => return .Err("handler event keys must be strings"),
             }
             match callback.value {
                 .Function => (),
-                _ => return .Err("handler `${item_id}.event` must be a function"),
+                _ => return .Err("handler `${item_id}.${event_name}` must be a function"),
             }
         }
     }
@@ -122,6 +135,7 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
         .Ok(value) => value,
         .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
     }
+    validate_manifest_context(manifest.clone())?
     let merged = barman_blood.plugin_manifest.merge_settings(manifest.defaults.clone(), settings.clone())
     let config_literal = lua_literal(merged)?
     let root = cache_root()?
@@ -146,9 +160,17 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
         .Some(value) => value,
         .None => return .Err("plugin `${manifest.id}` did not export items"),
     }
-    let converted = barman_blood.to_toml(move raw_items)?
-    let items = barman_blood.content_model.parse_item_declarations(converted)?
-    validate_handlers(mut plugin, items.view_of())?
+    let converted = match barman_blood.to_toml(move raw_items) {
+        .Ok(value) => value,
+        .Err(message) => return .Err("plugin `${manifest.id}` has invalid declaration: deserialize error: ${message}"),
+    }
+    let items = match barman_blood.content_model.parse_item_declarations(converted) {
+        .Ok(value) => value,
+        .Err(message) => return .Err("plugin `${manifest.id}` has invalid declaration: deserialize error: ${message}"),
+    }
+    if validate_handlers(mut plugin, items.view_of()) is .Err(message) {
+        return .Err("plugin `${manifest.id}` has invalid declaration: ${message}")
+    }
     .Ok(PluginDeclaration { id: manifest.id, version: manifest.version, items })
 }
 
@@ -184,6 +206,7 @@ pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Ru
         .Ok(value) => value,
         .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
     }
+    validate_manifest_context(manifest.clone())?
     let merged = barman_blood.plugin_manifest.merge_settings(manifest.defaults.clone(), settings.clone())
     let config_literal = lua_literal(merged)?
     let root = cache_root()?
@@ -217,15 +240,15 @@ pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Ru
     }
     let converted = match barman_blood.to_toml(move raw_items) {
         .Ok(value) => value,
-        .Err(e) => { barman_blood.lua_plugin_close(move plugin); return .Err(e) },
+        .Err(e) => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` has invalid declaration: deserialize error: ${e}") },
     }
     let items = match barman_blood.content_model.parse_item_declarations(converted) {
         .Ok(value) => value,
-        .Err(e) => { barman_blood.lua_plugin_close(move plugin); return .Err(e) },
+        .Err(e) => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` has invalid declaration: deserialize error: ${e}") },
     }
     if validate_handlers(mut plugin, items.view_of()) is .Err(e) {
         barman_blood.lua_plugin_close(move plugin)
-        return .Err(e)
+        return .Err("plugin `${manifest.id}` has invalid declaration: ${e}")
     }
     .Ok(Runtime { id: manifest.id, items, plugin })
 }
