@@ -175,7 +175,23 @@ fn parse_u32(text: str, value: toml.Value, field: str) -> Result<u32, str> {
 }
 
 pub fn parse(text: str) -> Result<Manifest, str> {
-    let value = toml.parse(text) catch { e => return .Err("invalid TOML: ${std.text.show(e)}") }
+    let value = toml.parse(text) catch {
+        e => {
+            let line = e.line
+            let col = e.col
+            let message = if e.msg == "expected a value" {
+                "invalid string\nexpected `\"`, `'`".clone()
+            } else if e.msg == "control character in a string" {
+                "invalid basic string".clone()
+            } else if e.msg == "duplicate key" {
+                let lines = text.split("\n")
+                let index = if line >= 1 && line <= lines.len() { line - 1 } else { 0u64 }
+                let key = lines[index].split("=")[0].trim()
+                "duplicate key `${key}` in document root".clone()
+            } else { e.msg.clone() }
+            return .Err(render_toml_error(text, line, col, 1, message))
+        },
+    }
     let .Table(entries) = value else { return .Err("plugin manifest must be a table") }
     let id: Option<str> = .None
     let version: Option<str> = .None

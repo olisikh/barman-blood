@@ -79,6 +79,22 @@ api_version=1
 [defaults]
 animation_interval_ms=0
 EOF
+make_manifest empty-value <<'EOF'
+id =
+version="1"
+api_version=1
+EOF
+make_manifest duplicate-key <<'EOF'
+id="p"
+id="q"
+version="1"
+api_version=1
+EOF
+make_manifest unterminated-string <<'EOF'
+id="p
+version="1"
+api_version=1
+EOF
 mkdir -p "$work/m-missing-init"
 printf 'id="p"\nversion="1"\napi_version=1\n' > "$work/m-missing-init/plugin.toml"
 printf 'packages = ["%s/m-missing-init"]\n' "$work" > "$work/m-missing-init.toml"
@@ -224,3 +240,6 @@ check config check --config "$work/p-init-error.toml"
 check config check --config "$work/p-bad-content.toml"
 check config check --config "$work/p-bad-handler.toml"
 check config check --config "$work/p-undeclared-handler.toml"
+check config check --config "$work/m-empty-value.toml"
+check config check --config "$work/m-duplicate-key.toml"
+check config check --config "$work/m-unterminated-string.toml"
