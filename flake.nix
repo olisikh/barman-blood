@@ -40,6 +40,25 @@
         test -x "$out/blood"
         test -s "$out/std-store/sysroot.k2"
       '';
+      # Lua's source is architecture-independent. Build its shared library for
+      # Intel here instead of asking nixpkgs for x86_64-darwin (which is no
+      # longer supported on the unstable input).
+      luaX86 = pkgs.runCommand "lua-5.4-x86_64-darwin" {
+        nativeBuildInputs = [ pkgs.clang pkgs.gnutar pkgs.gzip ];
+        src = pkgs.lua5_4.src;
+      } ''
+        mkdir -p "$out/lib" "$TMPDIR/lua"
+        export SDKROOT=${pkgs.apple-sdk.sdkroot}
+        tar -xzf "$src" -C "$TMPDIR/lua"
+        cd "$TMPDIR/lua"/lua-*/src
+        ${pkgs.clang}/bin/clang -target x86_64-apple-macos10.15 -isysroot "$SDKROOT" -dynamiclib \
+          -DLUA_USE_MACOSX -Wl,-install_name,@rpath/liblua.dylib -o "$out/lib/liblua.dylib" \
+          -I. lapi.c lcode.c lctype.c ldebug.c ldo.c ldump.c lfunc.c lgc.c llex.c \
+          lmem.c lobject.c lopcodes.c lparser.c lstate.c lstring.c ltable.c \
+          ltm.c lundump.c lvm.c lzio.c lauxlib.c lbaselib.c ldblib.c liolib.c \
+          lmathlib.c loadlib.c loslib.c lstrlib.c ltablib.c lutf8lib.c lcorolib.c linit.c \
+          -lm
+      '';
       barmanBlood = pkgs.stdenv.mkDerivation {
         pname = "barman-blood";
         version = "0.1.0";
@@ -71,11 +90,53 @@
           platforms = [ system ];
         };
       };
+      barmanBloodX86 = pkgs.stdenv.mkDerivation {
+        pname = "barman-blood";
+        version = "0.1.0";
+        src = nixBuildSource;
+        nativeBuildInputs = [ pkgs.clang ];
+        dontConfigure = true;
+        # The resulting Mach-O is Intel, but the build itself runs on arm64.
+        # Don't execute it here: use Rosetta (or an Intel Mac) for runtime tests.
+        buildPhase = ''
+          runHook preBuild
+          export BLOOD_CC=${pkgs.clang}/bin/clang
+          export MACOSX_DEPLOYMENT_TARGET=10.15
+          export SDKROOT=${pkgs.apple-sdk.sdkroot}
+          export HOME="$TMPDIR/home"
+          export BLOOD_PKG_CACHE="$TMPDIR/blood-pkg-cache"
+          export BLOOD_OFFLINE=1
+          mkdir -p "$HOME" "$BLOOD_PKG_CACHE" lib
+          cp ${luaX86}/lib/liblua.dylib lib/liblua.dylib
+          ${bloodToolchain}/blood pkg lock --offline
+          ${bloodToolchain}/blood --frozen check
+          mkdir -p "$out/bin"
+          ${bloodToolchain}/blood --frozen build barman_blood.main --target x86_64-apple-darwin -o "$out/bin/barman"
+          mkdir -p "$out/lib"
+          cp ${luaX86}/lib/liblua.dylib "$out/lib/liblua.dylib"
+          install_name_tool -add_rpath "$out/lib" "$out/bin/barman"
+          ln -s barman "$out/bin/barman-blood"
+          runHook postBuild
+        '';
+        doCheck = false;
+        meta = {
+          description = "Barman Blood rewrite for Intel macOS (cross-built on arm64)";
+          homepage = "https://github.com/olisikh/barman-blood";
+          mainProgram = "barman";
+          # Built by an arm64 Darwin host; output is x86_64-apple-darwin.
+          platforms = [ "aarch64-darwin" ];
+        };
+      };
     in {
       packages.${system} = {
         default = barmanBlood;
         barman-blood = barmanBlood;
         barman = barmanBlood;
+      };
+      packages.x86_64-darwin = {
+        default = barmanBloodX86;
+        barman-blood = barmanBloodX86;
+        barman = barmanBloodX86;
       };
 
       overlays.default = final: prev: {

@@ -4,16 +4,18 @@ This repository is the **initial bootstrap** for a planned rewrite of Barman in 
 
 ## Current scope
 
-The Blood CLI implements top-level usage, `server --help`, and `config path`; other commands fail explicitly while their implementations are ported. Internal, not-yet-wired components cover parts of configuration, layout, IPC framing, Lua 5.4 and AppKit. This is only a starting point; no Rust implementation has been copied into this repository.
+The Blood CLI implements top-level usage, `server --help`, `config path`, and basic `config show`; other commands fail explicitly while their implementations are ported. Internal, not-yet-wired components cover parts of configuration, layout, IPC framing, Lua 5.4 and AppKit. This is only a starting point; no Rust implementation has been copied into this repository.
 
 ## Build and test
 
-The Nix flake currently supports **macOS arm64 only**. It fetches the Blood 0.0.25 macOS arm64 release archive, which includes the matching `std-store`, and builds this project's Blood source with that toolchain:
+The flake provides native arm64 and Intel macOS package outputs. The arm64 output uses the Blood 0.0.25 macOS arm64 archive and matching `std-store`; the Intel output is cross-compiled on an arm64 macOS builder using Blood's `x86_64-apple-darwin` target, an x86_64 Lua 5.4 dylib, and the builder's macOS SDK/AppKit:
 
 ```sh
-nix build
-./result/bin/barman server --help
+nix build .#packages.aarch64-darwin.default
+nix build .#packages.x86_64-darwin.default
 ```
+
+The Intel derivation has `aarch64-darwin` as its build platform, so an Intel-only Nix machine cannot build it directly. Configure an `aarch64-darwin` remote builder for the `x86_64-darwin` package output; the derivation uses the pinned nixpkgs Apple SDK for framework linkage. The x86 binary is not run by its build derivation; validate it under Rosetta 2 or on an Intel Mac. Both builds stage the locked TOML source offline. AppKit is linked by Blood's existing `package.blood` macOS FFI configuration.
 
 For development, enter the Nix shell to use the pinned Blood compiler and Lua 5.4 library. The shell copies the Nix-provided library into the ignored `lib/` directory for Blood's FFI linker:
 
