@@ -79,6 +79,9 @@ api_version=1
 [defaults]
 animation_interval_ms=0
 EOF
+mkdir -p "$work/m-missing-init"
+printf 'id="p"\nversion="1"\napi_version=1\n' > "$work/m-missing-init/plugin.toml"
+printf 'packages = ["%s/m-missing-init"]\n' "$work" > "$work/m-missing-init.toml"
 
 
 check() {
@@ -189,3 +192,4 @@ check config check --config "$work/m-unsupported-api.toml"
 check config check --config "$work/m-unsafe-entrypoint.toml"
 check config check --config "$work/m-unsafe-id.toml"
 check config check --config "$work/m-bad-animation.toml"
+check config check --config "$work/m-missing-init.toml"

@@ -204,7 +204,7 @@ pub fn parse(text: str) -> Result<Manifest, str> {
     .Ok(manifest)
 }
 
-fn describe_io(kind: std.sys.IoKind) -> str {
+pub fn describe_io(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "No such file or directory (os error 2)",
         .Denied => "Permission denied (os error 13)",
