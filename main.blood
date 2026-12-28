@@ -60,11 +60,13 @@ pub fn main() -> u8 {
         } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "update" {
             let options = args.slice(1, args.len())
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
-                provide { std.Unsafe } {
-                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
-                        match barman_blood.plugin_update.update_command(options.view_of()) {
-                            .Ok(message) => CommandResult { message, exit_code: 0 },
-                            .Err(message) => error(message),
+                provide { std.sys.SystemProcess } {
+                    provide { std.Unsafe } {
+                        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                            match barman_blood.plugin_update.update_command(options.view_of()) {
+                                .Ok(message) => CommandResult { message, exit_code: 0 },
+                                .Err(message) => error(message),
+                            }
                         }
                     }
                 }
@@ -72,11 +74,13 @@ pub fn main() -> u8 {
         } else if args.len() >= 2 && (args[0] == "plugin" || args[0] == "plugins") && args[1] == "install" {
             let options = args.slice(1, args.len())
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
-                provide { std.Unsafe } {
-                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
-                        match barman_blood.plugin_install.install_command(options.view_of()) {
-                            .Ok(message) => CommandResult { message, exit_code: 0 },
-                            .Err(message) => error(message),
+                provide { std.sys.SystemProcess } {
+                    provide { std.Unsafe } {
+                        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                            match barman_blood.plugin_install.install_command(options.view_of()) {
+                                .Ok(message) => CommandResult { message, exit_code: 0 },
+                                .Err(message) => error(message),
+                            }
                         }
                     }
                 }

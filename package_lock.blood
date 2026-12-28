@@ -63,9 +63,19 @@ pub fn parse(text: str) -> Result<LockFile, str> {
 }
 
 pub fn encode(lock: LockFile) -> str {
+    let packages = lock.packages.clone()
+    for i in 0..packages.len() {
+        let j = i
+        while j > 0 && packages[j - 1].0 > packages[j].0 {
+            let left = packages[j - 1].clone()
+            let right = packages[j].clone()
+            packages[j - 1] = right
+            packages[j] = left
+        }
+    }
     let out = "version = ${lock.version}\n"
-    if lock.packages.is_empty() { return "${out}[packages]\n" }
-    for entry in lock.packages {
+    if packages.is_empty() { return "${out}[packages]\n" }
+    for entry in packages {
         out.push("\n[packages.${quote(entry.0)}]\nrevision = ${quote(entry.1)}\n")
     }
     out
