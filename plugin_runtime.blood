@@ -128,7 +128,7 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
     let _ = barman_blood.launchd_install.ensure_owned_directory(root.clone())?
     let cache_dir = std.path.join(root, manifest.id.clone())
     let _ = barman_blood.launchd_install.ensure_owned_directory(cache_dir.clone())?
-    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=function() return 0.0 end}"
+    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=function() return os.clock() end}"
     let entry = std.path.join(resolved.clone(), manifest.entrypoint.clone())
     let source = std.sys.Fs.read_text(entry) catch { _ => return .Err("cannot read plugin entrypoint for `${manifest.id}`") }
     let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
@@ -190,7 +190,7 @@ pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Ru
     let _ = barman_blood.launchd_install.ensure_owned_directory(root.clone())?
     let cache_dir = std.path.join(root, manifest.id.clone())
     let _ = barman_blood.launchd_install.ensure_owned_directory(cache_dir.clone())?
-    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=function() return 0.0 end}"
+    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=function() return os.clock() end}"
     let entry = std.path.join(resolved, manifest.entrypoint.clone())
     let source = std.sys.Fs.read_text(entry) catch { _ => return .Err("cannot read plugin entrypoint for `${manifest.id}`") }
     let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
