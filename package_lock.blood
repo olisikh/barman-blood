@@ -1,0 +1,95 @@
+namespace barman_blood.package_lock
+
+pub struct LockFile {
+    pub version: u32
+    pub packages: Vec<(str, str)>
+}
+
+fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20 { out.push_str("\\u"); out.push_hex(b.to_u64(), 4, .Upper) }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+pub fn parse(text: str) -> Result<LockFile, str> {
+    let root = toml.parse(text) catch { e => return .Err("parse lockfile: ${std.text.show(e)}") }
+    let .Table(_) = root else { return .Err("parse lockfile: expected a table") }
+    let version_value = match root.get("version") {
+        .Some(value) => value,
+        .None => return .Err("parse lockfile: missing field `version`"),
+    }
+    let version = match version_value {
+        .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => n.to_u32(),
+        _ => return .Err("parse lockfile: version must be an unsigned 32-bit integer"),
+    }
+    let packages: Vec<(str, str)> = []
+    if root.get("packages") is .Some(raw_packages) {
+        let .Table(entries) = raw_packages else { return .Err("parse lockfile: packages must be a table") }
+        for entry in entries.clone() {
+            let .Table(fields) = entry.value else { return .Err("parse lockfile: package entry must be a table") }
+            let revision: Option<str> = .None
+            for field in fields {
+                if field.key == "revision" {
+                    let .Str { v } = field.value else { return .Err("parse lockfile: revision must be a string") }
+                    revision = .Some(v.clone())
+                }
+            }
+            let .Some(rev) = revision else { return .Err("parse lockfile: missing field `revision`") }
+            packages.push((entry.key.clone(), rev))
+        }
+    }
+    // Serde's BTreeMap orders lock keys deterministically.
+    for i in 0..packages.len() {
+        let j = i
+        while j > 0 && packages[j - 1].0 > packages[j].0 {
+            let left = packages[j - 1].clone()
+            let right = packages[j].clone()
+            packages[j - 1] = right
+            packages[j] = left
+        }
+    }
+    .Ok(LockFile { version, packages })
+}
+
+pub fn encode(lock: LockFile) -> str {
+    let out = "version = ${lock.version}\n"
+    if lock.packages.is_empty() { return "${out}[packages]\n" }
+    for entry in lock.packages {
+        out.push("\n[packages.${quote(entry.0)}]\nrevision = ${quote(entry.1)}\n")
+    }
+    out
+}
+
+test "parses and encodes the reference lockfile fixture" {
+    let lock = match parse("version = 1\n[packages.\"git:github.com/test/package\"]\nrevision = \"abc\"\n") {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    assert lock.version == 1
+    assert lock.packages == [("git:github.com/test/package", "abc")]
+    let encoded = encode(lock)
+    assert encoded.contains("version = 1")
+    assert encoded.contains("[packages.\"git:github.com/test/package\"]")
+    assert encoded.contains("revision = \"abc\"")
+    match parse(encoded) {
+        .Ok(round) => {
+            assert round.version == 1
+            assert round.packages.len() == 1
+        },
+        .Err(_) => assert false,
+    }
+    assert encode(LockFile { version: 1, packages: [] }) == "version = 1\n[packages]\n"
+    assert parse("packages = {}\n").is_err()
+    assert parse("version = 1\n[packages.x]\nother = 1\n").is_err()
+}
