@@ -73,6 +73,8 @@ pub struct PanelView {
     pub window: u64
     pub frame: barman_blood.geometry.Rect
     pub visible: barman_blood.geometry.Rect
+    pub screen_frame: barman_blood.geometry.Rect
+    pub screen_number: u64
     pub items: Vec<PlacedItemView>
     pub width: f64
     pub height: f64
@@ -615,26 +617,47 @@ priv fn compute_placed(window: u64, screen_width: f64, height: f64, padding: f64
     (placed, to_remove)
 }
 
-fn fill_panel(window: u64, frame: barman_blood.geometry.Rect, visible: barman_blood.geometry.Rect, height: f64, padding: f64, foreground: str, groups: [Vec<str>], items: [(str, barman_blood.content_model.Item)], existing: [PlacedItemView], changed: [str], interaction: InteractionSpec) -> PanelView needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+fn fill_panel(window: u64, frame: barman_blood.geometry.Rect, visible: barman_blood.geometry.Rect, screen_frame: barman_blood.geometry.Rect, screen_number: u64, height: f64, padding: f64, foreground: str, groups: [Vec<str>], items: [(str, barman_blood.content_model.Item)], existing: [PlacedItemView], changed: [str], interaction: InteractionSpec) -> PanelView needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let (placed, removed) = compute_placed(window, frame.width, height, padding, foreground, groups, items, existing, changed, interaction)?
     for handle in removed { barman_blood.appkit_bar.remove_view(handle) }
     let group_list: Vec<Vec<str>> = []
     for group in groups { group_list.push(group.clone()) }
-    PanelView { window, frame, visible, items: placed, width: frame.width, height, padding, groups: group_list }
+    PanelView { window, frame, visible, screen_frame, screen_number, items: placed, width: frame.width, height, padding, groups: group_list }
 }
 
-fn render_panels_impl(report: barman_blood.local_inspection.Inspection, displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, mut opened: Vec<u64>) -> Vec<PanelView> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+fn render_groups_impl(groups: [Vec<str>], items: [(str, barman_blood.content_model.Item)], displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, mut opened: Vec<u64>) -> Vec<PanelView> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let panels: Vec<PanelView> = []
-    let screens = barman_blood.appkit_bar.screen_pairs(displays_all)
-    for pair in screens {
-        let visible = geometry_rect(pair.1)
-        let window = barman_blood.appkit_bar.open_on_frame(pair.0, pair.1, height, background.clone(), foreground.clone())?
+    let screens = barman_blood.appkit_bar.screen_infos(displays_all)
+    if screens.is_empty() { fail .NoScreens }
+    for info in screens {
+        let visible = geometry_rect(info.visible)
+        let screen_frame = geometry_rect(info.frame)
+        let window = barman_blood.appkit_bar.open_on_frame(info.frame, info.visible, height, background.clone(), foreground.clone())?
         opened.push(window)
         let actual = geometry_rect(barman_blood.appkit_bar.window_frame(window))
-        let panel = fill_panel(window, actual, visible, height, padding, foreground.clone(), report.groups.view_of(), report.items.view_of(), Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), clone_interaction(interaction))?
+        let panel = fill_panel(window, actual, visible, screen_frame, info.number, height, padding, foreground.clone(), groups, items, Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), clone_interaction(interaction))?
         panels.push(panel)
     }
     panels
+}
+
+fn render_panels_impl(report: barman_blood.local_inspection.Inspection, displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, mut opened: Vec<u64>) -> Vec<PanelView> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    let panels = render_groups_impl(report.groups.view_of(), report.items.view_of(), displays_all, height, padding, background, foreground, interaction, mut opened)?
+    panels
+}
+
+/// Rebuild retained panels from current screen configuration using the same
+/// item groups and live item store.
+pub fn render_panels_for_groups(groups: [Vec<str>], items: [(str, barman_blood.content_model.Item)], displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec) -> Result<Vec<PanelView>, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let opened: Vec<u64> = []
+    let result = try { render_groups_impl(groups, items, displays_all, height, padding, background, foreground, interaction, mut opened)? }
+    match result {
+        .Ok(panels) => .Ok(panels),
+        .Err(error) => {
+            for window in opened { barman_blood.appkit_bar.close(window) catch { _ => () } }
+            .Err(error)
+        },
+    }
 }
 
 /// Create retained panels for every selected display, including item geometry
@@ -662,7 +685,7 @@ pub fn refresh_panel(panel: PanelView, items: [(str, barman_blood.content_model.
 }
 
 pub fn refresh_panel_with_interaction(panel: PanelView, items: [(str, barman_blood.content_model.Item)], changed: [str], foreground: str, interaction: InteractionSpec) -> Result<PanelView, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    let result = try { fill_panel(panel.window, panel.frame, panel.visible, panel.height, panel.padding, foreground, panel.groups.view_of(), items, panel.items.view_of(), changed, interaction)? }
+    let result = try { fill_panel(panel.window, panel.frame, panel.visible, panel.screen_frame, panel.screen_number, panel.height, panel.padding, foreground, panel.groups.view_of(), items, panel.items.view_of(), changed, interaction)? }
     result
 }
 
@@ -768,7 +791,7 @@ priv fn build_popup_panel(window: u64, owner_panel: PanelView, item_id: str, ite
     for leaf in old_leaves {
         if leaf.handle != 0 { barman_blood.appkit_bar.remove_view(leaf.handle) }
     }
-    PanelView { window, frame, visible: owner_panel.visible, items: [placed], width, height, padding: 0.0, groups: Vec.new<Vec<str>>() }
+    PanelView { window, frame, visible: owner_panel.visible, screen_frame: owner_panel.screen_frame, screen_number: owner_panel.screen_number, items: [placed], width, height, padding: 0.0, groups: Vec.new<Vec<str>>() }
 }
 
 /// Open a popup panel anchored to an item's box on the owning bar panel.
@@ -926,7 +949,10 @@ pub fn close_menu_panel(menu: MenuPanelView) needs { barman_blood.appkit_bar.Obj
 pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, background: str, foreground: str) -> u64 needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let window = barman_blood.appkit_bar.open_with(height, background, foreground.clone())?
     let frame = geometry_rect(barman_blood.appkit_bar.window_frame(window))
-    let result = try { fill_panel(window, frame, frame, height, padding, foreground, report.groups.view_of(), report.items.view_of(), Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), no_interaction())? }
+    let infos = barman_blood.appkit_bar.screen_infos(false)
+    let screen_frame = if infos.len() > 0 { geometry_rect(infos[0].frame) } else { frame }
+    let screen_number = if infos.len() > 0 { infos[0].number } else { 0 }
+    let result = try { fill_panel(window, frame, frame, screen_frame, screen_number, height, padding, foreground, report.groups.view_of(), report.items.view_of(), Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), no_interaction())? }
     match result {
         .Ok(_) => window,
         .Err(error) => {
@@ -1097,6 +1123,8 @@ test "to_interaction_panel preserves item hit geometry and nodes" {
         window: 99,
         frame: barman_blood.geometry.Rect { x: 10.0, y: 20.0, width: 300.0, height: 26.0 },
         visible: barman_blood.geometry.Rect { x: 0.0, y: 0.0, width: 1000.0, height: 800.0 },
+        screen_frame: barman_blood.geometry.Rect { x: 0.0, y: 0.0, width: 1000.0, height: 800.0 },
+        screen_number: 1,
         items: [placed],
         width: 300.0,
         height: 26.0,

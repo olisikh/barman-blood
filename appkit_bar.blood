@@ -26,6 +26,7 @@ pub enum AppKitError {
     MissingPanelClass
     AllocationFailed
     InitializationFailed
+    NoScreens
 }
 
 extern service ObjC {
@@ -180,15 +181,36 @@ pub fn set_window_background(window: u64, background: str) needs { ObjC } {
     }
 }
 
-/// Return sorted (frame, visibleFrame) pairs for all screens or the active screen.
-pub fn screen_pairs(displays_all: bool) -> Vec<(Rect, Rect)> needs { ObjC, std.Unsafe } {
-    let out: Vec<(Rect, Rect)> = []
+pub struct ScreenInfo {
+    pub frame: Rect
+    pub visible: Rect
+    pub number: u64
+}
+
+fn screen_number(screen: u64) -> u64 needs { ObjC } {
+    let description = ObjC.send_id(screen, ObjC.selector(c"deviceDescription"))
+    if description == 0 { return 0 }
+    let ns_string_class = ObjC.get_class(c"NSString")
+    let key = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c"NSScreenNumber")
+    if key == 0 { return 0 }
+    let value = ObjC.send_id_arg(description, ObjC.selector(c"objectForKey:"), key)
+    if value == 0 { return 0 }
+    ObjC.send_unsigned(value, ObjC.selector(c"unsignedIntValue"))
+}
+
+/// Return sorted screen frame metadata for all displays or the active display.
+pub fn screen_infos(displays_all: bool) -> Vec<ScreenInfo> needs { ObjC, std.Unsafe } {
+    let out: Vec<ScreenInfo> = []
     let screen_class = ObjC.get_class(c"NSScreen")
     if screen_class == 0 { return out }
     if !displays_all {
         let main = ObjC.send_id(screen_class, ObjC.selector(c"mainScreen"))
         if main != 0 {
-            out.push((send_rect_abi(main, ObjC.selector(c"frame")), send_rect_abi(main, ObjC.selector(c"visibleFrame"))))
+            out.push(ScreenInfo {
+                frame: send_rect_abi(main, ObjC.selector(c"frame")),
+                visible: send_rect_abi(main, ObjC.selector(c"visibleFrame")),
+                number: screen_number(main),
+            })
             return out
         }
     }
@@ -197,25 +219,42 @@ pub fn screen_pairs(displays_all: bool) -> Vec<(Rect, Rect)> needs { ObjC, std.U
         let count = ObjC.send_unsigned(screens, ObjC.selector(c"count"))
         for i in 0..count {
             let screen = ObjC.send_id_index(screens, ObjC.selector(c"objectAtIndex:"), i)
-            if screen != 0 { out.push((send_rect_abi(screen, ObjC.selector(c"frame")), send_rect_abi(screen, ObjC.selector(c"visibleFrame")))) }
+            if screen != 0 {
+                out.push(ScreenInfo {
+                    frame: send_rect_abi(screen, ObjC.selector(c"frame")),
+                    visible: send_rect_abi(screen, ObjC.selector(c"visibleFrame")),
+                    number: screen_number(screen),
+                })
+            }
         }
     }
-    // Sort by frame origin/size to keep panel ordering deterministic across displays.
     for i in 0..out.len() {
         let j = i
         while j > 0 {
-            let left = out[j - 1].0
-            let right = out[j].0
-            let swap = left.origin.x > right.origin.x ||
-                (left.origin.x == right.origin.x && left.origin.y > right.origin.y) ||
-                (left.origin.x == right.origin.x && left.origin.y == right.origin.y && left.size.width > right.size.width) ||
-                (left.origin.x == right.origin.x && left.origin.y == right.origin.y && left.size.width == right.size.width && left.size.height > right.size.height)
+            let left = out[j - 1]
+            let right = out[j]
+            let l = left.frame
+            let r = right.frame
+            let swap = l.origin.x > r.origin.x ||
+                (l.origin.x == r.origin.x && l.origin.y > r.origin.y) ||
+                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width > r.size.width) ||
+                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height > r.size.height) ||
+                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height == r.size.height && left.number > right.number)
             if !swap { break }
             let temp = out[j - 1]
             out[j - 1] = out[j]
             out[j] = temp
             j -= 1
         }
+    }
+    out
+}
+
+/// Return sorted (frame, visibleFrame) pairs for all screens or the active screen.
+pub fn screen_pairs(displays_all: bool) -> Vec<(Rect, Rect)> needs { ObjC, std.Unsafe } {
+    let out: Vec<(Rect, Rect)> = []
+    for info in screen_infos(displays_all) {
+        out.push((info.frame, info.visible))
     }
     out
 }

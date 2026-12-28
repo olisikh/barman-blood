@@ -12,12 +12,14 @@ struct Session {
     menu: Option<barman_blood.bar_render.MenuPanelView>
     state: barman_blood.bar_interaction.State
     package_reports: Vec<barman_blood.local_inspection.PackageInfo>
+    groups: Vec<Vec<str>>
     diagnostics: Vec<str>
     pid: u32
     config_path: str
     bar: barman_blood.bar_config.BarConfig
     animation_schedule: std.BTreeMap<str, barman_blood.plugin_runtime.AnimationSlot>
     next_tick: u64
+    next_screen_check: u64
     popup_dirty: bool
     popup_inside: bool
     hover_popup_deadline: Option<u64>
@@ -565,6 +567,45 @@ fn run_loop(mut server: barman_blood.daemon_runtime.HostServer, mut session: Ses
             .Err(message) => { outcome = .Err(message.clone()); break },
         }
         sync_menu(mut session)
+        if now >= session.next_screen_check {
+            session.next_screen_check = now + 250_000_000
+            let displays_all = match session.bar.displays { .All => true, .Active => false }
+            let infos = barman_blood.appkit_bar.screen_infos(displays_all)
+            let changed = infos.len() != session.panels.len()
+            if !changed {
+                let i: u64 = 0
+                while i < infos.len() {
+                    let info = infos[i].clone()
+                    let panel = session.panels[i].clone()
+                    if info.frame.origin.x != panel.screen_frame.x || info.frame.origin.y != panel.screen_frame.y ||
+                       info.frame.size.width != panel.screen_frame.width || info.frame.size.height != panel.screen_frame.height ||
+                       info.visible.origin.x != panel.visible.x || info.visible.origin.y != panel.visible.y ||
+                       info.visible.size.width != panel.visible.width || info.visible.size.height != panel.visible.height ||
+                       info.number != panel.screen_number {
+                        changed = true
+                        break
+                    }
+                    i += 1
+                }
+            }
+            if changed {
+                if session.menu is .Some(menu_panel) { barman_blood.bar_render.close_menu_panel(menu_panel) }
+                session.menu = .None
+                if session.popup is .Some(popup_panel) { barman_blood.bar_render.close_panel(popup_panel) }
+                session.popup = .None
+                session.state = barman_blood.bar_interaction.new_state()
+                let spec = barman_blood.bar_render.interaction_from_selection(session.state, session.items.view_of())
+                match barman_blood.bar_render.render_panels_for_groups(session.groups.view_of(), session.items.view_of(), displays_all, session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec) {
+                    .Ok(next_panels) => {
+                        for old_panel in session.panels { barman_blood.bar_render.close_panel(old_panel) }
+                        session.panels = next_panels
+                    },
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("barman: screen update error: cannot render bar panels")
+                    },
+                }
+            }
+        }
         if session.snapshot_dirty {
             session.snapshot_dirty = false
             publish_snapshot(mut server, session, current)
@@ -589,12 +630,14 @@ fn close_session(move session: Session) needs { barman_blood.appkit_bar.ObjC } {
         menu,
         state: _,
         package_reports: _,
+        groups: _,
         diagnostics: _,
         pid: _,
         config_path: _,
         bar: _,
         animation_schedule: _,
         next_tick: _,
+        next_screen_check: _,
         popup_dirty: _,
         popup_inside: _,
         hover_popup_deadline: _,
@@ -664,12 +707,14 @@ fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.
         menu: .None,
         state: barman_blood.bar_interaction.new_state(),
         package_reports: report.package_reports.clone(),
+        groups: report.groups.clone(),
         diagnostics,
         pid,
         config_path: config_path.clone(),
         bar,
         animation_schedule,
         next_tick: now + TICK_NS,
+        next_screen_check: now + 250_000_000,
         popup_dirty: false,
         popup_inside: false,
         hover_popup_deadline: .None,
