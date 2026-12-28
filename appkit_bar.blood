@@ -32,6 +32,7 @@ extern service ObjC {
     fn get_class(name: std.ffi.CStr) -> u64 = "objc_getClass"
     fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn send_id(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
+    fn send_size(receiver: u64, selector: u64) -> Size = "objc_msgSend"
     fn send_rect(receiver: u64, selector: u64) -> Rect = "objc_msgSend"
     fn lookup_symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     @indirect fn invoke_rect(fp: u64, receiver: u64, selector: u64) -> Rect
@@ -93,6 +94,52 @@ priv fn require_handle(handle: u64, error: AppKitError) fails { AppKitError } {
     if handle == 0 {
         fail error
     }
+}
+
+/// NSImageScaling value used for non-cover image fit modes. Cover needs
+/// explicit destination-frame clipping and uses ScaleAxesIndependently on a
+/// frame computed by fit_rect.
+pub fn fit_scaling(fit: barman_blood.content_model.ImageFit) -> i64 {
+    match fit {
+        .Contain => 3,
+        .Cover => 1,
+        .Fill => 1,
+        .None => 2,
+        .ScaleDown => 0,
+    }
+}
+
+/// Compute the destination rectangle for one of the fit modes inside a box.
+/// Mirrors the reference fit_destination geometry: source and box dimensions
+/// are in the same coordinate space and scale applies to native sizing.
+pub fn fit_rect(source_width: f64, source_height: f64, box_width: f64, box_height: f64, fit: barman_blood.content_model.ImageFit, scale: f64) -> (f64, f64, f64, f64) {
+    if source_width <= 0.0 || source_height <= 0.0 || box_width <= 0.0 || box_height <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    let factor = if scale > 0.0 { scale } else { 1.0 }
+    let (width, height) = match fit {
+        .Contain => {
+            let ratio = std.f64.min(box_width / source_width, box_height / source_height)
+            (source_width * ratio, source_height * ratio)
+        },
+        .Cover => {
+            let ratio = std.f64.max(box_width / source_width, box_height / source_height)
+            (source_width * ratio, source_height * ratio)
+        },
+        .Fill => (box_width, box_height),
+        .None => (source_width * factor, source_height * factor),
+        .ScaleDown => {
+            let native_width = source_width * factor
+            let native_height = source_height * factor
+            if native_width <= box_width && native_height <= box_height {
+                (native_width, native_height)
+            } else {
+                let ratio = std.f64.min(box_width / source_width, box_height / source_height)
+                (source_width * ratio, source_height * ratio)
+            }
+        },
+    }
+    let x = (box_width - width) / 2.0
+    let y = (box_height - height) / 2.0
+    (width, height, x, y)
 }
 
 /// Parse #RRGGBB or #RRGGBBAA into AppKit sRGB components.
@@ -224,6 +271,13 @@ pub fn add_label(window: u64, text: str, foreground: str, font_size: f64, x: f64
     label
 }
 
+priv fn configure_image_view(view: u64, scaling: i64) needs { ObjC } {
+    // NSImageAlignCenter, NSImageScaling, NSImageFrameNone.
+    ObjC.send_void_i64(view, ObjC.selector(c"setImageAlignment:"), 0)
+    ObjC.send_void_i64(view, ObjC.selector(c"setImageScaling:"), scaling)
+    ObjC.send_void_i64(view, ObjC.selector(c"setImageFrameStyle:"), 0)
+}
+
 /// Add an SF Symbol image view when the symbol exists. Returns 0 for fallback.
 pub fn add_symbol(window: u64, name: str, tint: str, size: f64, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } {
     if ObjC.main_thread() == 0 { return 0 }
@@ -239,6 +293,7 @@ pub fn add_symbol(window: u64, name: str, tint: str, size: f64, x: f64, y: f64) 
     let frame = Rect { origin: Point { x, y }, size: Size { width: size, height: size } }
     let view = ObjC.send_alloc_view(allocated, ObjC.selector(c"initWithFrame:"), move frame)
     if view == 0 { return 0 }
+    configure_image_view(view, 3)
     ObjC.send_void_id(view, ObjC.selector(c"setImage:"), image)
     ObjC.send_void_id(view, ObjC.selector(c"setContentTintColor:"), ns_color(tint))
     let content = ObjC.send_id(window, ObjC.selector(c"contentView"))
@@ -246,9 +301,12 @@ pub fn add_symbol(window: u64, name: str, tint: str, size: f64, x: f64, y: f64) 
     view
 }
 
-/// Add a local image file as an NSImageView. Returns 0 when loading fails.
-pub fn add_image(window: u64, source: str, width: f64, height: f64, tint: str, template: bool, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } {
+/// Add a local image file as a clipped NSImageView container fitted to the box.
+/// Returns 0 when loading fails.
+pub fn add_image(window: u64, source: str, width: f64, height: f64, fit: barman_blood.content_model.ImageFit, tint: str, template: bool, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } {
     if ObjC.main_thread() == 0 { return 0 }
+    let box_width = std.f64.max(width, 0.0)
+    let box_height = std.f64.max(height, 0.0)
     let c_path = std.ffi.CStr.from_str(source) catch { _ => return 0 }
     let ns_string_class = ObjC.get_class(c"NSString")
     let ns_path = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c_path)
@@ -257,17 +315,49 @@ pub fn add_image(window: u64, source: str, width: f64, height: f64, tint: str, t
     if allocated_image == 0 { return 0 }
     let image = ObjC.send_id_arg(allocated_image, ObjC.selector(c"initWithContentsOfFile:"), ns_path)
     if image == 0 { return 0 }
+    if template { ObjC.send_bool(image, ObjC.selector(c"setTemplate:"), 1) }
+    let container_class = ObjC.get_class(c"NSView")
+    let allocated_container = ObjC.send_id(container_class, ObjC.selector(c"alloc"))
+    if allocated_container == 0 { return 0 }
+    let container_frame = Rect { origin: Point { x, y }, size: Size { width: box_width, height: box_height } }
+    let container = ObjC.send_alloc_view(allocated_container, ObjC.selector(c"initWithFrame:"), move container_frame)
+    if container == 0 { return 0 }
+    ObjC.send_bool(container, ObjC.selector(c"setWantsLayer:"), 1)
+    let layer = ObjC.send_id(container, ObjC.selector(c"layer"))
+    if layer != 0 { ObjC.send_bool(layer, ObjC.selector(c"setMasksToBounds:"), 1) }
+    let scaling = fit_scaling(fit)
+    let image_frame = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: box_width, height: box_height } }
+    if fit is .Cover {
+        let source_size = ObjC.send_size(image, ObjC.selector(c"size"))
+        if source_size.width > 0.0 && source_size.height > 0.0 && box_width > 0.0 && box_height > 0.0 {
+            let (dest_width, dest_height, dest_x, dest_y) = fit_rect(source_size.width, source_size.height, box_width, box_height, .Cover, 1.0)
+            image_frame = Rect { origin: Point { x: dest_x, y: dest_y }, size: Size { width: dest_width, height: dest_height } }
+            scaling = 1
+        }
+    }
     let view_class = ObjC.get_class(c"NSImageView")
     let allocated = ObjC.send_id(view_class, ObjC.selector(c"alloc"))
     if allocated == 0 { return 0 }
-    let frame = Rect { origin: Point { x, y }, size: Size { width, height } }
-    let view = ObjC.send_alloc_view(allocated, ObjC.selector(c"initWithFrame:"), move frame)
+    let view = ObjC.send_alloc_view(allocated, ObjC.selector(c"initWithFrame:"), move image_frame)
     if view == 0 { return 0 }
+    configure_image_view(view, scaling)
     ObjC.send_void_id(view, ObjC.selector(c"setImage:"), image)
     if template { ObjC.send_void_id(view, ObjC.selector(c"setContentTintColor:"), ns_color(tint)) }
+    ObjC.send_void_id(container, ObjC.selector(c"addSubview:"), view)
     let content = ObjC.send_id(window, ObjC.selector(c"contentView"))
-    ObjC.send_void_id(content, ObjC.selector(c"addSubview:"), view)
-    view
+    ObjC.send_void_id(content, ObjC.selector(c"addSubview:"), container)
+    container
+}
+
+pub fn set_hidden(view: u64, hidden: bool) needs { ObjC } {
+    if view != 0 { ObjC.send_bool(view, ObjC.selector(c"setHidden:"), if hidden { 1 } else { 0 }) }
+}
+
+pub fn set_frame(view: u64, x: f64, y: f64, width: f64, height: f64) needs { ObjC } {
+    if view != 0 {
+        let frame = Rect { origin: Point { x, y }, size: Size { width, height } }
+        ObjC.send_void_rect(view, ObjC.selector(c"setFrame:"), move frame)
+    }
 }
 
 /// Drain pending AppKit events without blocking. Call only on the main thread.
@@ -384,6 +474,32 @@ test "reserved menu strip applies unless the system menu auto-hides" {
 test "rejects AppKit access from a non-main thread" {
     let result = try { require_main_thread(false)? }
     assert result.is_err()
+}
+
+test "fit scaling maps each image fit mode" {
+    assert fit_scaling(.Contain) == 3
+    assert fit_scaling(.Cover) == 1
+    assert fit_scaling(.Fill) == 1
+    assert fit_scaling(.None) == 2
+    assert fit_scaling(.ScaleDown) == 0
+}
+
+test "fit rect matches reference fit geometry" {
+    let contain = fit_rect(100.0, 50.0, 60.0, 60.0, .Contain, 1.0)
+    assert contain == (60.0, 30.0, 0.0, 15.0)
+    let cover = fit_rect(100.0, 50.0, 60.0, 60.0, .Cover, 1.0)
+    assert cover == (120.0, 60.0, -30.0, 0.0)
+    let fill = fit_rect(100.0, 50.0, 60.0, 60.0, .Fill, 1.0)
+    assert fill == (60.0, 60.0, 0.0, 0.0)
+    let native = fit_rect(100.0, 50.0, 60.0, 60.0, .None, 1.0)
+    assert native == (100.0, 50.0, -20.0, 5.0)
+    let down = fit_rect(100.0, 50.0, 60.0, 60.0, .ScaleDown, 1.0)
+    assert down == (60.0, 30.0, 0.0, 15.0)
+    let native_fits = fit_rect(20.0, 10.0, 60.0, 60.0, .ScaleDown, 1.0)
+    assert native_fits == (20.0, 10.0, 20.0, 25.0)
+    let retina_none = fit_rect(20.0, 10.0, 60.0, 60.0, .None, 2.0)
+    assert retina_none == (40.0, 20.0, 10.0, 20.0)
+    assert fit_rect(0.0, 10.0, 60.0, 60.0, .Contain, 1.0) == (0.0, 0.0, 0.0, 0.0)
 }
 
 test "rejects nil Objective-C handles" {

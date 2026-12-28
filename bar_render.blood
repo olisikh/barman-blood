@@ -1,5 +1,29 @@
 namespace barman_blood.bar_render
 
+priv struct LeafView {
+    handle: u64
+    width: f64
+    height: f64
+}
+
+priv struct ItemViews {
+    content: barman_blood.content_model.Content
+    leaves: Vec<LeafView>
+    metrics: Vec<barman_blood.content_layout.ContentMetrics>
+    box_width: f64
+    total_width: f64
+    margin_left: f64
+    margin_right: f64
+    margin_top: f64
+    margin_bottom: f64
+    padding_left: f64
+    padding_right: f64
+    padding_top: f64
+    padding_bottom: f64
+    border_width: f64
+    align: barman_blood.style_model.TextAlign
+}
+
 fn flatten_text(content: barman_blood.content_model.Content) -> str {
     match content {
         .Text { text, .. } => text.clone(),
@@ -29,61 +53,235 @@ fn find_item(items: [(str, barman_blood.content_model.Item)], id: str) -> Option
     .None
 }
 
-fn add_item_view(window: u64, content: barman_blood.content_model.Content, foreground: str) -> (u64, f64, f64) needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
-    match content.clone() {
-        .Icon { icon: .Structured(spec), .. } => {
-            match spec.kind {
-                .SfSymbol => {
-                    let view = barman_blood.appkit_bar.add_symbol(window, spec.value.clone(), foreground.clone(), 14.0, 0.0, 0.0)
-                    if view != 0 { return (view, 14.0, 14.0) }
-                },
-                _ => (),
+fn font_px(spec: Option<barman_blood.style_model.FontSpec>, default_size: f64) -> f64 {
+    match spec.clone() {
+        .Some(font) => match barman_blood.style_model.font_size(font) {
+            .Some(size) => size.to_f64(),
+            .None => default_size,
+        },
+        .None => default_size,
+    }
+}
+
+fn icon_font_spec(font: Option<barman_blood.style_model.FontSpec>, icon_font: Option<barman_blood.style_model.FontSpec>) -> Option<barman_blood.style_model.FontSpec> {
+    match icon_font.clone() {
+        .Some(spec) => .Some(spec),
+        .None => font.clone(),
+    }
+}
+
+fn icon_px(style: barman_blood.style_model.ResolvedStyle) -> f64 {
+    match style.icon_size {
+        .Some(size) => size.to_f64(),
+        .None => font_px(icon_font_spec(style.font.clone(), style.icon_font.clone()), 13.0),
+    }
+}
+
+fn resolve_item_style(move foreground: str, item: barman_blood.content_model.Item) -> barman_blood.style_model.ResolvedStyle {
+    let resolved = barman_blood.style_model.initial(foreground)
+    if item.foreground is .Some(value) { resolved.foreground = value.clone() }
+    if item.background is .Some(value) { resolved.background = .Some(value.clone()) }
+    if item.padding > 0 {
+        resolved.padding_left = item.padding
+        resolved.padding_right = item.padding
+        resolved.padding_top = item.padding
+        resolved.padding_bottom = item.padding
+    }
+    barman_blood.style_model.apply_style(mut resolved, item.style.clone())
+    if item.state is .Some(name) {
+        if item.states.lookup(name) is .Some(state_style) {
+            barman_blood.style_model.apply_style(mut resolved, state_style)
+        }
+    }
+    resolved
+}
+
+fn resolve_node_style_for(parent: barman_blood.style_model.ResolvedStyle, meta: barman_blood.content_model.NodeMeta) -> barman_blood.style_model.ResolvedStyle {
+    let fallback = parent.clone()
+    match barman_blood.style_model.resolve_node_style(move parent.clone(), meta.style, meta.states, meta.state, .None, []) {
+        .Ok(resolved) => resolved,
+        .Err(_) => barman_blood.style_model.inherited_resolved(move fallback),
+    }
+}
+
+fn add_glyph_leaf(window: u64, text: str, color: str, font_size: f64, mut views: Vec<LeafView>, mut metrics: Vec<barman_blood.content_layout.ContentMetrics>) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    if text.is_empty() {
+        views.push(LeafView { handle: 0, width: 0.0, height: 0.0 })
+        metrics.push(barman_blood.content_layout.ContentMetrics { width: 0.0, height: 0.0 })
+    } else {
+        let label = barman_blood.appkit_bar.add_label(window, text, color, font_size, 0.0, 0.0)?
+        barman_blood.appkit_bar.set_hidden(label, true)
+        let size = barman_blood.appkit_bar.label_size(label)
+        let width = size.width + 2.0
+        let height = size.height
+        views.push(LeafView { handle: label, width, height })
+        metrics.push(barman_blood.content_layout.ContentMetrics { width, height })
+    }
+}
+
+fn add_leaf(window: u64, content: barman_blood.content_model.Content, parent: barman_blood.style_model.ResolvedStyle, mut views: Vec<LeafView>, mut metrics: Vec<barman_blood.content_layout.ContentMetrics>) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    let meta = match content.clone() {
+        .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta,
+    }
+    let style = resolve_node_style_for(parent, meta)
+    match content {
+        .Row { children, .. } | .Column { children, .. } => {
+            for child in children {
+                add_leaf(window, child, style.clone(), mut views, mut metrics)?
             }
         },
-        .Image { source, width, height, template, .. } => {
+        .Text { text, .. } => {
+            let size = font_px(style.font.clone(), 13.0)
+            add_glyph_leaf(window, text, style.foreground.clone(), size, mut views, mut metrics)?
+        },
+        .Icon { icon, .. } => {
+            let icon_color = match style.icon_color.clone() {
+                .Some(value) => value,
+                .None => style.foreground.clone(),
+            }
+            let glyph_size = font_px(icon_font_spec(style.font.clone(), style.icon_font.clone()), 13.0)
+            match icon {
+                .Text(value) => {
+                    if value.is_empty() {
+                        views.push(LeafView { handle: 0, width: 0.0, height: 0.0 })
+                        metrics.push(barman_blood.content_layout.ContentMetrics { width: 0.0, height: 0.0 })
+                    } else {
+                        add_glyph_leaf(window, value, icon_color, glyph_size, mut views, mut metrics)?
+                    }
+                },
+                .Structured(spec) => match spec.kind {
+                    .Glyph => add_glyph_leaf(window, spec.value, icon_color, glyph_size, mut views, mut metrics)?,
+                    .SfSymbol => {
+                        let size = icon_px(style)
+                        let view = barman_blood.appkit_bar.add_symbol(window, spec.value.clone(), icon_color.clone(), size, 0.0, 0.0)
+                        let handle = if view != 0 {
+                            barman_blood.appkit_bar.set_hidden(view, true)
+                            view
+                        } else {
+                            let label = barman_blood.appkit_bar.add_label(window, spec.value, icon_color, glyph_size, 0.0, 0.0)?
+                            barman_blood.appkit_bar.set_hidden(label, true)
+                            label
+                        }
+                        views.push(LeafView { handle, width: size, height: size })
+                        metrics.push(barman_blood.content_layout.ContentMetrics { width: size, height: size })
+                    },
+                },
+            }
+        },
+        .Image { source, width, height, fit, template, .. } => {
             let w = width.to_f64()
             let h = height.to_f64()
-            let view = barman_blood.appkit_bar.add_image(window, source, w, h, foreground.clone(), template, 0.0, 0.0)
-            if view != 0 { return (view, w, h) }
+            let view = barman_blood.appkit_bar.add_image(window, source, w, h, fit, style.foreground, template, 0.0, 0.0)
+            if view != 0 { barman_blood.appkit_bar.set_hidden(view, true) }
+            views.push(LeafView { handle: view, width: w, height: h })
+            metrics.push(barman_blood.content_layout.ContentMetrics { width: w, height: h })
         },
-        _ => (),
     }
-    let text = flatten_text(content)
-    if text.is_empty() { return (0u64, 0.0, 0.0) }
-    let label = barman_blood.appkit_bar.add_label(window, text, foreground, 13.0, 0.0, 0.0)?
-    let size = barman_blood.appkit_bar.label_size(label)
-    (label, size.width, size.height)
+}
+
+fn build_item_views(window: u64, foreground: str, item: barman_blood.content_model.Item) -> ItemViews needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    let style = resolve_item_style(foreground.clone(), item.clone())
+    let views: Vec<LeafView> = []
+    let metrics: Vec<barman_blood.content_layout.ContentMetrics> = []
+    add_leaf(window, item.content.clone(), style.clone(), mut views, mut metrics)?
+    let content_size = barman_blood.content_layout.measure_content(item.content.clone(), metrics.view_of())
+    let border = match style.border.clone() {
+        .Some(value) => value.width.to_f64(),
+        .None => 0.0,
+    }
+    let natural = style.padding_left.to_f64() + style.padding_right.to_f64() + content_size.width + border * 2.0
+    let box_width = match style.width {
+        .Some(width) => width.to_f64(),
+        .None => natural,
+    }
+    let width = std.f64.max(box_width, 1.0)
+    let margin_left = style.margin_left.to_f64()
+    let margin_right = style.margin_right.to_f64()
+    let margin_top = style.margin_top.to_f64()
+    let margin_bottom = style.margin_bottom.to_f64()
+    ItemViews {
+        content: item.content.clone(),
+        leaves: views,
+        metrics,
+        box_width: width,
+        total_width: width + margin_left + margin_right,
+        margin_left,
+        margin_right,
+        margin_top,
+        margin_bottom,
+        padding_left: style.padding_left.to_f64(),
+        padding_right: style.padding_right.to_f64(),
+        padding_top: style.padding_top.to_f64(),
+        padding_bottom: style.padding_bottom.to_f64(),
+        border_width: border,
+        align: style.align,
+    }
 }
 
 fn fill_window(window: u64, screen_width: f64, report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, foreground: str) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
-    let group_widths: [f64; 3] = [0.0, 0.0, 0.0]
-    let group0: Vec<u64> = []
-    let group1: Vec<u64> = []
-    let group2: Vec<u64> = []
-    let label_sizes = std.BTreeMap.new<u64, (f64, f64)>()
+    let groups_views: Vec<Vec<ItemViews>> = []
+    let totals: [f64; 3] = [0.0, 0.0, 0.0]
     for g in 0..3 {
+        let list: Vec<ItemViews> = []
+        let total = 0.0
         if g < report.groups.len() {
-            for id in report.groups[g] {
+            let group = report.groups[g].clone()
+            for id in group {
                 let .Some(item) = find_item(report.items.view_of(), id) else { continue }
                 if !item.visible { continue }
-                let (label, width, height_px) = add_item_view(window, item.content.clone(), foreground.clone())?
-                if label == 0 { continue }
-                label_sizes.insert(label, (width, height_px))
-                if g == 0 { group0.push(label) } else if g == 1 { group1.push(label) } else { group2.push(label) }
-                group_widths[g] += width
+                let built = build_item_views(window, foreground.clone(), item)?
+                total += built.total_width
+                list.push(built)
             }
         }
+        totals[g] = total
+        groups_views.push(list)
     }
-    let bounds = barman_blood.geometry.group_bounds(screen_width, padding, group_widths)
+    let bounds = barman_blood.geometry.group_bounds(screen_width, padding, totals)
     for g in 0..3 {
-        let list = if g == 0 { group0.clone() } else if g == 1 { group1.clone() } else { group2.clone() }
-        let x = bounds[g].start
-        for label in list {
-            let .Some(pair) = label_sizes.get_view(label) else { continue }
-            let width = pair.0
-            let height_px = pair.1
-            let y = std.f64.max((height - height_px) / 2.0, 0.0)
-            barman_blood.appkit_bar.move_label(label, x, y)
+        let capacity = std.f64.max(bounds[g].end - bounds[g].start, 0.0)
+        let content_width = std.f64.min(totals[g], capacity)
+        let x = match g {
+            0 => bounds[g].start,
+            1 => bounds[g].start + (capacity - content_width) / 2.0,
+            _ => bounds[g].end - content_width,
+        }
+        let remaining = content_width
+        let count = groups_views[g].len()
+        for i in 0..count {
+            if remaining <= 0.0 { break }
+            let item_total = groups_views[g][i].total_width
+            let width = std.f64.min(item_total, remaining)
+            let margin_left = groups_views[g][i].margin_left
+            let margin_right = groups_views[g][i].margin_right
+            let margin_top = groups_views[g][i].margin_top
+            let margin_bottom = groups_views[g][i].margin_bottom
+            let box_x = x + margin_left
+            let box_width = std.f64.min(std.f64.max(width - margin_left - margin_right, 0.0), groups_views[g][i].box_width)
+            let border = groups_views[g][i].border_width
+            let box_height = std.f64.max(height - margin_top - margin_bottom, 0.0)
+            let inner_width = std.f64.max(box_width - groups_views[g][i].padding_left - groups_views[g][i].padding_right - border * 2.0, 0.0)
+            let inner_height = std.f64.max(box_height - groups_views[g][i].padding_top - groups_views[g][i].padding_bottom - border * 2.0, 0.0)
+            let content_left = border + groups_views[g][i].padding_left
+            let content_top = border + groups_views[g][i].padding_top
+            let content = groups_views[g][i].content.clone()
+            let metrics = groups_views[g][i].metrics.clone()
+            let align = groups_views[g][i].align
+            let placements = barman_blood.content_layout.layout_content(content, metrics.view_of(), inner_width, inner_height, align)
+            for placement in placements {
+                let index = placement.leaf
+                if index < groups_views[g][i].leaves.len() {
+                    let handle = groups_views[g][i].leaves[index].handle
+                    if handle != 0 {
+                        let abs_x = box_x + content_left + placement.x
+                        let abs_top = margin_top + content_top + placement.top
+                        let y = height - abs_top - placement.height
+                        barman_blood.appkit_bar.set_frame(handle, abs_x, y, placement.width, placement.height)
+                        barman_blood.appkit_bar.set_hidden(handle, false)
+                    }
+                }
+            }
+            remaining -= width
             x += width
         }
     }
@@ -121,4 +319,14 @@ test "flattens nested text and skips images" {
         ] },
     ] }
     assert flatten_text(content) == "one two"
+}
+
+test "icon size follows icon size and font fallbacks" {
+    let style = barman_blood.style_model.initial("#ffffff")
+    assert icon_px(style) == 13.0
+    style.icon_size = .Some(20)
+    assert icon_px(style) == 20.0
+    let font_style = barman_blood.style_model.initial("#ffffff")
+    font_style.font = .Some(.Detailed(barman_blood.style_model.FontDetails { family: .None, name: .None, size: .Some(18), weight: .None }))
+    assert icon_px(font_style) == 18.0
 }
