@@ -72,7 +72,7 @@ fn plugin_settings(value: toml.Value, id: str) -> Option<toml.Value> {
 /// Load local packages and validate layout membership. Git sources,
 /// plugin init execution, user item overrides and detailed package error text
 /// remain explicit gaps.
-pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
     let specs = parse_specs(value.clone())?
     let effective = barman_blood.package_spec.effective_packages(specs.clone())
     let layout_items: Vec<barman_blood.LayoutItem> = []
@@ -126,7 +126,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
 }
 
 test "loads a local plugin and counts visible layout items" {
-    provide { std.sys.Host, std.Unsafe } {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } {
         provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
             let temp = std.r#test.TempDir.with_prefix("barman-local-inspection")?
             defer std.r#test.TempDir.close_quiet(move temp)

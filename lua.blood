@@ -25,6 +25,7 @@ extern service Lua54 {
     fn to_number(state: std.ffi.Ptr<u8>, index: i32, is_number: Option<std.ffi.Ptr<u8>>) -> f64 = "lua_tonumberx"
     fn is_integer(state: std.ffi.Ptr<u8>, index: i32) -> i32 = "lua_isinteger"
     fn to_pointer(state: std.ffi.Ptr<u8>, index: i32) -> Option<std.ffi.Ptr<u8>> = "lua_topointer"
+    fn copy(state: std.ffi.Ptr<u8>, from: i32, to: i32) = "lua_copy"
 }
 
 pub extern service LuaTrampolines {
@@ -36,6 +37,8 @@ pub extern service LuaTrampolines {
     fn lookup() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
     @c_symbol("barman_lua_reserve_trampoline")
     fn reserve() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
+    @c_symbol("barman_lua_ref_trampoline")
+    fn ref_top() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
 }
 
 @c_fn("barman_lua_openlibs_trampoline")
@@ -65,6 +68,14 @@ pub fn reserve_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54 } {
     let requested = Lua54.to_integer(state, 1, .None).to_i32()
     let reserved = Lua54.check_stack(state, requested + 4)
     Lua54.push_integer(state, reserved.to_i64())
+    1
+}
+
+@c_fn("barman_lua_ref_trampoline")
+pub fn ref_top_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54 } {
+    let .Some(state) = ctx else { return 0 }
+    let reference = Lua54.reference(state, -1001000)
+    Lua54.push_integer(state, reference.to_i64())
     1
 }
 
@@ -253,6 +264,95 @@ pub fn lua_plugin_read_field(mut plugin: LuaPlugin, name: str) -> Option<LuaValu
     .Some(value)
 }
 
+/// Invoke the plugin's exported `init` function with config and context tables
+/// supplied as Lua table literals. Returns Lua's call status (0 on success or
+/// when init is absent). All Lua stack operations stay inside protected calls.
+pub fn lua_plugin_init(mut plugin: LuaPlugin, config_literal: str, context_literal: str) -> Result<i32, LuaError> needs { Lua54, LuaTrampolines, std.Unsafe } {
+    let handle = plugin.state.handle
+    let chunk = "return ${config_literal}, ${context_literal}"
+    let bytes = std.bytes.of_str(chunk)
+    let loaded = Lua54.load_buffer(handle, bytes.view_of(), c"=barman-init-args", .None)
+    if loaded != 0 { return .Err(.LoadFailed { status: loaded }) }
+    let args_status = Lua54.protected_call(handle, 0, 2, 0, 0, .None)
+    if args_status != 0 { Lua54.set_top(handle, 0); return .Err(.InitFailed { status: args_status }) }
+    Lua54.push_cclosure(handle, LuaTrampolines.ref_top(), 0)
+    Lua54.push_value(handle, -2)
+    let context_ref_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
+    if context_ref_status != 0 { Lua54.set_top(handle, 0); return .Err(.InitFailed { status: context_ref_status }) }
+    let context_ref = Lua54.to_integer(handle, -1, .None).to_i32()
+    Lua54.set_top(handle, 1)
+    Lua54.push_cclosure(handle, LuaTrampolines.ref_top(), 0)
+    Lua54.push_value(handle, -2)
+    let config_ref_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
+    if config_ref_status != 0 { Lua54.set_top(handle, 0); return .Err(.InitFailed { status: config_ref_status }) }
+    let config_ref = Lua54.to_integer(handle, -1, .None).to_i32()
+    Lua54.set_top(handle, 0)
+    let key = std.bytes.of_str("init")
+    Lua54.push_cclosure(handle, LuaTrampolines.lookup(), 0)
+    Lua54.raw_get_integer(handle, -1001000, plugin.table_ref.to_i64())
+    Lua54.push_integer(handle, key.len().to_i64())
+    for byte in key.view_of() { Lua54.push_integer(handle, byte.to_i64()) }
+    let lookup_status = Lua54.protected_call(handle, key.len().to_i32() + 2, 1, 0, 0, .None)
+    if lookup_status != 0 { Lua54.set_top(handle, 0); return .Ok(lookup_status) }
+    if Lua54.value_type(handle, -1) != 6 { Lua54.set_top(handle, 0); return .Ok(0) }
+    Lua54.raw_get_integer(handle, -1001000, config_ref.to_i64())
+    Lua54.raw_get_integer(handle, -1001000, context_ref.to_i64())
+    let status = Lua54.protected_call(handle, 2, 0, 0, 0, .None)
+    Lua54.set_top(handle, 0)
+    .Ok(status)
+}
+
+/// Call a raw callback selected by a nested key path (for example
+/// `[handlers, item_id, kind]` or `[on_event]`) with one Lua literal argument.
+/// Returns None when the callback is absent, or the decoded return value.
+pub fn lua_plugin_call_event(mut plugin: LuaPlugin, keys: [str], arg_literal: str) -> Result<Option<LuaValue>, LuaError> needs { Lua54, LuaTrampolines, std.Unsafe } {
+    if keys.is_empty() { return .Err(.MalformedSnapshot) }
+    let handle = plugin.state.handle
+    // Create the argument table and retain it in the registry.
+    let arg_source = "return ${arg_literal}"
+    let arg_bytes = std.bytes.of_str(arg_source)
+    let loaded = Lua54.load_buffer(handle, arg_bytes.view_of(), c"=barman-event-arg", .None)
+    if loaded != 0 { Lua54.set_top(handle, 0); return .Err(.LoadFailed { status: loaded }) }
+    let arg_status = Lua54.protected_call(handle, 0, 1, 0, 0, .None)
+    if arg_status != 0 { Lua54.set_top(handle, 0); return .Err(.InitFailed { status: arg_status }) }
+    Lua54.push_cclosure(handle, LuaTrampolines.ref_top(), 0)
+    Lua54.push_value(handle, -2)
+    let ref_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
+    if ref_status != 0 { Lua54.set_top(handle, 0); return .Err(.InitFailed { status: ref_status }) }
+    let arg_ref = Lua54.to_integer(handle, -1, .None).to_i32()
+    Lua54.set_top(handle, 0)
+    // Walk keys from the retained exported table, raw and protected.
+    let first = std.bytes.of_str(keys[0])
+    Lua54.push_cclosure(handle, LuaTrampolines.lookup(), 0)
+    Lua54.raw_get_integer(handle, -1001000, plugin.table_ref.to_i64())
+    Lua54.push_integer(handle, first.len().to_i64())
+    for byte in first.view_of() { Lua54.push_integer(handle, byte.to_i64()) }
+    let first_status = Lua54.protected_call(handle, first.len().to_i32() + 2, 1, 0, 0, .None)
+    if first_status != 0 { Lua54.set_top(handle, 0); return .Err(.ReadFailed { status: first_status }) }
+    for index in 1..keys.len() {
+        let key = std.bytes.of_str(keys[index])
+        Lua54.push_cclosure(handle, LuaTrampolines.lookup(), 0)
+        Lua54.push_value(handle, -2)
+        Lua54.push_integer(handle, key.len().to_i64())
+        for byte in key.view_of() { Lua54.push_integer(handle, byte.to_i64()) }
+        let status = Lua54.protected_call(handle, key.len().to_i32() + 2, 1, 0, 0, .None)
+        if status != 0 { Lua54.set_top(handle, 0); return .Err(.ReadFailed { status: status }) }
+        Lua54.copy(handle, -1, -2)
+        Lua54.set_top(handle, 1)
+    }
+    if Lua54.value_type(handle, -1) != 6 { Lua54.set_top(handle, 0); return .Ok(.None) }
+    Lua54.raw_get_integer(handle, -1001000, arg_ref.to_i64())
+    let call_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
+    if call_status != 0 { Lua54.set_top(handle, 0); return .Err(.InitFailed { status: call_status }) }
+    if Lua54.value_type(handle, -1) == 0 { Lua54.set_top(handle, 0); return .Ok(.None) }
+    let budget: u64 = 0
+    let value = decode_value(handle, -1, 0, mut budget, mut Vec.new<u64>()) catch {
+        e => { Lua54.set_top(handle, 0); return .Err(e) },
+    }
+    Lua54.set_top(handle, 0)
+    .Ok(.Some(value))
+}
+
 /// Test a callback without invoking a plugin-provided metatable.
 pub fn lua_plugin_has_callback(mut plugin: LuaPlugin, name: str) -> bool needs { Lua54, LuaTrampolines } {
     let handle = plugin.state.handle
@@ -350,6 +450,36 @@ test "raw snapshot cycles and malformed utf8 fail and later reads recover" {
         let .Some(value) = lua_plugin_read_field(mut plugin, "good")? else { assert false; return }
         let .Table { entries } = value else { assert false; return }
         assert entries.len() == 1
+    }
+}
+
+test "init receives config and context tables and mutates exported state" {
+    provide { Lua54, LuaTrampolines, std.Unsafe } {
+        let plugin = lua_load_plugin("local e={items={}}; e.init=function(config,ctx) e.items[1]={id=ctx.plugin_id, text=config.greeting} end; return e")?
+        defer lua_plugin_close(move plugin)
+        let status = lua_plugin_init(mut plugin, "{greeting='hi'}", "{plugin_id='clock', cache_dir='/tmp'}") catch { _ => { assert false; return } }
+        assert status == 0
+        let .Some(items) = lua_plugin_read_field(mut plugin, "items") catch { _ => { assert false; return } } else { assert false; return }
+        let .Table { entries } = items else { assert false; return }
+        assert entries.len() == 1
+        let .Integer { value: _ } = entries[0].key else { assert false; return }
+        let .Table { entries: fields } = entries[0].value else { assert false; return }
+        assert fields.len() == 2
+    }
+}
+
+test "nested callback receives literal argument and returns decoded updates" {
+    provide { Lua54, LuaTrampolines, std.Unsafe } {
+        let plugin = lua_load_plugin("return {handlers={time={click=function(ev) return {{id='time', text='clicked:'..ev.kind}} end}}, on_event=function(ev) return nil end}")?
+        defer lua_plugin_close(move plugin)
+        let arg = "{kind='click'}"
+        let result = lua_plugin_call_event(mut plugin, ["handlers", "time", "click"], arg) catch { _ => { assert false; return } }
+        let .Some(.Table { entries }) = result else { assert false; return }
+        assert entries.len() == 1
+        let none = lua_plugin_call_event(mut plugin, ["handlers", "time", "missing"], arg) catch { _ => { assert false; return } }
+        assert none.is_none()
+        let nil_result = lua_plugin_call_event(mut plugin, ["on_event"], arg) catch { _ => { assert false; return } }
+        assert nil_result.is_none()
     }
 }
 

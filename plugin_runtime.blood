@@ -50,16 +50,85 @@ fn validate_handlers(mut plugin: barman_blood.LuaPlugin, items: [barman_blood.co
     .Ok(())
 }
 
+fn lua_quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20 { out.push_str("\\") ; out.push_hex(b.to_u64(), 3, .Lower) }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+fn lua_literal(value: toml.Value) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    write_lua_literal(mut out, value)?
+    .Ok(out.into_str_lossy())
+}
+
+fn write_lua_literal(mut out: std.bytes.Bytes, value: toml.Value) -> Result<(), str> {
+    match value {
+        .Str { v } => { out.push_str(lua_quote(v)); .Ok(()) },
+        .Int { v } => { out.push_str("${v}"); .Ok(()) },
+        .Float { v } => {
+            if v.is_nan() || v.is_infinite() { return .Err("non-finite plugin setting") }
+            out.push_str("${v}")
+            .Ok(())
+        },
+        .Bool { v } => { out.push_str(if v { "true" } else { "false" }); .Ok(()) },
+        .DateTime { raw, .. } => { out.push_str(lua_quote(raw)); .Ok(()) },
+        .Array { items } => {
+            out.push_byte('{')
+            for i in 0..items.len() {
+                write_lua_literal(mut out, items[i].clone())?
+                if i + 1 < items.len() { out.push_byte(',') }
+            }
+            out.push_byte('}')
+            .Ok(())
+        },
+        .Table { entries } => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                out.push_byte('[')
+                out.push_str(lua_quote(entries[i].key))
+                out.push_str("]=")
+                write_lua_literal(mut out, entries[i].value.clone())?
+                if i + 1 < entries.len() { out.push_byte(',') }
+            }
+            out.push_byte('}')
+            .Ok(())
+        },
+    }
+}
+
+fn cache_root() -> Result<str, str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if xdg.starts_with("/") { return .Ok(std.path.join(xdg, "barman")) }
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .Err("plugin cache directory: HOME is not set") }
+    .Ok(std.path.join(home, ".cache/barman"))
+}
+
 /// Load and validate a plugin's exported item declarations and callback shape.
-/// Caller supplies merged settings; init is not invoked until runtime callbacks
-/// are implemented.
-pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Fs, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
     let (resolved, manifest) = match barman_blood.plugin_manifest.load(package_dir) {
         .Ok(value) => value,
         .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
     }
     let merged = barman_blood.plugin_manifest.merge_settings(manifest.defaults.clone(), settings.clone())
-    let _ = merged
+    let config_literal = lua_literal(merged)?
+    let root = cache_root()?
+    let _ = barman_blood.launchd_install.ensure_owned_directory(root.clone())?
+    let cache_dir = std.path.join(root, manifest.id.clone())
+    let _ = barman_blood.launchd_install.ensure_owned_directory(cache_dir.clone())?
+    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=function() return 0.0 end}"
     let entry = std.path.join(resolved.clone(), manifest.entrypoint.clone())
     let source = std.sys.Fs.read_text(entry) catch { _ => return .Err("cannot read plugin entrypoint for `${manifest.id}`") }
     let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
@@ -67,6 +136,11 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
     check_callback_field(mut plugin, "init")?
     check_callback_field(mut plugin, "on_event")?
     check_callback_field(mut plugin, "shutdown")?
+    let init_status = match barman_blood.lua_plugin_init(mut plugin, config_literal, context_literal) {
+        .Ok(status) => status,
+        .Err(_) => return .Err("plugin `${manifest.id}` failed to initialize"),
+    }
+    if init_status != 0 { return .Err("plugin `${manifest.id}` failed to initialize") }
     let raw_items = try { barman_blood.lua_plugin_read_field(mut plugin, "items")? } catch { _ => return .Err("plugin `${manifest.id}` items are invalid") }
     let raw_items = match raw_items {
         .Some(value) => value,
@@ -78,8 +152,27 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
     .Ok(PluginDeclaration { id: manifest.id, version: manifest.version, items })
 }
 
+test "init receives merged settings and context and mutates items" {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } {
+        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+            let temp = std.r#test.TempDir.with_prefix("barman-plugin-init")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n[defaults]\nformat='base'\n")?
+            std.sys.write_text("${temp.path()}/init.lua", "local e={items={}}; e.init=function(config,ctx) local out,ok=ctx.run('printf hi'); assert(ok and out=='hi'); local f=assert(io.open(ctx.cache_dir..'/context.txt','w')); f:write(ctx.plugin_id..':'..config.format); f:close(); e.items[1]={id='time',content={type='text',text=config.format}} end; return e")?
+            let settings = try { toml.parse("format='%H'")? } catch { _ => { assert false; return } }
+            match load_declaration(temp.path(), .Some(settings)) {
+                .Ok(decl) => {
+                    assert decl.items.len() == 1
+                    match decl.items[0].content { .Text { text, .. } => assert text == "%H", _ => assert false }
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
 test "loads a plugin declaration with items and validates handlers" {
-    provide { std.sys.Host, std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.Unsafe } {
         provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
         let temp = std.r#test.TempDir.with_prefix("barman-plugin-runtime")?
         defer std.r#test.TempDir.close_quiet(move temp)
