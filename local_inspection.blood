@@ -102,52 +102,74 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
             }
         }
     }
+    let item_errors: Vec<str> = []
     if value.get("items") is .Some(raw_items) {
         let .Table(item_entries) = raw_items else { return .Err("items must be a TOML table") }
         for entry in item_entries {
             let key = entry.key.clone()
             let matching = all_items.get_view(key)
-            if matching.is_none() { return .Err("item configuration `${key}` does not match a configured item") }
+            if matching.is_none() { item_errors.push("item configuration `${key}` does not match a configured item"); continue }
             let config = match barman_blood.content_model.parse_item(entry.value.clone()) {
                 .Ok(value) => value,
-                .Err(message) => return .Err("item `${key}`: ${message}"),
+                .Err(message) => { item_errors.push("item `${key}`: ${message}"); continue },
             }
-            let .Some(item) = matching else { return .Err("item configuration `${key}` does not match a configured item") }
+            let .Some(item) = matching else { continue }
             let node_ids = barman_blood.content_model.content_node_ids(item.content.clone())
             for node_id in config.nodes.keys_view() {
-                if !node_ids.contains(node_id) { return .Err("item `${key}` node `${node_id}` does not match a content node") }
+                if !node_ids.contains(node_id) { item_errors.push("item `${key}` node `${node_id}` does not match a content node") }
             }
             if config.popup is .Some(popup_config) {
                 match item.popup {
                     .Some(popup) => {
                         let popup_ids = barman_blood.content_model.content_node_ids(popup.content.clone())
                         for node_id in popup_config.nodes.keys_view() {
-                            if !popup_ids.contains(node_id) { return .Err("item `${key}` popup node `${node_id}` does not match a popup content node") }
+                            if !popup_ids.contains(node_id) { item_errors.push("item `${key}` popup node `${node_id}` does not match a popup content node") }
                         }
                     },
-                    .None => return .Err("item `${key}` popup configuration does not match a configured popup"),
+                    .None => item_errors.push("item `${key}` popup configuration does not match a configured popup"),
                 }
             }
         }
     }
     let layout_value = match value.get("layout") { .Some(v) => v, .None => toml.Value.Table { entries: [] } }
-    let layout = barman_blood.Layout {
-        left: config_strings(layout_value.clone(), "left")?,
-        center: config_strings(layout_value.clone(), "center")?,
-        right: config_strings(layout_value, "right")?,
+    let sections = [config_strings(layout_value.clone(), "left")?, config_strings(layout_value.clone(), "center")?, config_strings(layout_value, "right")?]
+    let seen_ids = std.BTreeMap.new<str, bool>()
+    let layout_errors: Vec<str> = []
+    let groups_vec: Vec<Vec<str>> = []
+    for section in sections {
+        let resolved: Vec<str> = []
+        for id in section {
+            if !item_visible.contains(id.clone()) {
+                layout_errors.push("layout references unknown item `${id}`")
+                continue
+            }
+            if seen_ids.contains(id.clone()) {
+                layout_errors.push("layout contains duplicate item `${id}`")
+                continue
+            }
+            seen_ids.insert(id.clone(), true)
+            resolved.push(id.clone())
+        }
+        groups_vec.push(resolved)
     }
-    let groups = try { barman_blood.validate_layout_groups(layout, move layout_items)? } catch {
-        barman_blood.LayoutError.UnknownItem(id) => return .Err("layout references unknown item `${id}`"),
-        barman_blood.LayoutError.DuplicateItem(id) => return .Err("layout contains duplicate item `${id}`"),
+    if !layout_errors.is_empty() || !item_errors.is_empty() {
+        let combined = ""
+        for error in layout_errors {
+            if !combined.is_empty() { combined.push("; ") }
+            combined.push(error)
+        }
+        for error in item_errors {
+            if !combined.is_empty() { combined.push("; ") }
+            combined.push(error)
+        }
+        return .Err(combined)
     }
     let visible: u64 = 0
-    for group in groups {
+    for group in groups_vec {
         for id in group {
             if item_visible.get_view(id) is .Some(flag) && flag { visible += 1 }
         }
     }
-    let groups_vec: Vec<Vec<str>> = []
-    for group in groups { groups_vec.push(group.clone()) }
     .Ok(Inspection { packages, visible_items: visible, plugin_ids, items, groups: groups_vec })
 }
 
