@@ -4,6 +4,8 @@ pub struct Inspection {
     pub packages: u64
     pub visible_items: u64
     pub plugin_ids: Vec<str>
+    pub items: Vec<(str, barman_blood.content_model.Item)>
+    pub groups: Vec<Vec<str>>
 }
 
 fn config_strings(value: toml.Value, name: str) -> Result<Vec<str>, str> {
@@ -80,6 +82,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
     let all_items = std.BTreeMap.new<str, barman_blood.content_model.Item>()
     let seen_packages = std.BTreeMap.new<str, bool>()
     let plugin_ids: Vec<str> = []
+    let items: Vec<(str, barman_blood.content_model.Item)> = []
     let packages: u64 = 0
     for package in effective {
         let resolved = resolve_package_source(config_path, package.source.clone())?
@@ -97,6 +100,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
             let qualified = "${declaration.id}.${item.id}"
             layout_items.push(barman_blood.LayoutItem { plugin: declaration.id.clone(), id: item.id.clone(), visible: item.visible })
             item_visible.insert(qualified.clone(), item.visible)
+            items.push((qualified.clone(), item.clone()))
             all_items.insert(qualified, item.clone())
         }
     }
@@ -152,7 +156,9 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
             if item_visible.get_view(id) is .Some(flag) && flag { visible += 1 }
         }
     }
-    .Ok(Inspection { packages, visible_items: visible, plugin_ids })
+    let groups_vec: Vec<Vec<str>> = []
+    for group in groups { groups_vec.push(group.clone()) }
+    .Ok(Inspection { packages, visible_items: visible, plugin_ids, items, groups: groups_vec })
 }
 
 test "loads a local plugin and counts visible layout items" {

@@ -1,0 +1,84 @@
+namespace barman_blood.bar_render
+
+fn flatten_text(content: barman_blood.content_model.Content) -> str {
+    match content {
+        .Text { text, .. } => text.clone(),
+        .Icon { icon, .. } => match icon {
+            .Text(value) => value.clone(),
+            .Structured(spec) => spec.value.clone(),
+        },
+        .Row { children, .. } | .Column { children, .. } => {
+            let out = ""
+            for child in children {
+                let piece = flatten_text(child)
+                if !piece.is_empty() {
+                    if !out.is_empty() { out.push(" ") }
+                    out.push(piece)
+                }
+            }
+            out
+        },
+        .Image { .. } => "",
+    }
+}
+
+fn find_item(items: [(str, barman_blood.content_model.Item)], id: str) -> Option<barman_blood.content_model.Item> {
+    for (qualified, item) in items {
+        if qualified == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+/// Create the AppKit panel and place text content for visible layout items.
+/// Returns the window handle; images, icons as symbols, popup menus, and live
+/// redraw are not rendered yet.
+pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, background: str, foreground: str) -> u64 needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    let window = barman_blood.appkit_bar.open_with(height, background.clone(), foreground.clone())?
+    let frame = barman_blood.appkit_bar.window_frame(window)
+    let screen_width = frame.size.width
+    let group_widths: [f64; 3] = [0.0, 0.0, 0.0]
+    let group0: Vec<u64> = []
+    let group1: Vec<u64> = []
+    let group2: Vec<u64> = []
+    let label_sizes = std.BTreeMap.new<u64, (f64, f64)>()
+    for g in 0..3 {
+        if g < report.groups.len() {
+            for id in report.groups[g] {
+                let .Some(item) = find_item(report.items.view_of(), id) else { continue }
+                if !item.visible { continue }
+                let text = flatten_text(item.content)
+                if text.is_empty() { continue }
+                let label = barman_blood.appkit_bar.add_label(window, text, foreground.clone(), 13.0, 0.0, 0.0)?
+                let size = barman_blood.appkit_bar.label_size(label)
+                label_sizes.insert(label, (size.width, size.height))
+                if g == 0 { group0.push(label) } else if g == 1 { group1.push(label) } else { group2.push(label) }
+                group_widths[g] += size.width
+            }
+        }
+    }
+    let bounds = barman_blood.geometry.group_bounds(screen_width, padding, group_widths)
+    for g in 0..3 {
+        let list = if g == 0 { group0.clone() } else if g == 1 { group1.clone() } else { group2.clone() }
+        let x = bounds[g].start
+        for label in list {
+            let .Some(pair) = label_sizes.get_view(label) else { continue }
+            let width = pair.0
+            let height_px = pair.1
+            let y = std.f64.max((height - height_px) / 2.0, 0.0)
+            barman_blood.appkit_bar.move_label(label, x, y)
+            x += width
+        }
+    }
+    window
+}
+
+test "flattens nested text and skips images" {
+    let meta = barman_blood.content_model.empty_meta()
+    let content = barman_blood.content_model.Content.Row { meta: meta, gap: .None, align: .None, children: [
+        barman_blood.content_model.Content.Text { meta: barman_blood.content_model.empty_meta(), text: "one" },
+        barman_blood.content_model.Content.Column { meta: barman_blood.content_model.empty_meta(), gap: .None, align: .None, children: [
+            barman_blood.content_model.Content.Text { meta: barman_blood.content_model.empty_meta(), text: "two" },
+        ] },
+    ] }
+    assert flatten_text(content) == "one two"
+}

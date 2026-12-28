@@ -83,11 +83,13 @@ pub fn main() -> u8 {
             }
         } else if args.len() >= 2 && args[0] == "server" && args[1] == "run" {
             let options = args.slice(2, args.len())
-            provide { std.sys.SystemProcess, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.daemon_runtime.RuntimeSys, std.Unsafe } {
-                provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
-                    match barman_blood.host_run.run(options.view_of()) {
-                        .Ok(_) => CommandResult { message: "", exit_code: 0 },
-                        .Err(message) => error(message),
+            provide { std.Unsafe } {
+                provide { std.sys.SystemProcess, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+                        match barman_blood.host_run.run(options.view_of()) {
+                            .Ok(_) => CommandResult { message: "", exit_code: 0 },
+                            .Err(message) => error(message),
+                        }
                     }
                 }
             }

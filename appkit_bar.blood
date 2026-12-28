@@ -43,6 +43,12 @@ extern service ObjC {
     fn send_close(receiver: u64, selector: u64) = "objc_msgSend"
     // AppKit's BOOL is a one-byte signed integer on macOS.
     fn send_bool(receiver: u64, selector: u64, value: i8) = "objc_msgSend"
+    fn send_alloc_view(receiver: u64, selector: u64, move frame: Rect) -> u64 = "objc_msgSend"
+    fn send_void_rect(receiver: u64, selector: u64, move frame: Rect) = "objc_msgSend"
+    fn send_void_point(receiver: u64, selector: u64, move point: Point) = "objc_msgSend"
+    fn send_cstr_id(receiver: u64, selector: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
+    fn send_f64_id(receiver: u64, selector: u64, value: f64) -> u64 = "objc_msgSend"
+    fn send_color(receiver: u64, selector: u64, red: f64, green: f64, blue: f64, alpha: f64) -> u64 = "objc_msgSend"
     fn main_thread() -> i32 = "pthread_main_np"
 }
 
@@ -83,6 +89,104 @@ priv fn require_handle(handle: u64, error: AppKitError) fails { AppKitError } {
     if handle == 0 {
         fail error
     }
+}
+
+/// Parse #RRGGBB or #RRGGBBAA into AppKit sRGB components.
+pub fn rgba(hex: str) -> (f64, f64, f64, f64) {
+    if !hex.starts_with("#") || (hex.len() != 7 && hex.len() != 9) { return (0.0, 0.0, 0.0, 1.0) }
+    let value: u64 = 0
+    for i in 1..hex.len() {
+        let b = std.text.byte(hex, i)
+        let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return (0.0, 0.0, 0.0, 1.0) }
+        value = value * 16 + digit.to_u64()
+    }
+    if hex.len() == 7 {
+        (((value >> 16) & 255).to_f64() / 255.0, ((value >> 8) & 255).to_f64() / 255.0, (value & 255).to_f64() / 255.0, 1.0)
+    } else {
+        (((value >> 24) & 255).to_f64() / 255.0, ((value >> 16) & 255).to_f64() / 255.0, ((value >> 8) & 255).to_f64() / 255.0, (value & 255).to_f64() / 255.0)
+    }
+}
+
+fn ns_color(hex: str) -> u64 needs { ObjC } {
+    let (r, g, b, a) = rgba(hex)
+    let color_class = ObjC.get_class(c"NSColor")
+    ObjC.send_color(color_class, ObjC.selector(c"colorWithSRGBRed:green:blue:alpha:"), r, g, b, a)
+}
+
+/// Opens the bar panel with the configured height and colors.
+pub fn open_with(height: f64, background: str, foreground: str) -> u64 needs { ObjC, std.Unsafe } fails { AppKitError } {
+    let _ = foreground
+    require_main_thread(ObjC.main_thread() != 0)?
+    let screen_class = ObjC.get_class(c"NSScreen")
+    require_handle(screen_class, .MissingScreen)?
+    let screen = ObjC.send_id(screen_class, ObjC.selector(c"mainScreen"))
+    require_handle(screen, .MissingScreen)?
+    let screen_frame = send_rect_abi(screen, ObjC.selector(c"frame"))
+    let visible_frame = send_rect_abi(screen, ObjC.selector(c"visibleFrame"))
+    let app_class = ObjC.get_class(c"NSApplication")
+    require_handle(app_class, .MissingApplication)?
+    let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
+    require_handle(app, .MissingApplication)?
+    ObjC.send_void_i64(app, ObjC.selector(c"setActivationPolicy:"), 1)
+    let presentation = ObjC.send_unsigned(app, ObjC.selector(c"presentationOptions"))
+    let frame = top_frame(screen_frame, height, menu_inset(screen_frame, visible_frame, presentation))
+    let panel_class = ObjC.get_class(c"NSPanel")
+    require_handle(panel_class, .MissingPanelClass)?
+    let allocated = ObjC.send_id(panel_class, ObjC.selector(c"alloc"))
+    require_handle(allocated, .AllocationFailed)?
+    let window = ObjC.send_alloc_window(allocated, ObjC.selector(c"initWithContentRect:styleMask:backing:defer:"), move frame, 128, 2, false)
+    require_handle(window, .InitializationFailed)?
+    ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 3)
+    ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
+    ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
+    ObjC.send_bool(window, ObjC.selector(c"setOpaque:"), 1)
+    ObjC.send_bool(window, ObjC.selector(c"setHasShadow:"), 0)
+    ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless"))
+    window
+}
+
+/// Add one text label to the panel content view and return its view handle.
+pub fn add_label(window: u64, text: str, foreground: str, font_size: f64, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } fails { AppKitError } {
+    require_main_thread(ObjC.main_thread() != 0)?
+    let ns_string_class = ObjC.get_class(c"NSString")
+    let c_text = std.ffi.CStr.from_str(text) catch { _ => fail .InitializationFailed }
+    let ns_text = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c_text)
+    let field_class = ObjC.get_class(c"NSTextField")
+    let allocated = ObjC.send_id(field_class, ObjC.selector(c"alloc"))
+    require_handle(allocated, .AllocationFailed)?
+    let initial = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 10.0, height: font_size + 4.0 } }
+    let label = ObjC.send_alloc_view(allocated, ObjC.selector(c"initWithFrame:"), move initial)
+    require_handle(label, .InitializationFailed)?
+    ObjC.send_void_id(label, ObjC.selector(c"setStringValue:"), ns_text)
+    ObjC.send_bool(label, ObjC.selector(c"setBezeled:"), 0)
+    ObjC.send_bool(label, ObjC.selector(c"setDrawsBackground:"), 0)
+    ObjC.send_bool(label, ObjC.selector(c"setEditable:"), 0)
+    ObjC.send_bool(label, ObjC.selector(c"setSelectable:"), 0)
+    ObjC.send_void_id(label, ObjC.selector(c"setTextColor:"), ns_color(foreground))
+    let font_class = ObjC.get_class(c"NSFont")
+    let font = ObjC.send_f64_id(font_class, ObjC.selector(c"systemFontOfSize:"), font_size)
+    ObjC.send_void_id(label, ObjC.selector(c"setFont:"), font)
+    ObjC.send_close(label, ObjC.selector(c"sizeToFit"))
+    let sized = send_rect_abi(label, ObjC.selector(c"frame"))
+    let placed = Rect { origin: Point { x, y }, size: sized.size }
+    ObjC.send_void_rect(label, ObjC.selector(c"setFrame:"), move placed)
+    let content = ObjC.send_id(window, ObjC.selector(c"contentView"))
+    ObjC.send_void_id(content, ObjC.selector(c"addSubview:"), label)
+    label
+}
+
+pub fn window_frame(window: u64) -> Rect needs { ObjC, std.Unsafe } {
+    send_rect_abi(window, ObjC.selector(c"frame"))
+}
+
+pub fn label_size(label: u64) -> Size needs { ObjC, std.Unsafe } {
+    send_rect_abi(label, ObjC.selector(c"frame")).size
+}
+
+pub fn move_label(label: u64, x: f64, y: f64) needs { ObjC, std.Unsafe } {
+    let sized = send_rect_abi(label, ObjC.selector(c"frame"))
+    let placed = Rect { origin: Point { x, y }, size: sized.size }
+    ObjC.send_void_rect(label, ObjC.selector(c"setFrame:"), move placed)
 }
 
 /// Opens the minimal borderless bar panel. Call only on the AppKit main thread.
