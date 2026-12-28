@@ -1,0 +1,65 @@
+namespace barman_blood.config_layout
+
+fn layout_entries(value: toml.Value, name: str) -> Result<Vec<str>, str> {
+    let .Table(entries) = value else { return .Err("layout must be a TOML table") }
+    for entry in entries.clone() {
+        if entry.key == name {
+            let .Array { items } = entry.value else { return .Err("layout.${name} must be an array") }
+            let out: Vec<str> = []
+            for item in items {
+                let .Str { v } = item else { return .Err("layout.${name} entries must be strings") }
+                out.push(v.clone())
+            }
+            return .Ok(out)
+        }
+    }
+    .Ok([])
+}
+
+/// Read-only layout inspection from the layered configuration.
+pub fn show(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+    let raw = barman_blood.config_argument(args)?
+    let snapshot = barman_blood.config_snapshot.snapshot_layered(raw)?
+    let user = match snapshot.user { .Some(text) => text, .None => "" }
+    let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
+    barman_blood.core_config.validate_value(layered.value.clone())?
+    let left = match layered.value.get("layout") {
+        .Some(value) => layout_entries(value.clone(), "left")?,
+        .None => [],
+    }
+    let center = match layered.value.get("layout") {
+        .Some(value) => layout_entries(value.clone(), "center")?,
+        .None => [],
+    }
+    let right = match layered.value.get("layout") {
+        .Some(value) => layout_entries(value.clone(), "right")?,
+        .None => [],
+    }
+    let out = ""
+    for (name, items) in [("left", left), ("center", center), ("right", right)] {
+        out.push("${name}:\n")
+        if items.is_empty() {
+            out.push("  (empty)\n")
+        } else {
+            for item in items { out.push("  ${item}\n") }
+        }
+    }
+    .Ok(out)
+}
+
+test "layout show renders sections and defaults" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-layout")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = "${temp.path()}/config.toml"
+        let defaults = "${temp.path()}/default.toml"
+        std.sys.write_text(defaults, "[layout]\nleft = [\"a\"]\n")?
+        std.sys.write_text(config, "[layout]\ncenter = [\"b\"]\nright = [\"c\", \"d\"]\n")?
+        provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            match show(["--config", config]) {
+                .Ok(text) => assert text == "left:\n  a\ncenter:\n  b\nright:\n  c\n  d\n",
+                .Err(_) => assert false,
+            }
+        }
+    }
+}

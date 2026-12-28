@@ -91,3 +91,7 @@ check server reload --unknown
 check server plugins --unknown
 check server reload --plist
 check server plugins --config
+check config layout show --config "$work/dir/config.toml"
+check config layout show --config "$work/missing"
+check config layout show --config
+check config layout show --unknown
