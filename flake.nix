@@ -141,6 +141,7 @@ PLIST
           ${bloodToolchain}/blood --frozen build barman_blood.main --target x86_64-apple-darwin -o "$out/bin/barman"
           mkdir -p "$out/lib"
           cp ${luaX86}/lib/liblua.dylib "$out/lib/liblua.dylib"
+          install_name_tool -add_rpath "$out/lib" "$out/bin/barman"
           ln -s barman "$out/bin/barman-blood"
           app="$out/Applications/Barman.app"
           mkdir -p "$app/Contents/MacOS"
@@ -165,7 +166,6 @@ PLIST
 </dict>
 </plist>
 PLIST
-          install_name_tool -add_rpath "$out/lib" "$app/Contents/MacOS/barman"
           runHook postBuild
         '';
         postFixup = ''

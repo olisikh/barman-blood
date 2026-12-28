@@ -1,6 +1,6 @@
 # Barman Blood
 
-This repository is the **initial bootstrap** for a planned rewrite of Barman in the Blood language. It is not feature-complete and does not currently provide the existing Barman status-bar behavior, plugins, media controls, launchd integration, or NixOS/nix-darwin module.
+This repository is the **initial bootstrap** for a planned rewrite of Barman in the Blood language. It is not feature-complete and does not currently provide the existing Barman status-bar behavior, plugins, media controls, launchd host lifecycle, or complete Nix integration.
 
 ## Current scope
 
@@ -15,7 +15,7 @@ nix build .#packages.aarch64-darwin.default
 nix build .#packages.x86_64-darwin.default
 ```
 
-The Intel derivation has `aarch64-darwin` as its build platform, so an Intel-only Nix machine cannot build it directly. Configure an `aarch64-darwin` remote builder for the `x86_64-darwin` package output; the derivation uses the pinned nixpkgs Apple SDK for framework linkage. The x86 binary is not run by its build derivation; validate it under Rosetta 2 or on an Intel Mac. Both builds stage the locked TOML source offline. AppKit is linked by Blood's existing `package.blood` macOS FFI configuration.
+The Intel derivation has `aarch64-darwin` as its build platform, so an Intel-only Nix machine cannot build it directly. Configure an `aarch64-darwin` remote builder for the `x86_64-darwin` package output; the derivation uses the pinned nixpkgs Apple SDK for framework linkage. The x86 binary is not run by its build derivation; validate it under Rosetta 2 or on an Intel Mac. Both builds stage the locked TOML source offline. AppKit is linked by Blood's existing `package.blood` macOS FFI configuration. The outputs include `Applications/Barman.app` with the reference bundle identifier and designated requirement; `darwinModules.default` / `darwinModules.barman` expose the nix-darwin service module.
 
 For development, enter the Nix shell to use the pinned Blood compiler and Lua 5.4 library. The shell copies the Nix-provided library into the ignored `lib/` directory for Blood's FFI linker:
 
