@@ -33,6 +33,7 @@ extern service ObjC {
     fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn send_id(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
     fn send_size(receiver: u64, selector: u64) -> Size = "objc_msgSend"
+    fn send_point(receiver: u64, selector: u64) -> Point = "objc_msgSend"
     fn send_rect(receiver: u64, selector: u64) -> Rect = "objc_msgSend"
     fn lookup_symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     @indirect fn invoke_rect(fp: u64, receiver: u64, selector: u64) -> Rect
@@ -358,6 +359,93 @@ pub fn set_frame(view: u64, x: f64, y: f64, width: f64, height: f64) needs { Obj
         let frame = Rect { origin: Point { x, y }, size: Size { width, height } }
         ObjC.send_void_rect(view, ObjC.selector(c"setFrame:"), move frame)
     }
+}
+
+/// Native AppKit event fields needed for interaction handling.
+pub struct NativeEvent {
+    pub handle: u64
+    pub kind: i64
+    pub window: u64
+    pub x: f64
+    pub y: f64
+    pub modifiers: u64
+}
+
+/// Dequeue one pending AppKit event without blocking. Caller must forward it
+/// with `send_event` after handling. Returns None outside AppKit main thread.
+pub fn next_event() -> Option<NativeEvent> needs { ObjC, std.Unsafe } {
+    if ObjC.main_thread() == 0 { return .None }
+    let app_class = ObjC.get_class(c"NSApplication")
+    if app_class == 0 { return .None }
+    let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
+    if app == 0 { return .None }
+    let date_class = ObjC.get_class(c"NSDate")
+    let date = ObjC.send_id(date_class, ObjC.selector(c"distantPast"))
+    let mode_symbol = ObjC.lookup_symbol(std.u64.MAX - 1, c"NSDefaultRunLoopMode")
+    let mode = if mode_symbol != 0 { std.ffi.Ptr<u64>.from_raw(mode_symbol).read() } else { 0u64 }
+    let event = ObjC.send_next_event(app, ObjC.selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), std.u64.MAX, date, mode, 1)
+    if event == 0 { return .None }
+    let kind = ObjC.send_unsigned(event, ObjC.selector(c"type")).to_i64()
+    let window = ObjC.send_id(event, ObjC.selector(c"window"))
+    let location = ObjC.send_point(event, ObjC.selector(c"locationInWindow"))
+    let modifiers = ObjC.send_unsigned(event, ObjC.selector(c"modifierFlags"))
+    .Some(NativeEvent { handle: event, kind, window, x: location.x, y: location.y, modifiers })
+}
+
+pub fn send_event(handle: u64) needs { ObjC } {
+    if handle == 0 { return }
+    let app_class = ObjC.get_class(c"NSApplication")
+    if app_class == 0 { return }
+    let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
+    if app != 0 { ObjC.send_void_id(app, ObjC.selector(c"sendEvent:"), handle) }
+}
+
+pub fn mouse_location() -> Point needs { ObjC, std.Unsafe } {
+    let event_class = ObjC.get_class(c"NSEvent")
+    if event_class == 0 { return Point { x: 0.0, y: 0.0 } }
+    ObjC.send_point(event_class, ObjC.selector(c"mouseLocation"))
+}
+
+pub fn pressed_mouse_buttons() -> u64 needs { ObjC } {
+    let event_class = ObjC.get_class(c"NSEvent")
+    if event_class == 0 { return 0 }
+    ObjC.send_unsigned(event_class, ObjC.selector(c"pressedMouseButtons"))
+}
+
+pub fn remove_view(view: u64) needs { ObjC } {
+    if view != 0 { ObjC.send_close(view, ObjC.selector(c"removeFromSuperview")) }
+}
+
+pub fn set_label_text(view: u64, text: str, foreground: str) needs { ObjC, std.mem.Arena, std.Unsafe } {
+    if view == 0 { return }
+    let ns_string_class = ObjC.get_class(c"NSString")
+    let c_text = std.ffi.CStr.from_str(text) catch { _ => return }
+    let ns_text = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c_text)
+    ObjC.send_void_id(view, ObjC.selector(c"setStringValue:"), ns_text)
+    ObjC.send_void_id(view, ObjC.selector(c"setTextColor:"), ns_color(foreground))
+}
+
+/// Open a borderless popup panel at an arbitrary screen frame.
+pub fn open_popup(frame: Rect, background: str) -> u64 needs { ObjC, std.Unsafe } fails { AppKitError } {
+    require_main_thread(ObjC.main_thread() != 0)?
+    let app_class = ObjC.get_class(c"NSApplication")
+    require_handle(app_class, .MissingApplication)?
+    let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
+    require_handle(app, .MissingApplication)?
+    ObjC.send_void_i64(app, ObjC.selector(c"setActivationPolicy:"), 1)
+    let panel_class = ObjC.get_class(c"NSPanel")
+    require_handle(panel_class, .MissingPanelClass)?
+    let allocated = ObjC.send_id(panel_class, ObjC.selector(c"alloc"))
+    require_handle(allocated, .AllocationFailed)?
+    let window = ObjC.send_alloc_window(allocated, ObjC.selector(c"initWithContentRect:styleMask:backing:defer:"), move frame, 128, 2, false)
+    require_handle(window, .InitializationFailed)?
+    ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 4)
+    ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
+    ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
+    ObjC.send_bool(window, ObjC.selector(c"setOpaque:"), 1)
+    ObjC.send_bool(window, ObjC.selector(c"setHasShadow:"), 1)
+    ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless"))
+    window
 }
 
 /// Drain pending AppKit events without blocking. Call only on the main thread.

@@ -114,6 +114,91 @@ pub fn serve_at_with_appkit(socket_path: str, snapshot: Snapshot) -> Result<bool
     }
 }
 
+@derive(Copy)
+pub enum ServeStep {
+    Idle,
+    Served,
+    Reload,
+    Quit,
+}
+
+/// Linear-owned listening host used by an interactive main loop.
+pub linear struct HostServer {
+    listener: std.os.Fd
+    slot: barman_blood.HostSlot
+    watcher: std.sys.SignalWatcher
+    snapshot: Snapshot
+    socket_path: str
+}
+
+fn release_slot_quiet(move slot: barman_blood.HostSlot) needs { std.os.Libc } {
+    let _ = barman_blood.release(move slot) catch { e => { let _ = e } }
+}
+
+pub fn start_host(socket_path: str, snapshot: Snapshot) -> Result<HostServer, str> needs { std.os.Libc, RuntimeSys, std.sys.Signals } {
+    let dir = std.path.parent(socket_path) catch { NotFound { .. } => return .Err("socket path has no parent") }
+    let acquired = barman_blood.try_acquire_at(dir) catch { e => return .Err("cannot acquire host slot: ${e}") }
+    let .Some(slot) = acquired else { return .Err("Barman host is already running") }
+    match prepare_socket(socket_path) {
+        .Err(e) => { release_slot_quiet(move slot); return .Err(e) },
+        .Ok(_) => (),
+    }
+    let listener = std.os.unix_listen(socket_path, 16) catch {
+        e => { release_slot_quiet(move slot); return .Err("cannot listen on host socket: ${e}") },
+    }
+    std.os.fchmod(std.os.Fd.borrow(listener).raw_fd(), 0o600) catch {
+        e => {
+            if e.code != 22 {
+                std.os.close_quiet(move listener)
+                std.os.unlink_quiet(socket_path)
+                release_slot_quiet(move slot)
+                return .Err("cannot secure host socket: ${e}")
+            }
+        },
+    }
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        _ => {
+            std.os.close_quiet(move listener)
+            std.os.unlink_quiet(socket_path)
+            release_slot_quiet(move slot)
+            return .Err("cannot watch host shutdown signals")
+        },
+    }
+    .Ok(HostServer { listener, slot, watcher, snapshot: snapshot.clone(), socket_path: socket_path.clone() })
+}
+
+/// Advance the host server by one bounded poll and at most one client request.
+pub fn poll_host(mut server: HostServer, timeout_ms: i32) -> Result<ServeStep, str> needs { std.os.Libc, RuntimeSys, std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(server.watcher) catch { _ => return .Err("sample host signals failed") }
+    if signal is .Some(_) { return .Ok(.Quit) }
+    let batch = std.os.poll_batch_fd(std.os.Fd.borrow(server.listener), POLLIN)
+    let ready = RuntimeSys.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms) catch {
+        std.os.Errno { code } if code == 4 => return .Ok(.Idle)
+        e => return .Err("host socket poll failed: ${e}")
+    }
+    if ready == 0 { return .Ok(.Idle) }
+    let client = std.os.unix_accept(server.listener) catch {
+        std.os.Errno { code } if code == 4 => return .Ok(.Idle)
+        e => return .Err("host socket accept failed: ${e}")
+    }
+    let result = serve_client_mode(std.os.Fd.borrow(client).raw_fd(), server.snapshot.clone(), true)
+    std.os.close_quiet(move client)
+    match result {
+        .Ok(.Quit) => .Ok(.Quit),
+        .Ok(.Reload) => .Ok(.Reload),
+        .Ok(_) => .Ok(.Served),
+        .Err(_) => .Ok(.Idle),
+    }
+}
+
+pub fn close_host(move server: HostServer) needs { std.os.Libc, std.sys.Signals } {
+    let HostServer { listener, slot, watcher, snapshot: _, socket_path } = move server
+    std.sys.SignalWatcher.close(move watcher) catch { _ => () }
+    std.os.close_quiet(move listener)
+    std.os.unlink_quiet(socket_path)
+    release_slot_quiet(move slot)
+}
+
 /// Process exactly one request from an already accepted stream. It never waits
 /// for another client; malformed requests receive a protocol error response.
 pub fn serve_client(fd: i32, snapshot: Snapshot) -> Result<ServeResult, str> needs { std.os.Libc, RuntimeSys } {
