@@ -218,7 +218,13 @@ test "init receives merged settings and context and mutates items" {
 pub linear struct Runtime {
     pub id: str
     pub items: Vec<barman_blood.content_model.Item>
+    pub animation_interval_ms: Option<u64>
     priv plugin: barman_blood.LuaPlugin
+}
+
+pub struct AnimationSlot {
+    pub interval_ms: u64
+    pub next_ms: u64
 }
 
 /// Serializable event passed to plugin callbacks. `item` may be qualified by
@@ -323,7 +329,11 @@ pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Ru
         barman_blood.lua_plugin_close(move plugin)
         return .Err("plugin `${manifest.id}` has invalid declaration: ${e}")
     }
-    .Ok(Runtime { id: manifest.id, items, plugin })
+    let animation_interval_ms: Option<u64> = match barman_blood.plugin_manifest.animation_interval_ms(manifest.clone()) {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+    .Ok(Runtime { id: manifest.id, items, animation_interval_ms, plugin })
 }
 
 pub fn load_plugin_set(entries: [(str, Option<toml.Value>)]) -> Result<PluginSet, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
@@ -462,13 +472,59 @@ pub fn dispatch_event(move set: PluginSet, event: EventSpec) -> (PluginSet, Vec<
     (PluginSet { runtimes: remaining, failed }, updates, errors)
 }
 
+pub fn dispatch_animation(move set: PluginSet, now_ms: u64, move schedule: std.BTreeMap<str, AnimationSlot>) -> (PluginSet, std.BTreeMap<str, AnimationSlot>, Vec<(str, barman_blood.content_model.ItemUpdate)>, Vec<str>) needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+    let PluginSet { runtimes, failed } = move set
+    let remaining = Vec.new_linear<Runtime>()
+    let updates: Vec<(str, barman_blood.content_model.ItemUpdate)> = []
+    let errors: Vec<str> = []
+    loop {
+        let popped = runtimes.pop_linear() catch { std.NotFound { .. } => break }
+        let runtime = popped
+        let due = match runtime.animation_interval_ms {
+            .None => false,
+            .Some(interval) => {
+                let fire = false
+                match schedule.get_view(runtime.id.clone()) {
+                    .Some(slot) if slot.interval_ms == interval => {
+                        if now_ms >= slot.next_ms {
+                            schedule.insert(runtime.id.clone(), AnimationSlot { interval_ms: interval, next_ms: now_ms + interval })
+                            fire = true
+                        }
+                    },
+                    _ => {
+                        schedule.insert(runtime.id.clone(), AnimationSlot { interval_ms: interval, next_ms: now_ms + interval })
+                    },
+                }
+                fire
+            },
+        }
+        if !due {
+            remaining.push_linear(move runtime)
+        } else {
+            let event = EventSpec { kind: "animation".clone(), item: .None, target: .None, button: .None, modifiers: [], action: .None }
+            match runtime_event_updates(mut runtime, "animation".clone(), .None, event_literal(event)) {
+                .Ok(list) => {
+                    for update in list { updates.push((runtime.id.clone(), update.clone())) }
+                    remaining.push_linear(move runtime)
+                },
+                .Err(error) => {
+                    errors.push(error)
+                    runtime_close(move runtime)
+                },
+            }
+        }
+    }
+    runtimes.drain_with(|move runtime| { runtime_close(move runtime) })
+    (PluginSet { runtimes: remaining, failed }, schedule, updates, errors)
+}
+
 pub fn close_plugin_set(move set: PluginSet) needs { barman_blood.Lua54 } {
     let PluginSet { runtimes, failed: _ } = move set
     runtimes.drain_with(|move runtime| { runtime_close(move runtime) })
 }
 
 pub fn runtime_close(move runtime: Runtime) needs { barman_blood.Lua54 } {
-    let Runtime { id: _, items: _, plugin } = move runtime
+    let Runtime { id: _, items: _, animation_interval_ms: _, plugin } = move runtime
     barman_blood.lua_plugin_close(move plugin)
 }
 
@@ -483,6 +539,35 @@ test "event literal encodes optional fields and modifiers" {
     })
     assert text == "{type=\"click\",item=\"p.time\",target=\"clock\",button=1,modifiers={\"shift\",\"ctrl\"},action=\"open\"}"
     assert event_literal(EventSpec { kind: "tick".clone(), item: .None, target: .None, button: .None, modifiers: [], action: .None }) == "{type=\"tick\"}"
+}
+
+test "animation dispatch honors each plugin interval" {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } {
+        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+            let temp = std.r#test.TempDir.with_prefix("barman-plugin-animation")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            std.sys.Fs.create_dir("${temp.path()}/one")?
+            std.sys.Fs.create_dir("${temp.path()}/two")?
+            std.sys.write_text("${temp.path()}/one/plugin.toml", "id='one'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=50\n")?
+            std.sys.write_text("${temp.path()}/one/init.lua", "return {items={{id='x',content={type='text',text='x'}}}, on_event=function(e) if e.type=='animation' then return {{id='x',content={type='text',text='a'}}} end end}")?
+            std.sys.write_text("${temp.path()}/two/plugin.toml", "id='two'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=1000\n")?
+            std.sys.write_text("${temp.path()}/two/init.lua", "return {items={{id='x',content={type='text',text='x'}}}, on_event=function(e) if e.type=='animation' then return {{id='x',content={type='text',text='b'}}} end end}")?
+            let entries: Vec<(str, Option<toml.Value>)> = [("${temp.path()}/one", .None), ("${temp.path()}/two", .None)]
+            let set = match load_plugin_set(entries) { .Ok(value) => value, .Err(_) => { assert false; return } }
+            let schedule = std.BTreeMap.new<str, AnimationSlot>()
+            let (set, schedule, updates, errors) = dispatch_animation(move set, 0, move schedule)
+            assert errors.is_empty()
+            assert updates.is_empty()
+            let (set, schedule, updates, errors) = dispatch_animation(move set, 60, move schedule)
+            assert errors.is_empty()
+            assert updates.len() == 1
+            assert updates[0].0 == "one"
+            let (set, schedule, updates, errors) = dispatch_animation(move set, 1000, move schedule)
+            assert errors.is_empty()
+            assert updates.len() == 2
+            close_plugin_set(move set)
+        }
+    }
 }
 
 test "plugin set routes item events and preserves runtime for follow-up" {

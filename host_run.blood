@@ -16,9 +16,8 @@ struct Session {
     pid: u32
     config_path: str
     bar: barman_blood.bar_config.BarConfig
-    animation_interval: Option<u64>
+    animation_schedule: std.BTreeMap<str, barman_blood.plugin_runtime.AnimationSlot>
     next_tick: u64
-    next_animation: u64
     popup_dirty: bool
     popup_inside: bool
     hover_popup_deadline: Option<u64>
@@ -110,33 +109,6 @@ fn initial_diagnostics(report: barman_blood.local_inspection.Inspection, set: ba
     out
 }
 
-fn animation_interval_for(package_reports: [barman_blood.local_inspection.PackageInfo], ids: [str]) -> Option<u64> needs { std.sys.Fs } {
-    let smallest: Option<u64> = .None
-    for report in package_reports {
-        if report.id is .Some(id) {
-            if report.error is .None && contains_str(ids, id) {
-                match barman_blood.plugin_manifest.load(report.path.clone()) {
-                    .Ok((_, manifest)) => {
-                        match barman_blood.plugin_manifest.animation_interval_ms(manifest) {
-                            .Ok(.Some(ms)) => {
-                                let interval = ms * 1_000_000
-                                if smallest is .Some(current) {
-                                    if interval < current { smallest = .Some(interval) }
-                                } else {
-                                    smallest = .Some(interval)
-                                }
-                            },
-                            _ => (),
-                        }
-                    },
-                    .Err(_) => (),
-                }
-            }
-        }
-    }
-    smallest
-}
-
 fn modifier_names(flags: u64) -> Vec<str> {
     let out: Vec<str> = []
     if (flags & 131072) != 0 { out.push("shift".clone()) }
@@ -204,14 +176,11 @@ fn refresh_changed(mut session: Session, changed: [str]) -> Result<(), str> need
     .Ok(())
 }
 
-fn dispatch_spec(mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet, event: barman_blood.plugin_runtime.EventSpec) -> (barman_blood.plugin_runtime.PluginSet, Result<(), str>) needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.sys.Stdio } {
-    let before_ids = runtime_ids(plugins)
-    let (next_set, updates, errors) = barman_blood.plugin_runtime.dispatch_event(move plugins, event)
-    let after_ids = runtime_ids(next_set)
+fn apply_plugin_outcome(mut session: Session, before_ids: [str], after_ids: [str], move updates: Vec<(str, barman_blood.content_model.ItemUpdate)>, errors: Vec<str>) -> Result<(), str> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, std.sys.Stdio } {
     let changed: Vec<str> = []
     let outcome: Result<(), str> = .Ok(())
     for failed_id in before_ids {
-        if !contains_str(after_ids.view_of(), failed_id) {
+        if !contains_str(after_ids, failed_id) {
             let prefix = "${failed_id}."
             let remaining = Vec.new<(str, barman_blood.content_model.Item)>()
             for (qualified, item) in session.items.view_of() {
@@ -229,7 +198,7 @@ fn dispatch_spec(mut session: Session, move plugins: barman_blood.plugin_runtime
         std.sys.Stdio.eprintln("barman: ${error}")
         session.snapshot_dirty = true
     }
-    for (plugin_id, update) in updates {
+    for (plugin_id, update) in move updates {
         let qualified = "${plugin_id}.${update.id}"
         if find_item_index(session.items.view_of(), qualified.clone()) is .Some(index) {
             let current = session.items[index].1.clone()
@@ -257,7 +226,25 @@ fn dispatch_spec(mut session: Session, move plugins: barman_blood.plugin_runtime
             if contains_str(changed.view_of(), open.item) { session.state.menu = .None }
         }
     }
-    (next_set, outcome)
+    outcome
+}
+
+fn dispatch_spec(mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet, event: barman_blood.plugin_runtime.EventSpec) -> (barman_blood.plugin_runtime.PluginSet, Result<(), str>) needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.sys.Stdio } {
+    let before_ids = runtime_ids(plugins)
+    let (next_set, updates, errors) = barman_blood.plugin_runtime.dispatch_event(move plugins, event)
+    let after_ids = runtime_ids(next_set)
+    let result = apply_plugin_outcome(mut session, before_ids.view_of(), after_ids.view_of(), move updates, errors)
+    (next_set, result)
+}
+
+fn dispatch_animation(mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet) -> (barman_blood.plugin_runtime.PluginSet, Result<(), str>) needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.sys.Stdio, std.sys.Clock } {
+    let before_ids = runtime_ids(plugins)
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let (next_set, next_schedule, updates, errors) = barman_blood.plugin_runtime.dispatch_animation(move plugins, now_ms, move session.animation_schedule)
+    session.animation_schedule = next_schedule
+    let after_ids = runtime_ids(next_set)
+    let result = apply_plugin_outcome(mut session, before_ids.view_of(), after_ids.view_of(), move updates, errors)
+    (next_set, result)
 }
 
 fn handle_input(mut session: Session, move plugins: barman_blood.plugin_runtime.PluginSet, input: barman_blood.bar_interaction.Input) -> (barman_blood.plugin_runtime.PluginSet, Result<(), str>) needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.sys.Stdio } {
@@ -567,17 +554,11 @@ fn run_loop(mut server: barman_blood.daemon_runtime.HostServer, mut session: Ses
                 .Err(message) => { outcome = .Err(message.clone()); break },
             }
         }
-        if session.animation_interval is .Some(interval) {
-            if now >= session.next_animation {
-                session.next_animation = now + interval
-                let event = barman_blood.plugin_runtime.EventSpec { kind: "animation".clone(), item: .None, target: .None, action: .None, button: .None, modifiers: Vec.new<str>() }
-                let (next, handled) = dispatch_spec(mut session, move current, event)
-                current = next
-                match handled {
-                    .Ok(_) => (),
-                    .Err(message) => { outcome = .Err(message.clone()); break },
-                }
-            }
+        let (next, handled) = dispatch_animation(mut session, move current)
+        current = next
+        match handled {
+            .Ok(_) => (),
+            .Err(message) => { outcome = .Err(message.clone()); break },
         }
         match sync_popup(mut session) {
             .Ok(_) => (),
@@ -612,9 +593,8 @@ fn close_session(move session: Session) needs { barman_blood.appkit_bar.ObjC } {
         pid: _,
         config_path: _,
         bar: _,
-        animation_interval: _,
+        animation_schedule: _,
         next_tick: _,
-        next_animation: _,
         popup_dirty: _,
         popup_inside: _,
         hover_popup_deadline: _,
@@ -657,7 +637,6 @@ fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.
             return .Err("cannot render bar panels")
         },
     }
-    let ids = runtime_ids(plugin_set)
     let diagnostics = initial_diagnostics(report.clone(), plugin_set)
     let status_plugins = plugin_status_list(report.package_reports.view_of(), plugin_set)
     let pid = std.sys.Process.pid()
@@ -677,8 +656,7 @@ fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.
         },
     }
     let now = std.sys.Clock.now()
-    let animation_interval = animation_interval_for(report.package_reports.view_of(), ids.view_of())
-    let next_animation = match animation_interval { .Some(interval) => now + interval, .None => 0 }
+    let animation_schedule = std.BTreeMap.new<str, barman_blood.plugin_runtime.AnimationSlot>()
     let session = Session {
         items: report.items.clone(),
         panels,
@@ -690,9 +668,8 @@ fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.
         pid,
         config_path: config_path.clone(),
         bar,
-        animation_interval,
+        animation_schedule,
         next_tick: now + TICK_NS,
-        next_animation,
         popup_dirty: false,
         popup_inside: false,
         hover_popup_deadline: .None,
