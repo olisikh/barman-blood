@@ -1,0 +1,101 @@
+namespace barman_blood.plugin_runtime
+
+/// Validated plugin declaration (items and callback shape), with its Lua state
+/// closed. This proves declaration loading but does not yet call init/events.
+pub struct PluginDeclaration {
+    pub id: str
+    pub version: str
+    pub items: Vec<barman_blood.content_model.Item>
+}
+
+fn check_callback_field(mut plugin: barman_blood.LuaPlugin, name: str) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+    let value = try { barman_blood.lua_plugin_read_field(mut plugin, name)? } catch { _ => return .Err("cannot read `${name}`") }
+    match value {
+        .None => (),
+        .Some(.Nil) => (),
+        .Some(.Function) => (),
+        .Some(_) => return .Err("`${name}` must be a function"),
+    }
+    .Ok(())
+}
+
+fn validate_handlers(mut plugin: barman_blood.LuaPlugin, items: [barman_blood.content_model.Item]) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+    let handlers = try { barman_blood.lua_plugin_read_field(mut plugin, "handlers")? } catch { _ => return .Err("cannot read `handlers`") }
+    let handlers = match handlers {
+        .None => return .Ok(()),
+        .Some(.Nil) => return .Ok(()),
+        .Some(value) => value,
+    }
+    let .Table { entries } = handlers else { return .Err("`handlers` must be a table") }
+    for entry in entries {
+        let item_id = match entry.key {
+            .String { value } => value.clone(),
+            _ => return .Err("handler item keys must be strings"),
+        }
+        let declared = false
+        for item in items { if item.id == item_id { declared = true } }
+        if !declared { return .Err("handlers reference undeclared item `${item_id}`") }
+        let .Table { entries: callbacks } = entry.value else { return .Err("item handlers must be a table") }
+        for callback in callbacks {
+            match callback.key {
+                .String { .. } => (),
+                _ => return .Err("handler event keys must be strings"),
+            }
+            match callback.value {
+                .Function => (),
+                _ => return .Err("handler `${item_id}.event` must be a function"),
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Load and validate a plugin's exported item declarations and callback shape.
+/// Caller supplies merged settings; init is not invoked until runtime callbacks
+/// are implemented.
+pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Fs, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+    let (resolved, manifest) = match barman_blood.plugin_manifest.load(package_dir) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
+    }
+    let merged = barman_blood.plugin_manifest.merge_settings(manifest.defaults.clone(), settings.clone())
+    let _ = merged
+    let entry = std.path.join(resolved.clone(), manifest.entrypoint.clone())
+    let source = std.sys.Fs.read_text(entry) catch { _ => return .Err("cannot read plugin entrypoint for `${manifest.id}`") }
+    let plugin = try { barman_blood.lua_load_plugin(source)? } catch { _ => return .Err("plugin `${manifest.id}` failed to load") }
+    defer barman_blood.lua_plugin_close(move plugin)
+    check_callback_field(mut plugin, "init")?
+    check_callback_field(mut plugin, "on_event")?
+    check_callback_field(mut plugin, "shutdown")?
+    let raw_items = try { barman_blood.lua_plugin_read_field(mut plugin, "items")? } catch { _ => return .Err("plugin `${manifest.id}` items are invalid") }
+    let raw_items = match raw_items {
+        .Some(value) => value,
+        .None => return .Err("plugin `${manifest.id}` did not export items"),
+    }
+    let converted = barman_blood.to_toml(move raw_items)?
+    let items = barman_blood.content_model.parse_item_declarations(converted)?
+    validate_handlers(mut plugin, items.view_of())?
+    .Ok(PluginDeclaration { id: manifest.id, version: manifest.version, items })
+}
+
+test "loads a plugin declaration with items and validates handlers" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+        let temp = std.r#test.TempDir.with_prefix("barman-plugin-runtime")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?
+        std.sys.write_text("${temp.path()}/init.lua", "local item = {id='time', content={type='text', text='12:00'}, menu={{id='open', title='Open'}}}\nreturn {items={item}, handlers={time={click=function() end}}}")?
+        match load_declaration(temp.path(), .None) {
+            .Ok(decl) => {
+                assert decl.id == "clock"
+                assert decl.items.len() == 1
+                assert decl.items[0].id == "time"
+                assert decl.items[0].menu.len() == 1
+            },
+            .Err(_) => assert false,
+        }
+        std.sys.write_text("${temp.path()}/init.lua", "return {items={{id='x', content={type='row', children={}}}}, handlers={missing={click=function() end}}}")?
+        assert load_declaration(temp.path(), .None).is_err()
+        }
+    }
+}

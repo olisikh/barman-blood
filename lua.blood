@@ -27,7 +27,7 @@ extern service Lua54 {
     fn to_pointer(state: std.ffi.Ptr<u8>, index: i32) -> Option<std.ffi.Ptr<u8>> = "lua_topointer"
 }
 
-priv extern service LuaTrampolines {
+pub extern service LuaTrampolines {
     @c_symbol("barman_lua_openlibs_trampoline")
     fn openlibs() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> i32>;
     @c_symbol("barman_lua_reference_trampoline")
