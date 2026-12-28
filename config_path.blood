@@ -1,7 +1,6 @@
 namespace barman_blood
 
-// Resolve the CLI's explicit configuration path without reading its contents.
-pub fn config_path(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs } {
+pub fn config_argument(args: [str]) -> Result<str, str> needs { std.sys.Env } {
     let path: Option<str> = .None
     let index: u64 = 0
     while index < args.len() {
@@ -9,22 +8,30 @@ pub fn config_path(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs
         if arg == "--config" || arg == "-c" {
             index += 1
             if index >= args.len() {
-                return error("--config requires a path")
+                return .Err("--config requires a path")
             }
             path = .Some(args[index].clone())
         } else {
-            return error("unknown argument `$arg`")
+            return .Err("unknown argument `$arg`")
         }
         index += 1
     }
-    let raw = match path {
-        .Some(value) => value,
+    match path {
+        .Some(value) => .Ok(value),
         .None => {
             let .Some(home) = std.sys.Env.var("HOME") else {
-                return error("HOME is not set; pass --config PATH")
+                return .Err("HOME is not set; pass --config PATH")
             }
-            std.path.join(home, ".config/barman/config.toml")
+            .Ok(std.path.join(home, ".config/barman/config.toml"))
         },
+    }
+}
+
+// Resolve the CLI's explicit configuration path without reading its contents.
+pub fn config_path(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs } {
+    let raw = match config_argument(args) {
+        .Ok(value) => value,
+        .Err(message) => return error(message),
     }
     let exists = std.sys.Fs.exists(raw) ?? false
     if exists {
@@ -36,6 +43,19 @@ pub fn config_path(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs
         }
     }
     CommandResult { message: "$raw\n", exit_code: 0 }
+}
+
+/// Show the stored configuration. A pending publication journal is rejected
+/// until transaction recovery has been ported.
+pub fn config_show(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+    let raw = match config_argument(args) {
+        .Ok(value) => value,
+        .Err(message) => return error(message),
+    }
+    match barman_blood.config_snapshot.show(raw) {
+        .Ok(text) => CommandResult { message: text, exit_code: 0 },
+        .Err(message) => error(message),
+    }
 }
 
 test "config path accepts overrides and reports invalid options" {

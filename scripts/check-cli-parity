@@ -11,6 +11,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/dir"
 printf 'value = 1\n' > "$work/dir/config.toml"
+printf 'value = 1' > "$work/no-newline.toml"
+: > "$work/empty.toml"
 ln -s "$work/dir/config.toml" "$work/link"
 ln -s "$work/missing" "$work/dangling"
 
@@ -53,3 +55,13 @@ check config path -c "$work/missing"
 check config path --config
 check config path --unknown
 check config path --config first -c "$work/dir/config.toml"
+check config show --config "$work/missing"
+check config show --config "$work/empty.toml"
+check config show --config "$work/no-newline.toml"
+check config show --config "$work/dir/config.toml"
+check config show --config "$work/link"
+check config show --config "$work/dangling"
+check config show --config "$work/dir"
+check config show --config
+check config show --unknown
+check config show --config first -c "$work/dir/config.toml"

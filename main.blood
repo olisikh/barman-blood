@@ -52,6 +52,11 @@ pub fn main() -> u8 {
         let result = if args.len() >= 2 && args[0] == "config" && args[1] == "path" {
             let options = args.slice(2, args.len())
             config_path(options.view_of())
+        } else if args.len() >= 2 && args[0] == "config" && args[1] == "show" {
+            let options = args.slice(2, args.len())
+            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+                config_show(options.view_of())
+            }
         } else {
             dispatch(args)
         }
