@@ -1,0 +1,146 @@
+namespace barman_blood.local_inspection
+
+pub struct Inspection {
+    pub packages: u64
+    pub visible_items: u64
+}
+
+fn config_strings(value: toml.Value, name: str) -> Result<Vec<str>, str> {
+    let .Table(entries) = value else { return .Err("layout must be a TOML table") }
+    for entry in entries.clone() {
+        if entry.key == name {
+            let .Array { items } = entry.value else { return .Err("layout.${name} must be an array") }
+            let out: Vec<str> = []
+            for item in items {
+                let .Str { v } = item else { return .Err("layout.${name} entries must be strings") }
+                out.push(v.clone())
+            }
+            return .Ok(out)
+        }
+    }
+    .Ok([])
+}
+
+fn resolve_package_source(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env } {
+    if source.starts_with("github:") || source.starts_with("git:") {
+        return .Err("Git package sources are not implemented yet")
+    }
+    if source == "~" || source.starts_with("~/") {
+        let .Some(home) = std.sys.Env.var("HOME") else { return .Err("cannot expand `~` because HOME is not set") }
+        if source == "~" { return .Ok(home) }
+        return .Ok(std.path.join(home, source[2..source.len()].clone()))
+    }
+    if source.starts_with("/") { return .Ok(source.clone()) }
+    let parent = std.path.parent(config_path) catch { NotFound => "." }
+    .Ok(std.path.join(parent, source))
+}
+
+fn parse_specs(value: toml.Value) -> Result<Vec<barman_blood.package_spec.PackageSpec>, str> {
+    let specs: Vec<barman_blood.package_spec.PackageSpec> = []
+    let .Some(raw) = value.get("packages") else { return .Ok(specs) }
+    let .Array { items } = raw else { return .Err("packages must be an array") }
+    for item in items {
+        match item {
+            .Str { v } => specs.push(.Single(v.clone())),
+            .Table { .. } => {
+                let source = item.get_str("source") ?? return .Err("missing field `source` in package")
+                let selected: Vec<str> = []
+                let .Some(plugins) = item.get("plugins") else { return .Err("missing field `plugins` in package") }
+                let .Array { items: plugin_items } = plugins else { return .Err("package.plugins must be an array") }
+                for p in plugin_items {
+                    let .Str { v } = p else { return .Err("package.plugins entries must be strings") }
+                    selected.push(v.clone())
+                }
+                barman_blood.package_spec.validate_collection(source, selected.view_of()) catch {
+                    e => return .Err("invalid collection package"),
+                }
+                specs.push(.Collection { source, plugins: selected })
+            },
+            _ => return .Err("package must be a string or table"),
+        }
+    }
+    .Ok(specs)
+}
+
+fn plugin_settings(value: toml.Value, id: str) -> Option<toml.Value> {
+    let .Some(plugins) = value.get("plugins") else { return .None }
+    if plugins is .Table(_) {} else { return .None }
+    plugins.get(id)
+}
+
+/// Load local packages and validate layout membership. Git sources,
+/// plugin init execution, user item overrides and detailed package error text
+/// remain explicit gaps.
+pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, barman_blood.Lua54, barman_blood.LuaTrampolines, std.Unsafe } {
+    let specs = parse_specs(value.clone())?
+    let effective = barman_blood.package_spec.effective_packages(specs.clone())
+    let layout_items: Vec<barman_blood.LayoutItem> = []
+    let item_visible = std.BTreeMap.new<str, bool>()
+    let seen_packages = std.BTreeMap.new<str, bool>()
+    let packages: u64 = 0
+    for package in effective {
+        let resolved = resolve_package_source(config_path, package.source.clone())?
+        let (_, manifest) = match barman_blood.plugin_manifest.load(resolved.clone()) {
+            .Ok(pair) => pair,
+            .Err(_) => return .Err("cannot load manifest in `${resolved}`"),
+        }
+        let settings = plugin_settings(value.clone(), manifest.id.clone())
+        if seen_packages.contains(manifest.id) { return .Err("duplicate package ID `${manifest.id}` in configuration") }
+        seen_packages.insert(manifest.id.clone(), true)
+        let declaration = barman_blood.plugin_runtime.load_declaration(resolved, settings)?
+        packages += 1
+        for item in declaration.items {
+            let qualified = "${declaration.id}.${item.id}"
+            layout_items.push(barman_blood.LayoutItem { plugin: declaration.id.clone(), id: item.id.clone(), visible: item.visible })
+            item_visible.insert(qualified, item.visible)
+        }
+    }
+    if value.get("plugins") is .Some(raw_plugins) {
+        let .Table(entries) = raw_plugins else { return .Err("plugins must be a TOML table") }
+        for entry in entries {
+            if !seen_packages.contains(entry.key) {
+                return .Err("settings supplied for package `${entry.key}` which is not listed in `packages`")
+            }
+        }
+    }
+    let layout_value = match value.get("layout") { .Some(v) => v, .None => toml.Value.Table { entries: [] } }
+    let layout = barman_blood.Layout {
+        left: config_strings(layout_value.clone(), "left")?,
+        center: config_strings(layout_value.clone(), "center")?,
+        right: config_strings(layout_value, "right")?,
+    }
+    let groups = try { barman_blood.validate_layout_groups(layout, move layout_items)? } catch {
+        barman_blood.LayoutError.UnknownItem(id) => return .Err("layout references unknown item `${id}`"),
+        barman_blood.LayoutError.DuplicateItem(id) => return .Err("layout contains duplicate item `${id}`"),
+    }
+    let visible: u64 = 0
+    for group in groups {
+        for id in group {
+            if item_visible.get_view(id) is .Some(flag) && flag { visible += 1 }
+        }
+    }
+    .Ok(Inspection { packages, visible_items: visible })
+}
+
+test "loads a local plugin and counts visible layout items" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { barman_blood.Lua54, barman_blood.LuaTrampolines } {
+            let temp = std.r#test.TempDir.with_prefix("barman-local-inspection")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let plugin = temp.join("clock")?
+            std.sys.Fs.create_dir(plugin.clone())?
+            std.sys.write_text("${plugin}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?
+            std.sys.write_text("${plugin}/init.lua", "return {items={{id='time', content={type='text', text='12:00'}}, {id='hidden', visible=false, content={type='text', text='x'}}}}")?
+            let config_path = temp.join("config.toml")?
+            let raw_config = try { toml.parse("packages = [\"${plugin}\"]\n[layout]\nleft = [\"clock.time\"]\nright = [\"clock.hidden\"]\n")? } catch { _ => { assert false; return } }
+            let config = raw_config
+            match inspect_config(config_path, config) {
+                .Ok(report) => {
+                    assert report.packages == 1
+                    assert report.visible_items == 1
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}

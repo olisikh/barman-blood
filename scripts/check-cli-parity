@@ -11,11 +11,18 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/dir"
 printf 'value = 1\n' > "$work/dir/config.toml"
+printf '[bar]\nheight = 30\n' > "$work/check.toml"
 printf 'packages = ["one", "two"]\nactive = true\nname = "a\\"b\\\\c\\n\\t"\n[bar]\nheight=30\nbackground="#fff"\n[layout]\nleft=["a","b"]\n[plugins.clock]\narr=[1,2]\n[t]\nwhen=1979-05-27T07:32:00Z\n' > "$work/view.toml"
 printf 'value = 1' > "$work/no-newline.toml"
 : > "$work/empty.toml"
 ln -s "$work/dir/config.toml" "$work/link"
 ln -s "$work/missing" "$work/dangling"
+mkdir -p "$work/plugin"
+printf "id='clock'\nversion='1'\napi_version=1\n" > "$work/plugin/plugin.toml"
+printf "return {items={{id='time', content={type='text', text='12:00'}}}}\n" > "$work/plugin/init.lua"
+printf 'packages = ["%s/plugin"]\n[layout]\nleft = ["clock.time"]\n' "$work" > "$work/plugin-config.toml"
+printf 'packages = ["%s/plugin"]\n[layout]\nleft = ["clock.missing"]\n' "$work" > "$work/plugin-bad-layout.toml"
+printf 'packages = ["%s/plugin"]\n[plugins.other]\nx = 1\n' "$work" > "$work/plugin-bad-settings.toml"
 
 check() {
   set +e
@@ -77,10 +84,13 @@ check config view --config "$work/view.toml" --json --yaml
 check config view --unknown
 check config view --config
 check config check --config "$work/missing"
-check config check --config "$work/dir/config.toml"
-check config check --config "$work/no-newline.toml"
+check config check --config "$work/check.toml"
+check config check --config "$work/empty.toml"
 check config check --config
 check config check --unknown
+check config check --config "$work/plugin-config.toml"
+check config check --config "$work/plugin-bad-layout.toml"
+check config check --config "$work/plugin-bad-settings.toml"
 check server install --unknown
 check server install --config
 check server install --plist
