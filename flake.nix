@@ -1,5 +1,5 @@
 {
-  description = "Initial Blood-language bootstrap for Barman (incomplete rewrite)";
+  description = "Blood-language rewrite of Barman (in progress)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -80,7 +80,34 @@
           mkdir -p "$out/bin"
           ${bloodToolchain}/blood --frozen build barman_blood.main -o "$out/bin/barman"
           ln -s barman "$out/bin/barman-blood"
+          app="$out/Applications/Barman.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp "$out/bin/barman" "$app/Contents/MacOS/barman"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleDisplayName</key><string>Barman</string>
+  <key>CFBundleExecutable</key><string>barman</string>
+  <key>CFBundleIdentifier</key><string>com.olisikh.barman</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Barman</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Barman controls media apps such as Spotify for its status-bar widgets.</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
           runHook postBuild
+        '';
+        postFixup = ''
+          /usr/bin/codesign --force --sign - --identifier com.olisikh.barman -r='designated => identifier "com.olisikh.barman"' "$out/Applications/Barman.app"
+          /usr/bin/codesign --force --sign - --identifier com.olisikh.barman -r='designated => identifier "com.olisikh.barman"' "$out/bin/barman"
         '';
         doCheck = false;
         meta = {
@@ -114,9 +141,36 @@
           ${bloodToolchain}/blood --frozen build barman_blood.main --target x86_64-apple-darwin -o "$out/bin/barman"
           mkdir -p "$out/lib"
           cp ${luaX86}/lib/liblua.dylib "$out/lib/liblua.dylib"
-          install_name_tool -add_rpath "$out/lib" "$out/bin/barman"
           ln -s barman "$out/bin/barman-blood"
+          app="$out/Applications/Barman.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp "$out/bin/barman" "$app/Contents/MacOS/barman"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleDisplayName</key><string>Barman</string>
+  <key>CFBundleExecutable</key><string>barman</string>
+  <key>CFBundleIdentifier</key><string>com.olisikh.barman</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Barman</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Barman controls media apps such as Spotify for its status-bar widgets.</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+          install_name_tool -add_rpath "$out/lib" "$app/Contents/MacOS/barman"
           runHook postBuild
+        '';
+        postFixup = ''
+          /usr/bin/codesign --force --sign - --identifier com.olisikh.barman -r='designated => identifier "com.olisikh.barman"' "$out/Applications/Barman.app"
+          /usr/bin/codesign --force --sign - --identifier com.olisikh.barman -r='designated => identifier "com.olisikh.barman"' "$out/bin/barman"
         '';
         doCheck = false;
         meta = {
@@ -138,6 +192,9 @@
         barman-blood = barmanBloodX86;
         barman = barmanBloodX86;
       };
+
+      darwinModules.default = import ./nix/darwin-module.nix { inherit self; };
+      darwinModules.barman = self.darwinModules.default;
 
       overlays.default = final: prev: {
         barman-blood = barmanBlood;
