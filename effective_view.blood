@@ -226,7 +226,12 @@ fn report_node(report: barman_blood.local_inspection.Inspection) -> Node {
     for pkg in report.package_reports.clone() {
         let items: Vec<Node> = []
         for item in pkg.items { items.push(item_node(item)) }
-        packages.push(.Obj([("id", .Str(pkg.id.clone())), ("path", .Str(pkg.path.clone())), ("items", .Arr(items))]))
+        let out: Node = Node.Obj([])
+        if pkg.id is .Some(id) { out = field(out, "id", .Str(id.clone())) }
+        out = field(out, "path", .Str(pkg.path.clone()))
+        out = field(out, "items", .Arr(items))
+        if pkg.error is .Some(error) { out = field(out, "error", .Str(error.clone())) }
+        packages.push(out)
     }
     let layout: Vec<Node> = []
     for group in report.groups.clone() { for id in group { layout.push(.Str(id.clone())) } }

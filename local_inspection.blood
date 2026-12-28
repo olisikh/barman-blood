@@ -1,9 +1,10 @@
 namespace barman_blood.local_inspection
 
 pub struct PackageInfo {
-    pub id: str
+    pub id: Option<str>
     pub path: str
     pub items: Vec<barman_blood.content_model.Item>
+    pub error: Option<str>
 }
 
 pub struct Inspection {
@@ -81,19 +82,45 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
     let plugin_ids: Vec<str> = []
     let items: Vec<(str, barman_blood.content_model.Item)> = []
     let package_reports: Vec<PackageInfo> = []
+    let failed_ids: Vec<str> = []
+    let unknown_manifest_failure = false
+    let package_errors: Vec<str> = []
     let packages: u64 = 0
     for package in effective {
-        let resolved = resolve_package_source(config_path, package.source.clone())?
+        let resolved = match resolve_package_source(config_path, package.source.clone()) {
+            .Ok(value) => value,
+            .Err(message) => { package_errors.push(message); continue },
+        }
+        let manifest_path = std.path.join(resolved.clone(), "plugin.toml")
         let (_, manifest) = match barman_blood.plugin_manifest.load(resolved.clone()) {
             .Ok(pair) => pair,
-            .Err(_) => return .Err("cannot load manifest in `${resolved}`"),
+            .Err(error) => {
+                let message = match error {
+                    .Read(detail) | .Parse(detail) => "cannot load manifest at ${manifest_path}: ${detail}",
+                    .Invalid(detail) => "cannot load manifest at ${manifest_path}: ${detail}",
+                    .ApiVersion { package: id, found, supported } => "package `${id}` uses unsupported API version ${found} (host supports 1)",
+                }
+                package_errors.push(message)
+                package_reports.push(PackageInfo { id: .None, path: resolved.clone(), items: [], error: .Some(package_errors[package_errors.len() - 1].clone()) })
+                unknown_manifest_failure = true
+                continue
+            },
         }
         let settings = plugin_settings(value.clone(), manifest.id.clone())
         if seen_packages.contains(manifest.id) { return .Err("duplicate package ID `${manifest.id}` in configuration") }
         seen_packages.insert(manifest.id.clone(), true)
-        let declaration = barman_blood.plugin_runtime.load_declaration(resolved.clone(), settings)?
+        let declaration = match barman_blood.plugin_runtime.load_declaration(resolved.clone(), settings) {
+            .Ok(value) => value,
+            .Err(message) => {
+                let full = "plugin `${manifest.id}` failed: ${message}"
+                package_errors.push(full.clone())
+                package_reports.push(PackageInfo { id: .Some(manifest.id.clone()), path: resolved.clone(), items: [], error: .Some(full) })
+                failed_ids.push(manifest.id.clone())
+                continue
+            },
+        }
         plugin_ids.push(declaration.id.clone())
-        package_reports.push(PackageInfo { id: declaration.id.clone(), path: resolved.clone(), items: declaration.items.clone() })
+        package_reports.push(PackageInfo { id: .Some(declaration.id.clone()), path: resolved.clone(), items: declaration.items.clone(), error: .None })
         packages += 1
         for item in declaration.items.clone() {
             let qualified = "${declaration.id}.${item.id}"
@@ -149,7 +176,9 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
         let resolved: Vec<str> = []
         for id in section {
             if !item_visible.contains(id.clone()) {
-                layout_errors.push("layout references unknown item `${id}`")
+                let failed_owner = false
+                for failed_id in failed_ids.clone() { if id.starts_with("${failed_id}.") { failed_owner = true } }
+                if !failed_owner { layout_errors.push("layout references unknown item `${id}`") }
                 continue
             }
             if seen_ids.contains(id.clone()) {
@@ -161,8 +190,15 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
         }
         groups_vec.push(resolved)
     }
-    if !layout_errors.is_empty() || !item_errors.is_empty() {
+    if !package_errors.is_empty() {
+        layout_errors.push("layout is partial because one or more packages failed")
+    }
+    if !package_errors.is_empty() || !layout_errors.is_empty() || !item_errors.is_empty() {
         let combined = ""
+        for error in package_errors {
+            if !combined.is_empty() { combined.push("; ") }
+            combined.push(error)
+        }
         for error in layout_errors {
             if !combined.is_empty() { combined.push("; ") }
             combined.push(error)

@@ -82,11 +82,26 @@ pub fn parse(text: str) -> Result<Manifest, str> {
     .Ok(manifest)
 }
 
+fn describe_io(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .IsDir => "Is a directory (os error 21)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        _ => "I/O error",
+    }
+}
+
 /// Resolve a package directory, load `plugin.toml`, and apply load-time checks.
 pub fn load(package_path: str) -> Result<(str, Manifest), ManifestError> needs { std.sys.Fs } {
     let package_dir = std.path.resolve(package_path) catch { _ => return .Err(.Invalid("cannot resolve package directory `${package_path}`")) }
     let manifest_path = std.path.join(package_dir, "plugin.toml")
-    let text = std.sys.Fs.read_text(manifest_path) catch { _ => return .Err(.Read("cannot read ${manifest_path}")) }
+    let text = std.sys.Fs.read_text(manifest_path.clone()) catch {
+        std.sys.IoError { kind, .. } => return .Err(.Read("cannot read ${manifest_path}: ${describe_io(kind)}")),
+        std.Malformed { .. } => return .Err(.Read("cannot read ${manifest_path}: stream did not contain valid UTF-8")),
+    }
     let manifest = match parse(text) { .Ok(value) => value, .Err(message) => return .Err(.Parse("${manifest_path}: ${message}")) }
     if validate_for_load(manifest.clone()) is .Err(error) { return .Err(error) }
     .Ok((package_dir, manifest))
