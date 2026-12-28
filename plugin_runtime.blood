@@ -158,7 +158,7 @@ test "init receives merged settings and context and mutates items" {
             let temp = std.r#test.TempDir.with_prefix("barman-plugin-init")?
             defer std.r#test.TempDir.close_quiet(move temp)
             std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n[defaults]\nformat='base'\n")?
-            std.sys.write_text("${temp.path()}/init.lua", "local e={items={}}; e.init=function(config,ctx) local out,ok=ctx.run('printf hi'); assert(ok and out=='hi'); local t1=ctx.monotonic(); local t2=ctx.monotonic(); assert(t1>0 and t2>=t1); local f=assert(io.open(ctx.cache_dir..'/context.txt','w')); f:write(ctx.plugin_id..':'..config.format); f:close(); e.items[1]={id='time',content={type='text',text=config.format}} end; return e")?
+            std.sys.write_text("${temp.path()}/init.lua", "local e={items={}}; e.init=function(config,ctx) local out,ok=ctx.run('printf hi'); assert(ok and out=='hi'); local t1=ctx.monotonic(); local t2=ctx.monotonic(); assert(t1>=0 and t2>=t1); local f=assert(io.open(ctx.cache_dir..'/context.txt','w')); f:write(ctx.plugin_id..':'..config.format); f:close(); e.items[1]={id='time',content={type='text',text=config.format}} end; return e")?
             let settings = try { toml.parse("format='%H'")? } catch { _ => { assert false; return } }
             match load_declaration(temp.path(), .Some(settings)) {
                 .Ok(decl) => {

@@ -87,20 +87,26 @@ pub fn reserve_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54 } {
     1
 }
 
+fn monotonic_seconds() -> f64 needs { MonotonicSys } {
+    let ts = Timespec { tv_sec: 0, tv_nsec: 0 }
+    if MonotonicSys.clock_gettime(6, mut ts) != 0 { return 0.0 }
+    ts.tv_sec.to_f64() + ts.tv_nsec.to_f64() / 1_000_000_000.0
+}
+
 @c_fn("barman_lua_monotonic_trampoline")
 pub fn monotonic_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54, MonotonicSys } {
     let .Some(state) = ctx else { return 0 }
-    let ts = Timespec { tv_sec: 0, tv_nsec: 0 }
-    if MonotonicSys.clock_gettime(6, mut ts) != 0 { Lua54.push_number(state, 0.0); return 1 }
-    let seconds = ts.tv_sec.to_f64() + ts.tv_nsec.to_f64() / 1_000_000_000.0
-    Lua54.push_number(state, seconds)
+    let origin = Lua54.to_number(state, -1001001, .None)
+    let elapsed = monotonic_seconds() - origin
+    Lua54.push_number(state, if elapsed < 0.0 { 0.0 } else { elapsed })
     1
 }
 
 @c_fn("barman_lua_bootstrap_trampoline")
-pub fn bootstrap_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54, LuaTrampolines } {
+pub fn bootstrap_trampoline(ctx: Option<std.ffi.Ptr<u8>>) -> i32 needs { Lua54, LuaTrampolines, MonotonicSys } {
     let .Some(state) = ctx else { return 0 }
-    Lua54.push_cclosure(state, LuaTrampolines.monotonic(), 0)
+    Lua54.push_number(state, monotonic_seconds())
+    Lua54.push_cclosure(state, LuaTrampolines.monotonic(), 1)
     Lua54.set_global(state, c"__barman_monotonic")
     0
 }
