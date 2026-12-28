@@ -1,0 +1,229 @@
+namespace barman_blood.config_snapshot
+
+// Snapshot the user file without creating or changing any state. Publication
+// writers keep their lock inode, so an absent-lock read is verified afterwards.
+pub fn snapshot_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs, std.os.Libc, ConfigSnapshotFlock } {
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    let name = std.path.file_name(path) catch { NotFound => return .Err("config path has no file name") }
+    let writer = std.path.join(parent, ".${name}.barman.writer.lock")
+    let journal = std.path.join(parent, ".${name}.barman.lock.transaction")
+    loop (attempt: u64 = 0) {
+        if attempt >= 8 { return .Err("config changed repeatedly while acquiring a consistent snapshot") }
+        let reader = match acquire_reader(writer) { .Ok(value) => value, .Err(e) => return .Err(e) }
+        let has_reader = reader.is_some()
+        let journal_exists = match path_exists(journal) {
+            .Ok(value) => value,
+            .Err(e) => {
+                match reader {
+                    .Some(fd) => std.sys.Fs.close_quiet(move fd),
+                    .None => (),
+                }
+                return .Err(e)
+            },
+        }
+        if journal_exists {
+            match reader {
+                .Some(fd) => std.sys.Fs.close_quiet(move fd),
+                .None => (),
+            }
+            return .Err("configuration recovery journal exists; recovery is not implemented")
+        }
+        let bytes = read_optional(path)
+        match reader {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd),
+            .None => (),
+        }
+        if has_reader { return bytes }
+        if path_exists(writer)? { continue(attempt + 1) }
+        return bytes
+    }
+}
+
+fn path_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(false),
+        std.sys.IoError { kind, .. } => return .Err("inspect package state ${path}: ${kind}"),
+    }
+    .Ok(true)
+}
+
+fn acquire_reader(path: str) -> Result<Option<std.os.Fd>, str> needs { std.sys.Fs, std.os.Libc, ConfigSnapshotFlock } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => match e.kind {
+            .NotFound => return .Ok(.None),
+            _ => return .Err("refusing unsafe package lock file"),
+        },
+    }
+    let metadata = fd.fstat() catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("inspect package lock failed")
+        },
+    }
+    let uid = std.sys.stat_uid(metadata)
+    let owner = std.os.current_euid()
+    if std.sys.stat_mode(metadata) & 0o170000 != 0o100000 || owner != .Some(uid) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("refusing unsafe package lock file")
+    }
+    let raw = std.os.into_raw(move fd)
+    let result = ConfigSnapshotFlock.flock(raw, std.os.LOCK_SH | std.os.LOCK_NB)
+    if result != 0 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("lock package state: shared lock is unavailable")
+    }
+    .Ok(.Some(std.os.from_raw(raw)))
+}
+
+pub extern service ConfigSnapshotFlock {
+    fn flock(fd: i32, operation: i32) -> i32 = "flock"
+}
+
+fn read_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            // A dangling symlink is an error, not an absent configuration.
+            std.sys.Fs.lstat(path) catch {
+                std.sys.IoError { kind: .NotFound, .. } => return .Ok(.None),
+                std.sys.IoError { .. } => return .Err("inspect config failed"),
+            }
+            return .Err("read config ${path}: No such file or directory (os error 2)")
+        },
+        std.sys.IoError { kind: .Denied, .. } => return .Err("read config ${path}: Permission denied (os error 13)"),
+        std.sys.IoError { kind: .IsDir, .. } => return .Err("read config ${path}: Is a directory (os error 21)"),
+        std.sys.IoError { kind, .. } => return .Err("read config ${path}: ${kind}"),
+        std.Malformed { at } => return .Err("invalid config encoding at byte ${at}"),
+    }
+    .Ok(.Some(text))
+}
+
+test "missing and empty config remain distinct" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.os.Libc } {
+            provide { ConfigSnapshotFlock } {
+                let missing = snapshot_optional("${temp.path()}/absent.toml")
+                assert missing == .Ok(.None)
+                let path = "${temp.path()}/empty.toml"
+                std.sys.write_text(path, "")?
+                assert snapshot_optional(path) == .Ok(.Some(""))
+            }
+        }
+    }
+}
+
+test "dangling config symlink is an error" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/link.toml"
+        std.sys.Fs.symlink("${temp.path()}/missing", path)?
+        provide { std.os.Libc, ConfigSnapshotFlock } {
+            assert snapshot_optional(path).is_err()
+        }
+    }
+}
+
+test "invalid UTF-8 reports the byte offset" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/invalid.toml"
+        std.sys.Fs.write_atomic(path, [0xffu8])?
+        provide { std.os.Libc, ConfigSnapshotFlock } {
+            assert show(path) == .Err("invalid config encoding at byte 0")
+        }
+    }
+}
+
+test "reads a plain configuration file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/config.toml"
+        std.sys.write_text(path, "[bar]\nheight = 30\n")?
+        provide { std.os.Libc } {
+            provide { ConfigSnapshotFlock } {
+                assert snapshot_optional(path) == .Ok(.Some("[bar]\nheight = 30\n"))
+            }
+        }
+    }
+}
+
+test "lock contention is rejected without waiting" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = "${temp.path()}/config.toml"
+        let lock = "${temp.path()}/.config.toml.barman.writer.lock"
+        std.sys.write_text(config, "safe\n")?
+        std.sys.write_text(lock, "")?
+        provide { std.os.Libc } {
+            provide { ConfigSnapshotFlock } {
+                let fd = std.sys.Fs.open(lock, .ReadNonBlockNoFollow)?
+                let raw = std.os.into_raw(move fd)
+                assert ConfigSnapshotFlock.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB) == 0
+                assert snapshot_optional(config) == .Err("lock package state: shared lock is unavailable")
+                let fd = std.os.from_raw(raw)
+                std.sys.Fs.close_quiet(move fd)
+            }
+        }
+    }
+}
+
+test "lock symlink is rejected" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = "${temp.path()}/config.toml"
+        let target = "${temp.path()}/target"
+        let lock = "${temp.path()}/.config.toml.barman.writer.lock"
+        std.sys.write_text(config, "safe\n")?
+        std.sys.write_text(target, "")?
+        std.sys.Fs.symlink(target, lock)?
+        provide { std.os.Libc } {
+            provide { ConfigSnapshotFlock } {
+                assert snapshot_optional(config) == .Err("refusing unsafe package lock file")
+            }
+        }
+    }
+}
+
+test "recovery journal is refused" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = "${temp.path()}/config.toml"
+        std.sys.write_text(config, "safe\n")?
+        std.sys.write_text("${temp.path()}/.config.toml.barman.lock.transaction", "journal")?
+        provide { std.os.Libc } {
+            provide { ConfigSnapshotFlock } {
+                assert snapshot_optional(config) == .Err("configuration recovery journal exists; recovery is not implemented")
+            }
+        }
+    }
+}
+
+test "show adds exactly one trailing newline" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/config.toml"
+        std.sys.write_text(path, "value")?
+        provide { std.os.Libc } {
+            provide { ConfigSnapshotFlock } {
+                assert show(path) == .Ok("value\n")
+                std.sys.write_text(path, "value\n")?
+                assert show(path) == .Ok("value\n")
+            }
+        }
+    }
+}
+
+pub fn show(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, ConfigSnapshotFlock } {
+    let .Some(text) = snapshot_optional(path)? else { return .Ok("") }
+    if text.ends_with("\n") { return .Ok(text) }
+    .Ok("${text}\n")
+}

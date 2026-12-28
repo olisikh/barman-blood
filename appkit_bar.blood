@@ -33,6 +33,7 @@ extern service ObjC {
     fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn send_id(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
     fn send_rect(receiver: u64, selector: u64) -> Rect = "objc_msgSend"
+    fn send_unsigned(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
     // NSRect is a C struct passed by value, not a pointer.
     fn send_alloc_window(receiver: u64, selector: u64, move frame: Rect, style: u64, backing: u64, defer: bool) -> u64 = "objc_msgSend"
     fn send_void_id(receiver: u64, selector: u64, value: u64) = "objc_msgSend"
@@ -43,11 +44,18 @@ extern service ObjC {
     fn main_thread() -> i32 = "pthread_main_np"
 }
 
-pub const BAR_HEIGHT: f64 = 28.0
+pub const BAR_HEIGHT: f64 = 26.0
 
-priv fn top_frame(screen: Rect, height: f64) -> Rect {
+priv fn menu_inset(screen: Rect, visible: Rect, presentation: u64) -> f64 {
+    if (presentation & 12) != 0 { return 0.0 }
+    let screen_top = screen.origin.y + screen.size.height
+    let visible_top = visible.origin.y + visible.size.height
+    std.f64.clamp(screen_top - visible_top, 0.0, std.f64.max(screen.size.height, 0.0))
+}
+
+priv fn top_frame(screen: Rect, height: f64, inset: f64) -> Rect {
     Rect {
-        origin: Point { x: screen.origin.x, y: screen.origin.y + screen.size.height - height }
+        origin: Point { x: screen.origin.x, y: screen.origin.y + screen.size.height - inset - height }
         size: Size { width: screen.size.width, height: height }
     }
 }
@@ -73,7 +81,7 @@ pub fn open() -> u64 needs { ObjC } fails { AppKitError } {
     let screen = ObjC.send_id(screen_class, ObjC.selector(c"mainScreen"))
     require_handle(screen, .MissingScreen)?
     let screen_frame = ObjC.send_rect(screen, ObjC.selector(c"frame"))
-    let frame = top_frame(screen_frame, BAR_HEIGHT)
+    let visible_frame = ObjC.send_rect(screen, ObjC.selector(c"visibleFrame"))
 
     let app_class = ObjC.get_class(c"NSApplication")
     require_handle(app_class, .MissingApplication)?
@@ -81,6 +89,8 @@ pub fn open() -> u64 needs { ObjC } fails { AppKitError } {
     require_handle(app, .MissingApplication)?
     // Accessory applications stay out of the Dock but can own a status panel.
     ObjC.send_void_i64(app, ObjC.selector(c"setActivationPolicy:"), 1)
+    let presentation = ObjC.send_unsigned(app, ObjC.selector(c"presentationOptions"))
+    let frame = top_frame(screen_frame, BAR_HEIGHT, menu_inset(screen_frame, visible_frame, presentation))
 
     let panel_class = ObjC.get_class(c"NSPanel")
     require_handle(panel_class, .MissingPanelClass)?
@@ -89,7 +99,8 @@ pub fn open() -> u64 needs { ObjC } fails { AppKitError } {
     // Borderless | nonactivatingPanel, NSBackingStoreBuffered, no deferred creation.
     let window = ObjC.send_alloc_window(allocated, ObjC.selector(c"initWithContentRect:styleMask:backing:defer:"), move frame, 128, 2, false)
     require_handle(window, .InitializationFailed)?
-    ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 25)
+    // AppKit NSFloatingWindowLevel, below the system menu and overlays.
+    ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 3)
     ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
     ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless"))
     window
@@ -115,18 +126,27 @@ pub fn close(window: u64) needs { ObjC } fails { AppKitError } {
 
 test "top frame spans the display at its upper edge" {
     let screen = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 } }
-    let frame = top_frame(screen, BAR_HEIGHT)
+    let frame = top_frame(screen, BAR_HEIGHT, 0.0)
     assert frame.origin.x == 0.0
-    assert frame.origin.y == 872.0
+    assert frame.origin.y == 874.0
     assert frame.size.width == 1440.0
-    assert frame.size.height == 28.0
+    assert frame.size.height == 26.0
 }
 
 test "top frame respects display origin" {
     let screen = Rect { origin: Point { x: 20.0, y: 30.0 }, size: Size { width: 1200.0, height: 800.0 } }
-    let frame = top_frame(screen, BAR_HEIGHT)
+    let frame = top_frame(screen, BAR_HEIGHT, 0.0)
     assert frame.origin.x == 20.0
-    assert frame.origin.y == 802.0
+    assert frame.origin.y == 804.0
+}
+
+test "reserved menu strip applies unless the system menu auto-hides" {
+    let screen = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 } }
+    let visible = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 875.0 } }
+    assert menu_inset(screen, visible, 0) == 25.0
+    assert menu_inset(screen, visible, 4) == 0.0
+    assert menu_inset(screen, visible, 8) == 0.0
+    assert top_frame(screen, BAR_HEIGHT, menu_inset(screen, visible, 0)).origin.y == 849.0
 }
 
 test "rejects AppKit access from a non-main thread" {

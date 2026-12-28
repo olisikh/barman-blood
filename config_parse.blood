@@ -1,5 +1,7 @@
 namespace barman_blood.config_parse
 
+/// Parse and layer only the `bar` section. Other configuration sections are not
+/// validated here; callers must not treat success as full configuration validation.
 pub fn parse(user_text: str, defaults_text: Option<str>) -> Result<barman_blood.bar_config.BarConfig, str> {
     let config = barman_blood.bar_config.defaults()
     let user = toml.parse(user_text) catch { e => return .Err("invalid TOML: ${std.text.show(e)}") }

@@ -1,5 +1,8 @@
 namespace barman_blood
 
+// Not yet safe for the production plugin host: some Lua C API calls below can
+// allocate and longjmp on failure outside a protected Lua call. Keep this module
+// unwired until protected callbacks and allocator-failure tests are in place.
 extern service Lua54 {
     fn new_state() -> Option<std.ffi.Ptr<u8>> = "luaL_newstate"
     fn open_libs(state: std.ffi.Ptr<u8>) = "luaL_openlibs"
@@ -7,6 +10,11 @@ extern service Lua54 {
     fn protected_call(state: std.ffi.Ptr<u8>, nargs: i32, results: i32, error_function: i32, context: i64, continuation: Option<std.ffi.Ptr<u8>>) -> i32 = "lua_pcallk"
     fn close(state: std.ffi.Ptr<u8>) = "lua_close"
     fn set_top(state: std.ffi.Ptr<u8>, index: i32) = "lua_settop"
+    fn value_type(state: std.ffi.Ptr<u8>, index: i32) -> i32 = "lua_type"
+    fn reference(state: std.ffi.Ptr<u8>, index: i32) -> i32 = "luaL_ref"
+    fn raw_get_integer(state: std.ffi.Ptr<u8>, index: i32, key: i64) -> i32 = "lua_rawgeti"
+    fn push_string(state: std.ffi.Ptr<u8>, bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "lua_pushlstring"
+    fn raw_get(state: std.ffi.Ptr<u8>, index: i32) -> i32 = "lua_rawget"
 }
 
 pub linear struct LuaState {
@@ -15,6 +23,14 @@ pub linear struct LuaState {
 
 pub enum LuaError {
     AllocationFailed
+    LoadFailed { status: i32 }
+    InitFailed { status: i32 }
+    EntrypointNotTable
+}
+
+pub linear struct LuaPlugin {
+    priv state: LuaState
+    priv table_ref: i32
 }
 
 /// Create an owned Lua state. Each plugin must use and close its own state.
@@ -43,15 +59,112 @@ pub fn lua_close(move state: LuaState) needs { Lua54 } {
 
 /// Execute one isolated chunk with the standard libraries enabled.
 pub fn run(source: str) -> i32 needs { Lua54 } {
-    let state = lua_create() catch { LuaError.AllocationFailed => return -1 }
+    let state = lua_create() catch {
+        LuaError.AllocationFailed | LuaError.LoadFailed { .. } | LuaError.InitFailed { .. } | LuaError.EntrypointNotTable => return -1,
+    }
     defer lua_close(move state)
     lua_execute(mut state, source)
+}
+
+/// Execute a plugin entrypoint and retain its returned table in the Lua registry.
+/// The state remains exclusively owned by this plugin and must be closed.
+pub fn lua_load_plugin(source: str) -> LuaPlugin needs { Lua54 } fails { LuaError } {
+    let state = lua_create()?
+    errdefer lua_close(move state)
+    let bytes = std.bytes.of_str(source)
+    let loaded = Lua54.load_buffer(state.handle, bytes.view_of(), c"=barman-plugin", .None)
+    if loaded != 0 { fail .LoadFailed { status: loaded } }
+    let called = Lua54.protected_call(state.handle, 0, 1, 0, 0, .None)
+    if called != 0 { fail .InitFailed { status: called } }
+    if Lua54.value_type(state.handle, -1) != 5 { fail .EntrypointNotTable }
+    let table_ref = Lua54.reference(state.handle, -1001000)
+    LuaPlugin { state: move state, table_ref }
+}
+
+/// Test a callback without invoking a plugin-provided metatable.
+pub fn lua_plugin_has_callback(mut plugin: LuaPlugin, name: str) -> bool needs { Lua54 } {
+    let handle = plugin.state.handle
+    Lua54.raw_get_integer(handle, -1001000, plugin.table_ref.to_i64())
+    let key = std.bytes.of_str(name)
+    Lua54.push_string(handle, key.view_of())
+    let kind = Lua54.raw_get(handle, -2)
+    Lua54.set_top(handle, 0)
+    kind == 6
+}
+
+/// Call a raw table callback with no arguments, returning Lua's status.
+/// Returns -2 when the field is absent or not a function.
+pub fn lua_plugin_call_noargs(mut plugin: LuaPlugin, name: str) -> i32 needs { Lua54 } {
+    let handle = plugin.state.handle
+    Lua54.raw_get_integer(handle, -1001000, plugin.table_ref.to_i64())
+    let key = std.bytes.of_str(name)
+    Lua54.push_string(handle, key.view_of())
+    let kind = Lua54.raw_get(handle, -2)
+    if kind != 6 {
+        Lua54.set_top(handle, 0)
+        return -2
+    }
+    let result = Lua54.protected_call(handle, 0, 0, 0, 0, .None)
+    Lua54.set_top(handle, 0)
+    result
+}
+
+pub fn lua_plugin_close(move plugin: LuaPlugin) needs { Lua54 } {
+    let LuaPlugin { state, table_ref: _ } = move plugin
+    lua_close(move state)
 }
 
 test "Lua 5.4 syntax and standard library run" {
     provide { Lua54 } {
         let status = run("local function twice(x) return x * 2 end; assert(_VERSION == 'Lua 5.4'); assert(twice(21) == 42); assert(string.packsize('!I4') == 4); assert(table.unpack({ 'lua', '5.4' }) == 'lua', '5.4')")
         assert status == 0
+    }
+}
+
+test "plugin table persists and callback lookup bypasses metatables" {
+    provide { Lua54 } {
+        let plugin = lua_load_plugin("local n=0; return setmetatable({on_event=function() n=n+1; if n>2 then error('limit') end end}, {__index=function() error('metatable invoked') end})")?
+        defer lua_plugin_close(move plugin)
+        assert lua_plugin_has_callback(mut plugin, "on_event")
+        assert !lua_plugin_has_callback(mut plugin, "missing")
+        assert lua_plugin_call_noargs(mut plugin, "missing") == -2
+        assert lua_plugin_call_noargs(mut plugin, "on_event") == 0
+        assert lua_plugin_call_noargs(mut plugin, "on_event") == 0
+        assert lua_plugin_call_noargs(mut plugin, "on_event") != 0
+    }
+}
+
+test "plugin entrypoint must return a table" {
+    provide { Lua54 } {
+        let bad = try { lua_load_plugin("return 42")? }
+        match move bad {
+            .Ok(plugin) => {
+                lua_plugin_close(move plugin)
+                assert false
+            },
+            .Err(_) => assert true,
+        }
+    }
+}
+
+test "plugin syntax and initialization failures are distinct" {
+    provide { Lua54 } {
+        let syntax = try { lua_load_plugin("local = bad")? }
+        match move syntax {
+            .Ok(plugin) => {
+                lua_plugin_close(move plugin)
+                assert false
+            },
+            .Err(e) => assert e is .LoadFailed { .. },
+        }
+        let init = try { lua_load_plugin("error('init failed')")? }
+        match move init {
+            .Ok(plugin) => {
+                lua_plugin_close(move plugin)
+                assert false
+            },
+            .Err(e) => assert e is .InitFailed { .. },
+        }
     }
 }
 

@@ -4,7 +4,7 @@ Package {
     entry: "barman_blood.main"
     deps: [Dep { name: "toml", source: .Blood }]
     ffi: Ffi {
-        symbols: ["luaL_newstate", "luaL_openlibs", "luaL_loadbufferx", "lua_pcallk", "lua_close", "lua_settop", "objc_getClass", "sel_registerName", "objc_msgSend", "pthread_main_np"]
+        symbols: ["luaL_newstate", "luaL_openlibs", "luaL_loadbufferx", "lua_pcallk", "lua_close", "lua_settop", "lua_type", "luaL_ref", "lua_rawgeti", "lua_pushlstring", "lua_rawget", "objc_getClass", "sel_registerName", "objc_msgSend", "pthread_main_np", "flock"]
         macos: Link {
             lib_dirs: ["lib"]
             libs: ["lua"]

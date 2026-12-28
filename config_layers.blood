@@ -1,0 +1,132 @@
+namespace barman_blood.config_layers
+
+/// Parsed user configuration layered over optional defaults.
+pub struct Layered {
+    pub value: toml.Value,
+    pub default_only_plugins: Vec<str>,
+    pub default_only_items: Vec<str>,
+}
+
+/// Returns the table entry index for a key, using ordered linear lookup.
+fn entry_index(entries: [toml.Entry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Merge tables recursively and preserve the base order before new overlay keys.
+fn merge_table(move base: Vec<toml.Entry>, move overlay: Vec<toml.Entry>) -> Vec<toml.Entry> {
+    let merged: Vec<toml.Entry> = []
+    for entry in move base {
+        if entry_index(overlay.view_of(), entry.key) is .Some(i) {
+            let replacement = overlay[i].value.clone()
+            let value = merge_values(entry.value, replacement)
+            merged.push(toml.Entry { key: entry.key, value })
+        } else {
+            merged.push(move entry)
+        }
+    }
+    for entry in move overlay {
+        if entry_index(merged.view_of(), entry.key) is .None {
+            merged.push(move entry)
+        }
+    }
+    merged
+}
+
+/// Recursively merge TOML values when both roots are tables; otherwise overlay replaces base.
+pub fn merge_values(move base: toml.Value, move overlay: toml.Value) -> toml.Value {
+    match move (base, overlay) {
+        (.Table(left), .Table(right)) => .Table(merge_table(move left, right.clone())),
+        (_, replacement) => replacement,
+    }
+}
+
+fn table_keys(value: toml.Value, key: str) -> Vec<str> {
+    let .Table(entries) = value else { return [] }
+    let .Some(index) = entry_index(entries.view_of(), key) else { return [] }
+    let .Table(children) = entries[index].value else { return [] }
+    let keys: Vec<str> = []
+    for child in children {
+        keys.push(child.key.clone())
+    }
+    keys
+}
+
+fn only_keys(defaults: Vec<str>, user: Vec<str>) -> Vec<str> {
+    let only: Vec<str> = []
+    for key in defaults {
+        if !user.contains(key.clone()) { only.push(key.clone()) }
+    }
+    only
+}
+
+/// Parse and layer TOML, recording top-level plugin/item names supplied only by defaults.
+pub fn parse(user_text: str, defaults_text: Option<str>) -> Result<Layered, str> {
+    let user = toml.parse(user_text) catch { e => return .Err("invalid user TOML: ${std.text.show(e)}") }
+    if user is .Table(_) {} else { return .Err("user TOML must contain a table") }
+    if defaults_text is .Some(text) {
+        let defaults = toml.parse(text) catch { e => return .Err("invalid default TOML: ${std.text.show(e)}") }
+        if defaults is .Table(_) {} else { return .Err("default TOML must contain a table") }
+        let plugins = only_keys(table_keys(defaults, "plugins"), table_keys(user, "plugins"))
+        let items = only_keys(table_keys(defaults, "items"), table_keys(user, "items"))
+        .Ok(Layered {
+            value: merge_values(defaults, user),
+            default_only_plugins: plugins,
+            default_only_items: items,
+        })
+    } else {
+        .Ok(Layered { value: user, default_only_plugins: [], default_only_items: [] })
+    }
+}
+
+test "deep nested tables merge while user wins" {
+    let result = parse("[theme.font]\nname = \"User\"\n", .Some("[theme.font]\nname = \"Default\"\nsize = 10\n[theme.colors]\naccent = \"blue\"\n"))
+    let .Ok(layered) = result else { assert false; return }
+    let .Some(theme) = layered.value.get("theme") else { assert false; return }
+    let .Some(font) = theme.get("font") else { assert false; return }
+    assert font.get_str("name") == .Some("User")
+    assert font.get_int("size") == .Some(10)
+    let .Some(colors) = theme.get("colors") else { assert false; return }
+    assert colors.get_str("accent") == .Some("blue")
+}
+
+test "arrays and scalars are replaced by overlay" {
+    let result = parse("packages = [\"user\"]\ncount = 9\n", .Some("packages = [\"default\"]\ncount = 2\n"))
+    let .Ok(layered) = result else { assert false; return }
+    let .Some(packages) = layered.value.get_array("packages") else { assert false; return }
+    assert packages.len() == 1
+    let .Some(package) = packages.get_cloned(0) else { assert false; return }
+    let .Str(value) = package else { assert false; return }
+    assert value == "user"
+    assert layered.value.get_int("count") == .Some(9)
+}
+
+test "table and scalar type changes replace incompatible values" {
+    let result = parse("thing = { child = 3 }\nother = 4\n", .Some("thing = 2\n[other]\nchild = 5\n"))
+    let .Ok(layered) = result else { assert false; return }
+    let .Some(thing) = layered.value.get("thing") else { assert false; return }
+    assert thing.get_int("child") == .Some(3)
+    assert layered.value.get_int("other") == .Some(4)
+}
+
+test "records exact default-only plugin and item key differences before merge" {
+    let result = parse("[plugins.clock]\nformat = \"%M\"\n[items.user]\nname = \"User\"\n", .Some("[plugins.clock]\nformat = \"%H\"\n[plugins.weather]\nformat = \"%C\"\n[items.user]\nname = \"Default\"\n[items.system]\nname = \"System\"\n"))
+    let .Ok(layered) = result else { assert false; return }
+    assert layered.default_only_plugins == ["weather"]
+    assert layered.default_only_items == ["system"]
+}
+
+test "missing defaults keeps user values and empty default-only sets" {
+    let result = parse("[plugins.clock]\nformat = \"%H\"\n", .None)
+    let .Ok(layered) = result else { assert false; return }
+    assert layered.value.get("plugins").is_some()
+    assert layered.default_only_plugins.is_empty()
+    assert layered.default_only_items.is_empty()
+}
+
+test "malformed user or defaults TOML returns an error" {
+    assert parse("broken = [", .None).is_err()
+    assert parse("ok = true\n", .Some("broken = [")).is_err()
+}
