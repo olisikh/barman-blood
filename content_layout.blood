@@ -15,6 +15,16 @@ pub struct LeafPlacement {
     pub height: f64
 }
 
+pub struct NodePlacement {
+    pub path: Vec<u64>
+    pub x: f64
+    pub top: f64
+    pub width: f64
+    pub height: f64
+    pub id: Option<str>
+    pub action: Option<str>
+}
+
 fn measure_node(content: barman_blood.content_model.Content, leaves: [ContentMetrics], move leaf: u64) -> (ContentMetrics, u64) {
     match content {
         .Text { .. } | .Icon { .. } | .Image { .. } => {
@@ -56,18 +66,30 @@ pub fn measure_content(content: barman_blood.content_model.Content, leaves: [Con
     size
 }
 
-fn place_node(content: barman_blood.content_model.Content, leaves: [ContentMetrics], move cursor: u64, x: f64, top: f64, inner_width: f64, inner_height: f64, move placements: Vec<LeafPlacement>) -> (ContentMetrics, u64, Vec<LeafPlacement>) {
+fn place_node(content: barman_blood.content_model.Content, leaves: [ContentMetrics], move cursor: u64, x: f64, top: f64, clip_left: f64, clip_top: f64, clip_right: f64, clip_bottom: f64, move path: Vec<u64>, move placements: Vec<LeafPlacement>, move nodes: Vec<NodePlacement>) -> (ContentMetrics, u64, Vec<LeafPlacement>, Vec<NodePlacement>) {
     let start = cursor
     let (size, next) = measure_node(content.clone(), leaves, cursor)
     cursor = next
+    let meta = match content.clone() {
+        .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta,
+    }
+    let node_left = std.f64.max(x, clip_left)
+    let node_right = std.f64.min(x + size.width, clip_right)
+    let node_top = std.f64.max(top, clip_top)
+    let node_bottom = std.f64.min(top + size.height, clip_bottom)
+    let node_width = std.f64.max(node_right - node_left, 0.0)
+    let node_height = std.f64.max(node_bottom - node_top, 0.0)
+    if node_width > 0.0 && node_height > 0.0 && nodes.len() < barman_blood.content_model.MAX_CONTENT_NODES {
+        nodes.push(NodePlacement { path: path.clone(), x: node_left, top: node_top, width: node_width, height: node_height, id: meta.id.clone(), action: meta.action.clone() })
+    }
+    let child_left = node_left
+    let child_top = node_top
+    let child_right = node_right
+    let child_bottom = node_bottom
     match content {
         .Text { .. } | .Icon { .. } | .Image { .. } => {
-            if top < inner_height && x < inner_width {
-                let width = std.f64.min(size.width, std.f64.max(inner_width - x, 0.0))
-                let height = std.f64.min(size.height, std.f64.max(inner_height - top, 0.0))
-                if width > 0.0 && height > 0.0 {
-                    placements.push(LeafPlacement { leaf: start, x, top, width, height })
-                }
+            if node_width > 0.0 && node_height > 0.0 {
+                placements.push(LeafPlacement { leaf: start, x: node_left, top: node_top, width: node_width, height: node_height })
             }
         },
         .Row { gap, align, children, .. } => {
@@ -75,17 +97,22 @@ fn place_node(content: barman_blood.content_model.Content, leaves: [ContentMetri
             let alignment = align ?? .Center
             let child_cursor = start
             let child_x = x
+            let child_index: u64 = 0
             for child in children {
                 let (probe_size, _) = measure_node(child.clone(), leaves, child_cursor)
-                let child_top = top + match alignment {
+                let child_placement_top = top + match alignment {
                     .Start => 0.0,
                     .Center => (size.height - probe_size.height) / 2.0,
                     .End => size.height - probe_size.height,
                 }
-                let (_, next_cursor, next_placements) = place_node(child, leaves, child_cursor, child_x, child_top, inner_width, inner_height, move placements)
+                let child_path = path.clone()
+                child_path.push(child_index)
+                let (_, next_cursor, next_placements, next_nodes) = place_node(child, leaves, child_cursor, child_x, child_placement_top, child_left, child_top, child_right, child_bottom, move child_path, move placements, move nodes)
                 placements = next_placements
+                nodes = next_nodes
                 child_cursor = next_cursor
                 child_x += probe_size.width + gap_value
+                child_index += 1
             }
             cursor = child_cursor
         },
@@ -93,7 +120,8 @@ fn place_node(content: barman_blood.content_model.Content, leaves: [ContentMetri
             let gap_value = (gap ?? 0).to_f64()
             let alignment = align ?? .Start
             let child_cursor = start
-            let child_top = top
+            let child_placement_top = top
+            let child_index: u64 = 0
             for child in children {
                 let (probe_size, _) = measure_node(child.clone(), leaves, child_cursor)
                 let child_x = x + match alignment {
@@ -101,18 +129,22 @@ fn place_node(content: barman_blood.content_model.Content, leaves: [ContentMetri
                     .Center => (size.width - probe_size.width) / 2.0,
                     .End => size.width - probe_size.width,
                 }
-                let (_, next_cursor, next_placements) = place_node(child, leaves, child_cursor, child_x, child_top, inner_width, inner_height, move placements)
+                let child_path = path.clone()
+                child_path.push(child_index)
+                let (_, next_cursor, next_placements, next_nodes) = place_node(child, leaves, child_cursor, child_x, child_placement_top, child_left, child_top, child_right, child_bottom, move child_path, move placements, move nodes)
                 placements = next_placements
+                nodes = next_nodes
                 child_cursor = next_cursor
-                child_top += probe_size.height + gap_value
+                child_placement_top += probe_size.height + gap_value
+                child_index += 1
             }
             cursor = child_cursor
         },
     }
-    (size, cursor, placements)
+    (size, cursor, placements, nodes)
 }
 
-pub fn layout_content(content: barman_blood.content_model.Content, leaves: [ContentMetrics], inner_width: f64, inner_height: f64, item_align: barman_blood.style_model.TextAlign) -> Vec<LeafPlacement> {
+pub fn layout_content_with_nodes(content: barman_blood.content_model.Content, leaves: [ContentMetrics], inner_width: f64, inner_height: f64, item_align: barman_blood.style_model.TextAlign) -> (Vec<LeafPlacement>, Vec<NodePlacement>) {
     let width = std.f64.max(inner_width, 0.0)
     let height = std.f64.max(inner_height, 0.0)
     let root = measure_content(content.clone(), leaves)
@@ -122,8 +154,34 @@ pub fn layout_content(content: barman_blood.content_model.Content, leaves: [Cont
         .Right => std.f64.max(width - root.width, 0.0),
     }
     let root_top = if root.height <= height { (height - root.height) / 2.0 } else { 0.0 }
-    let (_, _, placements) = place_node(content, leaves, 0, root_x, root_top, width, height, Vec.new<LeafPlacement>())
+    let (_, _, placements, nodes) = place_node(content, leaves, 0, root_x, root_top, 0.0, 0.0, width, height, Vec.new<u64>(), Vec.new<LeafPlacement>(), Vec.new<NodePlacement>())
+    (placements, nodes)
+}
+
+pub fn layout_content(content: barman_blood.content_model.Content, leaves: [ContentMetrics], inner_width: f64, inner_height: f64, item_align: barman_blood.style_model.TextAlign) -> Vec<LeafPlacement> {
+    let (placements, _) = layout_content_with_nodes(content, leaves, inner_width, inner_height, item_align)
     placements
+}
+
+fn point_in_placement(node: NodePlacement, x: f64, y: f64) -> bool {
+    node.width > 0.0 && node.height > 0.0 && x >= node.x && x < node.x + node.width && y >= node.top && y < node.top + node.height
+}
+
+/// Select the deepest node with an action containing the content-local point.
+pub fn hit_node(nodes: [NodePlacement], x: f64, y: f64) -> Option<NodePlacement> {
+    let best: Option<NodePlacement> = .None
+    let best_depth: u64 = 0
+    let found = false
+    for node in nodes {
+        if node.action is .Some(_) && point_in_placement(node, x, y) {
+            if !found || node.path.len() > best_depth {
+                best = .Some(node.clone())
+                best_depth = node.path.len()
+                found = true
+            }
+        }
+    }
+    best
 }
 
 fn text(move content: str) -> barman_blood.content_model.Content {
@@ -147,4 +205,76 @@ test "measure and layout row column and clipping" {
     let clipped = layout_content(text("a"), [ContentMetrics { width: 10.0, height: 5.0 }], 4.0, 2.0, .Right)
     assert clipped.len() == 1
     assert clipped[0].width == 4.0 && clipped[0].height == 2.0
+}
+
+fn node_meta(id: Option<str>, action: Option<str>) -> barman_blood.content_model.NodeMeta {
+    let meta = barman_blood.content_model.empty_meta()
+    meta.id = id.clone()
+    meta.action = action.clone()
+    meta
+}
+
+fn text_node(id: Option<str>, action: Option<str>, label: str) -> barman_blood.content_model.Content {
+    .Text { meta: node_meta(id, action), text: label.clone() }
+}
+
+fn row_node(move meta: barman_blood.content_model.NodeMeta, gap: Option<u32>, move children: Vec<barman_blood.content_model.Content>) -> barman_blood.content_model.Content {
+    .Row { meta, gap, align: .None, children }
+}
+
+fn column_node(move meta: barman_blood.content_model.NodeMeta, gap: Option<u32>, move children: Vec<barman_blood.content_model.Content>) -> barman_blood.content_model.Content {
+    .Column { meta, gap, align: .None, children }
+}
+
+fn nested_fixture() -> barman_blood.content_model.Content {
+    row_node(node_meta(.Some("root"), .Some("root_action")), .Some(4), [
+        text_node(.Some("a"), .Some("a_action"), "a"),
+        column_node(node_meta(.Some("inner"), .None), .Some(2), [
+            text_node(.Some("b"), .Some("b_action"), "b"),
+            text_node(.Some("c"), .Some("c_action"), "c"),
+        ]),
+    ])
+}
+
+test "layout content with nodes records nested paths and deepest action" {
+    let leaves = [ContentMetrics { width: 10.0, height: 5.0 }, ContentMetrics { width: 8.0, height: 4.0 }, ContentMetrics { width: 6.0, height: 3.0 }]
+    let (placements, nodes) = layout_content_with_nodes(nested_fixture(), leaves, 28.0, 9.0, .Left)
+    assert placements.len() == 3
+    assert nodes.len() == 5
+    assert nodes[0].path.len() == 0 && nodes[0].id == .Some("root") && nodes[0].x == 0.0 && nodes[0].width == 22.0
+    assert nodes[1].path == [0] && nodes[1].id == .Some("a") && nodes[1].x == 0.0 && nodes[1].top == 2.0
+    assert nodes[2].path == [1] && nodes[2].id == .Some("inner") && nodes[2].x == 14.0
+    assert nodes[3].path == [1, 0] && nodes[3].id == .Some("b") && nodes[3].top == 0.0
+    assert nodes[4].path == [1, 1] && nodes[4].id == .Some("c") && nodes[4].top == 6.0
+    let hit = hit_node(nodes.view_of(), 15.0, 7.0)
+    assert hit is .Some(found) && found.id == .Some("c") && found.action == .Some("c_action") && found.path == [1, 1]
+    let parent = hit_node(nodes.view_of(), 12.0, 4.0)
+    assert parent is .Some(found) && found.id == .Some("root") && found.action == .Some("root_action")
+    let none = hit_node(nodes.view_of(), 30.0, 4.0)
+    assert none is .None
+}
+
+test "layout content with nodes clips rectangles to inner bounds" {
+    let leaves = [ContentMetrics { width: 10.0, height: 5.0 }, ContentMetrics { width: 8.0, height: 4.0 }, ContentMetrics { width: 6.0, height: 3.0 }]
+    let (placements, nodes) = layout_content_with_nodes(nested_fixture(), leaves, 12.0, 5.0, .Left)
+    assert placements.len() == 1
+    assert placements[0].leaf == 0
+    assert placements[0].x == 0.0 && placements[0].top == 2.0 && placements[0].width == 10.0 && placements[0].height == 3.0
+    assert nodes.len() == 2
+    assert nodes[0].width == 12.0 && nodes[0].height == 5.0
+    assert nodes[1].path == [0] && nodes[1].top == 2.0 && nodes[1].height == 3.0
+    let clipped_hit = hit_node(nodes.view_of(), 1.0, 4.0)
+    assert clipped_hit is .Some(found) && found.id == .Some("a")
+}
+
+test "layout content with nodes respects the 256 node bound" {
+    let leaves: Vec<ContentMetrics> = []
+    let children: Vec<barman_blood.content_model.Content> = []
+    for i in 0..300 {
+        children.push(text_node(.None, .None, "x"))
+        leaves.push(ContentMetrics { width: 1.0, height: 1.0 })
+    }
+    let content = row_node(node_meta(.None, .None), .Some(0), move children)
+    let (_, nodes) = layout_content_with_nodes(content, leaves.view_of(), 1000.0, 10.0, .Left)
+    assert nodes.len() == barman_blood.content_model.MAX_CONTENT_NODES
 }

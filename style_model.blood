@@ -195,6 +195,45 @@ pub fn apply_insets(mut resolved: ResolvedStyle, padding: bool, value: Insets) {
     }
 }
 
+/// Fieldwise style merge matching reference ItemUpdate style merging:
+/// overlay fields replace base fields when present, insets merge per edge,
+/// and icon fields merge individually.
+pub fn merge_style(base: Style, overlay: Style) -> Style {
+    let out = base.clone()
+    if overlay.font is .Some(value) { out.font = .Some(value.clone()) }
+    if overlay.icon is .Some(patch) {
+        let target = match out.icon.clone() {
+            .Some(existing) => existing,
+            .None => IconStyle { color: .None, font: .None, size: .None },
+        }
+        if patch.color is .Some(value) { target.color = .Some(value.clone()) }
+        if patch.font is .Some(value) { target.font = .Some(value.clone()) }
+        if patch.size is .Some(value) { target.size = .Some(value) }
+        out.icon = .Some(target)
+    }
+    if overlay.foreground is .Some(value) { out.foreground = .Some(value.clone()) }
+    if overlay.background is .Some(value) { out.background = .Some(value.clone()) }
+    if overlay.padding is .Some(patch) {
+        match out.padding.clone() {
+            .Some(current) => { out.padding = .Some(merge_insets(current, patch)) },
+            .None => { out.padding = .Some(patch) },
+        }
+    }
+    if overlay.margin is .Some(patch) {
+        match out.margin.clone() {
+            .Some(current) => { out.margin = .Some(merge_insets(current, patch)) },
+            .None => { out.margin = .Some(patch) },
+        }
+    }
+    if overlay.corner_radius is .Some(value) { out.corner_radius = .Some(value) }
+    if overlay.border is .Some(value) { out.border = .Some(value.clone()) }
+    if overlay.width is .Some(value) { out.width = .Some(value) }
+    if overlay.height is .Some(value) { out.height = .Some(value) }
+    if overlay.align is .Some(value) { out.align = .Some(value) }
+    if overlay.gap is .Some(value) { out.gap = .Some(value) }
+    out
+}
+
 pub fn apply_style(mut resolved: ResolvedStyle, style: Style) {
     if style.font is .Some(v) { resolved.font = .Some(v.clone()) }
     if style.icon is .Some(icon) {
@@ -493,4 +532,40 @@ test "TOML theme conversion models font and uniform plus edge insets" {
     let theme = match parse_theme(value) { .Ok(v) => v, .Err(_) => { assert false; return } }
     assert theme.font == .Some(.Detailed(FontDetails { family: .Some("SF"), name: .None, size: .Some(12), weight: .None }))
     assert theme.padding == .Some(.Edges(InsetEdges { left: .Some(3), right: .None, top: .None, bottom: .Some(4) }))
+}
+
+test "merge_style merges fields, insets and icon patches like reference" {
+    let base = empty_style()
+    base.foreground = .Some("#111111")
+    base.padding = .Some(.Edges(InsetEdges { left: .Some(2), right: .Some(3), top: .None, bottom: .None }))
+    base.icon = .Some(IconStyle { color: .Some("#aaaaaa"), font: .None, size: .Some(10) })
+    let patch = empty_style()
+    patch.background = .Some("#222222")
+    patch.padding = .Some(.Edges(InsetEdges { left: .Some(5), right: .None, top: .Some(7), bottom: .None }))
+    patch.icon = .Some(IconStyle { color: .Some("#bbbbbb"), font: .None, size: .None })
+    let merged = merge_style(base, patch)
+    assert merged.foreground == .Some("#111111")
+    assert merged.background == .Some("#222222")
+    let .Some(.Edges(padding)) = merged.padding else { assert false; return }
+    assert padding.left == .Some(5)
+    assert padding.right == .Some(3)
+    assert padding.top == .Some(7)
+    assert padding.bottom == .None
+    let .Some(icon) = merged.icon else { assert false; return }
+    assert icon.color == .Some("#bbbbbb")
+    assert icon.size == .Some(10)
+    let replaced = empty_style()
+    replaced.padding = .Some(.Uniform(9))
+    let patch = empty_style()
+    patch.padding = .Some(.Edges(InsetEdges { left: .Some(1), right: .None, top: .None, bottom: .None }))
+    let merged = merge_style(replaced, patch)
+    let .Some(.Edges(padding)) = merged.padding else { assert false; return }
+    assert padding.left == .Some(1)
+    assert padding.right == .Some(9)
+    assert padding.top == .Some(9)
+    assert padding.bottom == .Some(9)
+    let patch = empty_style()
+    patch.padding = .Some(.Uniform(4))
+    let merged = merge_style(merged, patch)
+    assert merged.padding == .Some(.Uniform(4))
 }

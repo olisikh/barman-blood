@@ -24,6 +24,41 @@ priv struct ItemViews {
     align: barman_blood.style_model.TextAlign
 }
 
+priv struct Interaction {
+    hovered_item: Option<str>
+    pressed_item: Option<str>
+    hovered_path: Option<Vec<u64>>
+    pressed_path: Option<Vec<u64>>
+}
+
+priv struct ItemInteraction {
+    hovered: bool
+    pressed: bool
+    hovered_path: Option<Vec<u64>>
+    pressed_path: Option<Vec<u64>>
+}
+
+fn no_interaction() -> Interaction {
+    Interaction { hovered_item: .None, pressed_item: .None, hovered_path: .None, pressed_path: .None }
+}
+
+fn option_str_matches(value: Option<str>, expected: str) -> bool {
+    if value is .Some(found) { return found == expected }
+    false
+}
+
+fn clone_opt_path(value: Option<Vec<u64>>) -> Option<Vec<u64>> {
+    match value {
+        .Some(path) => .Some(path.clone()),
+        .None => .None,
+    }
+}
+
+fn path_matches(path: Vec<u64>, expected: Option<Vec<u64>>) -> bool {
+    if expected is .Some(target) { return path == target }
+    false
+}
+
 fn flatten_text(content: barman_blood.content_model.Content) -> str {
     match content {
         .Text { text, .. } => text.clone(),
@@ -77,7 +112,7 @@ fn icon_px(style: barman_blood.style_model.ResolvedStyle) -> f64 {
     }
 }
 
-fn resolve_item_style(move foreground: str, item: barman_blood.content_model.Item) -> barman_blood.style_model.ResolvedStyle {
+fn resolve_item_style(move foreground: str, item: barman_blood.content_model.Item, hovered: bool, pressed: bool) -> barman_blood.style_model.ResolvedStyle {
     let resolved = barman_blood.style_model.initial(foreground)
     if item.foreground is .Some(value) { resolved.foreground = value.clone() }
     if item.background is .Some(value) { resolved.background = .Some(value.clone()) }
@@ -88,6 +123,16 @@ fn resolve_item_style(move foreground: str, item: barman_blood.content_model.Ite
         resolved.padding_bottom = item.padding
     }
     barman_blood.style_model.apply_style(mut resolved, item.style.clone())
+    if hovered {
+        if item.states.lookup("hover") is .Some(state_style) {
+            barman_blood.style_model.apply_style(mut resolved, state_style)
+        }
+    }
+    if pressed {
+        if item.states.lookup("pressed") is .Some(state_style) {
+            barman_blood.style_model.apply_style(mut resolved, state_style)
+        }
+    }
     if item.state is .Some(name) {
         if item.states.lookup(name) is .Some(state_style) {
             barman_blood.style_model.apply_style(mut resolved, state_style)
@@ -96,9 +141,12 @@ fn resolve_item_style(move foreground: str, item: barman_blood.content_model.Ite
     resolved
 }
 
-fn resolve_node_style_for(parent: barman_blood.style_model.ResolvedStyle, meta: barman_blood.content_model.NodeMeta) -> barman_blood.style_model.ResolvedStyle {
+fn resolve_node_style_for(parent: barman_blood.style_model.ResolvedStyle, meta: barman_blood.content_model.NodeMeta, hovered: bool, pressed: bool) -> barman_blood.style_model.ResolvedStyle {
     let fallback = parent.clone()
-    match barman_blood.style_model.resolve_node_style(move parent.clone(), meta.style, meta.states, meta.state, .None, []) {
+    let active: Vec<str> = []
+    if hovered { active.push("hover") }
+    if pressed { active.push("pressed") }
+    match barman_blood.style_model.resolve_node_style(move parent.clone(), meta.style, meta.states, meta.state, .None, active.view_of()) {
         .Ok(resolved) => resolved,
         .Err(_) => barman_blood.style_model.inherited_resolved(move fallback),
     }
@@ -119,15 +167,21 @@ fn add_glyph_leaf(window: u64, text: str, color: str, font_size: f64, mut views:
     }
 }
 
-fn add_leaf(window: u64, content: barman_blood.content_model.Content, parent: barman_blood.style_model.ResolvedStyle, mut views: Vec<LeafView>, mut metrics: Vec<barman_blood.content_layout.ContentMetrics>) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+fn add_leaf(window: u64, content: barman_blood.content_model.Content, parent: barman_blood.style_model.ResolvedStyle, path: Vec<u64>, hovered_path: Option<Vec<u64>>, pressed_path: Option<Vec<u64>>, mut views: Vec<LeafView>, mut metrics: Vec<barman_blood.content_layout.ContentMetrics>) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let meta = match content.clone() {
         .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta,
     }
-    let style = resolve_node_style_for(parent, meta)
+    let node_hovered = path_matches(path, hovered_path)
+    let node_pressed = path_matches(path, pressed_path)
+    let style = resolve_node_style_for(parent, meta, node_hovered, node_pressed)
     match content {
         .Row { children, .. } | .Column { children, .. } => {
+            let child_index: u64 = 0
             for child in children {
-                add_leaf(window, child, style.clone(), mut views, mut metrics)?
+                let child_path = path.clone()
+                child_path.push(child_index)
+                add_leaf(window, child, style.clone(), child_path, clone_opt_path(hovered_path), clone_opt_path(pressed_path), mut views, mut metrics)?
+                child_index += 1
             }
         },
         .Text { text, .. } => {
@@ -179,11 +233,11 @@ fn add_leaf(window: u64, content: barman_blood.content_model.Content, parent: ba
     }
 }
 
-fn build_item_views(window: u64, foreground: str, item: barman_blood.content_model.Item) -> ItemViews needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
-    let style = resolve_item_style(foreground.clone(), item.clone())
+fn build_item_views(window: u64, foreground: str, item: barman_blood.content_model.Item, interaction: ItemInteraction) -> ItemViews needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+    let style = resolve_item_style(foreground.clone(), item.clone(), interaction.hovered, interaction.pressed)
     let views: Vec<LeafView> = []
     let metrics: Vec<barman_blood.content_layout.ContentMetrics> = []
-    add_leaf(window, item.content.clone(), style.clone(), mut views, mut metrics)?
+    add_leaf(window, item.content.clone(), style.clone(), Vec.new<u64>(), clone_opt_path(interaction.hovered_path), clone_opt_path(interaction.pressed_path), mut views, mut metrics)?
     let content_size = barman_blood.content_layout.measure_content(item.content.clone(), metrics.view_of())
     let border = match style.border.clone() {
         .Some(value) => value.width.to_f64(),
@@ -218,7 +272,7 @@ fn build_item_views(window: u64, foreground: str, item: barman_blood.content_mod
     }
 }
 
-fn fill_window(window: u64, screen_width: f64, report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, foreground: str) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+fn fill_window(window: u64, screen_width: f64, report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, foreground: str, interaction: Interaction) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let groups_views: Vec<Vec<ItemViews>> = []
     let totals: [f64; 3] = [0.0, 0.0, 0.0]
     for g in 0..3 {
@@ -229,7 +283,12 @@ fn fill_window(window: u64, screen_width: f64, report: barman_blood.local_inspec
             for id in group {
                 let .Some(item) = find_item(report.items.view_of(), id) else { continue }
                 if !item.visible { continue }
-                let built = build_item_views(window, foreground.clone(), item)?
+                let hovered = option_str_matches(interaction.hovered_item, id)
+                let pressed = option_str_matches(interaction.pressed_item, id)
+                let hovered_path: Option<Vec<u64>> = if hovered { clone_opt_path(interaction.hovered_path) } else { .None }
+                let pressed_path: Option<Vec<u64>> = if pressed { clone_opt_path(interaction.pressed_path) } else { .None }
+                let item_interaction = ItemInteraction { hovered, pressed, hovered_path, pressed_path }
+                let built = build_item_views(window, foreground.clone(), item, item_interaction)?
                 total += built.total_width
                 list.push(built)
             }
@@ -291,7 +350,7 @@ fn fill_window(window: u64, screen_width: f64, report: barman_blood.local_inspec
 pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, background: str, foreground: str) -> u64 needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let window = barman_blood.appkit_bar.open_with(height, background, foreground.clone())?
     let frame = barman_blood.appkit_bar.window_frame(window)
-    fill_window(window, frame.size.width, report, height, padding, foreground)?
+    fill_window(window, frame.size.width, report, height, padding, foreground, no_interaction())?
     window
 }
 
@@ -304,7 +363,7 @@ pub fn render_screens(report: barman_blood.local_inspection.Inspection, displays
         let frame = pair.0
         let visible = pair.1
         let window = barman_blood.appkit_bar.open_on_frame(frame, visible, height, background.clone(), foreground.clone())?
-        fill_window(window, frame.size.width, report.clone(), height, padding, foreground.clone())?
+        fill_window(window, frame.size.width, report.clone(), height, padding, foreground.clone(), no_interaction())?
         windows.push(window)
     }
     windows
@@ -329,4 +388,64 @@ test "icon size follows icon size and font fallbacks" {
     let font_style = barman_blood.style_model.initial("#ffffff")
     font_style.font = .Some(.Detailed(barman_blood.style_model.FontDetails { family: .None, name: .None, size: .Some(18), weight: .None }))
     assert icon_px(font_style) == 18.0
+}
+
+fn interaction_item() -> barman_blood.content_model.Item {
+    barman_blood.content_model.Item {
+        id: "time",
+        position: .Right,
+        content: .Text { meta: barman_blood.content_model.empty_meta(), text: "12:00" },
+        visible: true,
+        padding: 0,
+        foreground: .Some("#111111"),
+        background: .None,
+        display: .None,
+        style: barman_blood.style_model.empty_style(),
+        states: Map.new<str, barman_blood.style_model.Style>(),
+        state: .None,
+        menu: [],
+        popup: .None,
+    }
+}
+
+test "item style resolves hover pressed and explicit state in reference order" {
+    let item = interaction_item()
+    let hover = barman_blood.style_model.empty_style()
+    hover.foreground = .Some("#222222")
+    let pressed = barman_blood.style_model.empty_style()
+    pressed.foreground = .Some("#333333")
+    let active = barman_blood.style_model.empty_style()
+    active.foreground = .Some("#444444")
+    item.states.insert("hover", hover)
+    item.states.insert("pressed", pressed)
+    item.states.insert("active", active)
+    assert resolve_item_style("#ffffff", item.clone(), false, false).foreground == "#111111"
+    assert resolve_item_style("#ffffff", item.clone(), true, false).foreground == "#222222"
+    assert resolve_item_style("#ffffff", item.clone(), false, true).foreground == "#333333"
+    assert resolve_item_style("#ffffff", item.clone(), true, true).foreground == "#333333"
+    item.state = .Some("active")
+    assert resolve_item_style("#ffffff", item, true, true).foreground == "#444444"
+}
+
+test "node style resolves hover and pressed states from host context" {
+    let meta = barman_blood.content_model.empty_meta()
+    let hover = barman_blood.style_model.empty_style()
+    hover.foreground = .Some("#222222")
+    let pressed = barman_blood.style_model.empty_style()
+    pressed.foreground = .Some("#333333")
+    meta.states.insert("hover", hover)
+    meta.states.insert("pressed", pressed)
+    let parent = barman_blood.style_model.initial("#ffffff")
+    assert resolve_node_style_for(parent.clone(), meta.clone(), false, false).foreground == "#ffffff"
+    assert resolve_node_style_for(parent.clone(), meta.clone(), true, false).foreground == "#222222"
+    assert resolve_node_style_for(parent.clone(), meta.clone(), true, true).foreground == "#333333"
+    meta.state = .Some("pressed")
+    assert resolve_node_style_for(parent, meta, false, false).foreground == "#333333"
+}
+
+test "path matching follows nested content indices" {
+    let hovered: Option<Vec<u64>> = .Some([1, 0])
+    assert path_matches([1, 0], hovered)
+    assert !path_matches([1], hovered)
+    assert !path_matches([], .None)
 }
