@@ -24,7 +24,7 @@ fn host_status(socket: str) -> Result<Option<str>, str> needs { std.sys.Env, std
         .Ok(value) => .Ok(.Some(value.encode())),
         .Err(message) => {
             // A missing file or refused stale socket means no host is listening.
-            if message.contains("code: 2 }") || message.contains("code: 61 }") { return .Ok(.None) }
+            if message.contains("os error 2") || message.contains("os error 61") || message.contains("code: 2 }") || message.contains("code: 61 }") { return .Ok(.None) }
             .Err(message)
         },
     }
