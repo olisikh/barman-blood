@@ -312,17 +312,17 @@ pub fn resolve_popup_style(move foreground: str, theme: Theme, plugin: Option<(S
     .Ok(resolved)
 }
 
-pub fn resolve_content_style(parent: ResolvedStyle, style: Option<Style>) -> Result<ResolvedContentStyle, str> {
+pub fn resolve_content_style(move parent: ResolvedStyle, style: Option<Style>) -> Result<ResolvedContentStyle, str> {
     let out = ResolvedContentStyle { font: parent.font, icon_font: parent.icon_font, icon_color: parent.icon_color, icon_size: parent.icon_size, foreground: parent.foreground }
     if style is .Some(s) {
         if validate_style(s.clone()) is .Err(e) { return .Err(e) }
-        if s.font is .Some(v) { out.font = .Some(v) }
+        if s.font is .Some(v) { out.font = .Some(v.clone()) }
         if s.icon is .Some(icon) {
-            if icon.color is .Some(v) { out.icon_color = .Some(v) }
-            if icon.font is .Some(v) { out.icon_font = .Some(v) }
+            if icon.color is .Some(v) { out.icon_color = .Some(v.clone()) }
+            if icon.font is .Some(v) { out.icon_font = .Some(v.clone()) }
             if icon.size is .Some(v) { out.icon_size = .Some(v) }
         }
-        if s.foreground is .Some(v) { out.foreground = v }
+        if s.foreground is .Some(v) { out.foreground = v.clone() }
     }
     validate_content_resolved(out.clone())
     .Ok(out)

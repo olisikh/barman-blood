@@ -16,7 +16,12 @@ extern service DaemonClientSys {
 /// absent deadlines use the reference client's 60-second timeout.
 pub fn request_at_deadline(path: str, command: str, management_json: Option<str>, on_progress: fn(str) -> (), deadline_ns: Option<u64>) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
     let fd = std.os.unix_connect(path) catch {
-        e => { return .Err("cannot connect to Barman: ${e}") }
+        e => {
+            if e.code == 2 { return .Err("cannot connect to Barman: No such file or directory (os error 2)") }
+            if e.code == 61 { return .Err("cannot connect to Barman: Connection refused (os error 61)") }
+            if e.code == 13 { return .Err("cannot connect to Barman: Permission denied (os error 13)") }
+            return .Err("cannot connect to Barman: ${e}")
+        }
     }
     defer std.os.close_quiet(move fd)
     let deadline = deadline_ns ?? (std.sys.Clock.now() + DEFAULT_TIMEOUT_NS)

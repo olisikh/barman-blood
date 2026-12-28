@@ -87,3 +87,7 @@ check server install --plist
 check server status --unknown
 check server status --plist
 check server status --config
+check server reload --unknown
+check server plugins --unknown
+check server reload --plist
+check server plugins --config
