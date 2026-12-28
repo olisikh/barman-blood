@@ -17,6 +17,7 @@ struct Session {
     pid: u32
     config_path: str
     bar: barman_blood.bar_config.BarConfig
+    style_context: barman_blood.bar_render.StyleContext
     animation_schedule: std.BTreeMap<str, barman_blood.plugin_runtime.AnimationSlot>
     next_tick: u64
     next_screen_check: u64
@@ -213,7 +214,7 @@ fn refresh_changed(mut session: Session, changed: [str]) -> Result<(), str> need
     let index: u64 = 0
     while index < session.panels.len() {
         let old = session.panels[index].clone()
-        match barman_blood.bar_render.refresh_panel_with_interaction(old, session.items.view_of(), changed, session.bar.foreground.clone(), spec.clone()) {
+        match barman_blood.bar_render.refresh_panel_with_context(old, session.items.view_of(), changed, session.bar.foreground.clone(), spec.clone(), session.style_context.clone()) {
             .Ok(updated) => session.panels[index] = updated,
             .Err(_) => return .Err("cannot refresh bar panel"),
         }
@@ -363,12 +364,12 @@ fn sync_popup(mut session: Session) -> Result<(), str> needs { barman_blood.appk
     let interaction = popup_interaction(session, open.item)
     if session.popup is .Some(old) {
         let old_panel = old.clone()
-        match barman_blood.bar_render.refresh_popup_panel(old_panel, owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction) {
+        match barman_blood.bar_render.refresh_popup_panel(old_panel, owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone()) {
             .Ok(updated) => { session.popup = .Some(updated) },
             .Err(_) => return .Err("cannot refresh popup panel"),
         }
     } else {
-        match barman_blood.bar_render.render_popup_panel(owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction) {
+        match barman_blood.bar_render.render_popup_panel(owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone()) {
             .Ok(created) => { session.popup = .Some(created) },
             .Err(_) => return .Err("cannot open popup panel"),
         }
@@ -639,7 +640,7 @@ fn run_loop(mut server: barman_blood.daemon_runtime.HostServer, mut session: Ses
                 session.popup = .None
                 session.state = barman_blood.bar_interaction.new_state()
                 let spec = barman_blood.bar_render.interaction_from_selection(session.state, session.items.view_of())
-                match barman_blood.bar_render.render_panels_for_groups(session.groups.view_of(), session.items.view_of(), displays_all, session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec) {
+                match barman_blood.bar_render.render_panels_for_groups(session.groups.view_of(), session.items.view_of(), displays_all, session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec, session.style_context.clone()) {
                     .Ok(next_panels) => {
                         for old_panel in session.panels { barman_blood.bar_render.close_panel(old_panel) }
                         session.panels = next_panels
@@ -679,6 +680,7 @@ fn close_session(move session: Session) needs { barman_blood.appkit_bar.ObjC } {
         pid: _,
         config_path: _,
         bar: _,
+        style_context: _,
         animation_schedule: _,
         next_tick: _,
         next_screen_check: _,
@@ -704,6 +706,19 @@ fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
     }
+    let theme = match layered.value.get("theme") {
+        .Some(value) => barman_blood.style_model.parse_theme(value)?,
+        .None => barman_blood.style_model.empty_theme(),
+    }
+    let item_configs: Vec<(str, barman_blood.style_model.ItemConfig)> = []
+    if layered.value.get("items") is .Some(raw_items) {
+        let .Table(entries) = raw_items else { return .Err("items must be a TOML table") }
+        for entry in entries {
+            let config = barman_blood.content_model.parse_item(entry.value.clone())?
+            item_configs.push((entry.key.clone(), config))
+        }
+    }
+    let style_context = barman_blood.bar_render.StyleContext { theme, item_configs }
     let entries: Vec<(str, Option<toml.Value>)> = []
     for report_pkg in report.package_reports.clone() {
         if report_pkg.id is .Some(id) {
@@ -718,7 +733,7 @@ fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.
     }
     register_package_fonts(report.clone())
     let displays_all = match bar.displays { .All => true, .Active => false }
-    let panels = match barman_blood.bar_render.render_panels(report.clone(), displays_all, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone()) {
+    let panels = match barman_blood.bar_render.render_panels_with_context(report.clone(), displays_all, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone(), barman_blood.bar_render.no_interaction(), style_context.clone()) {
         .Ok(value) => value,
         .Err(_) => {
             barman_blood.plugin_runtime.close_plugin_set(move plugin_set)
@@ -757,6 +772,7 @@ fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.
         pid,
         config_path: config_path.clone(),
         bar,
+        style_context,
         animation_schedule,
         next_tick: now + TICK_NS,
         next_screen_check: now + 250_000_000,
