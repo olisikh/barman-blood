@@ -81,3 +81,6 @@ check config check --config "$work/dir/config.toml"
 check config check --config "$work/no-newline.toml"
 check config check --config
 check config check --unknown
+check server install --unknown
+check server install --config
+check server install --plist
