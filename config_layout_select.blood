@@ -66,8 +66,7 @@ fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
     true
 }
 
-pub fn select_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
-    let opts = parse_args(args)?
+fn select_command_impl(opts: SelectArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let config_path = match opts.config {
         .Some(value) => value,
         .None => barman_blood.default_config_path()?,
@@ -133,6 +132,16 @@ pub fn select_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.
     .Ok("layout updated; Barman is not running\n")
 }
 
+
+pub fn select_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+    let opts = parse_args(args)?
+    let running = barman_blood.host_reload.is_running()
+    let result = select_command_impl(opts)
+    match result {
+        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
+        .Ok(value) => .Ok(value),
+    }
+}
 test "select parser requires plugin id and valid widgets" {
     provide { std.sys.Host } {
         assert parse_args([]).is_err()

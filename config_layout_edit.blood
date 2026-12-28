@@ -113,8 +113,7 @@ fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
     true
 }
 
-pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
-    let opts = parse_args(args)?
+fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
     let config_path = match opts.config {
         .Some(value) => value,
         .None => barman_blood.default_config_path()?,
@@ -163,6 +162,16 @@ pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sy
     .Ok("layout updated; Barman is not running")
 }
 
+
+pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+    let opts = parse_args(args)?
+    let running = barman_blood.host_reload.is_running()
+    let result = move_command_impl(opts)
+    match result {
+        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
+        .Ok(value) => .Ok(value),
+    }
+}
 test "layout parser enforces target grammar" {
     provide { std.sys.Host } {
         assert parse_args([]).is_err()

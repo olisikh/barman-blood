@@ -116,8 +116,7 @@ fn progress_line(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(text) catch { _ => () }
 }
 
-pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
-    let opts = parse_args(args)?
+fn update_command_impl(opts: UpdateArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let config_path = match opts.config {
         .Some(value) => value,
         .None => barman_blood.default_config_path()?,
@@ -237,6 +236,16 @@ pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.
     }
 }
 
+
+pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+    let opts = parse_args(args)?
+    let running = barman_blood.host_reload.is_running()
+    let result = update_command_impl(opts)
+    match result {
+        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
+        .Ok(value) => .Ok(value),
+    }
+}
 test "update parser accepts optional id and verbose" {
     provide { std.sys.Host } {
         assert parse_args(["update"]).is_ok()

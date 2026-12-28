@@ -1,5 +1,13 @@
 namespace barman_blood.host_reload
 
+pub fn is_running() -> bool needs { std.sys.Env, std.os.Libc } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return false }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    let fd = std.os.unix_connect(socket) catch { _ => return false }
+    std.os.close_quiet(move fd)
+    true
+}
+
 /// Ask a running host to reload its config/panel. Returns false when no host
 /// is running, true after the reloaded host answers status.
 pub fn reload_if_running() -> Result<bool, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
