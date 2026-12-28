@@ -76,3 +76,8 @@ check config view --config "$work/view.toml" --yaml
 check config view --config "$work/view.toml" --json --yaml
 check config view --unknown
 check config view --config
+check config check --config "$work/missing"
+check config check --config "$work/dir/config.toml"
+check config check --config "$work/no-newline.toml"
+check config check --config
+check config check --unknown

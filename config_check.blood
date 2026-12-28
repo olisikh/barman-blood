@@ -1,0 +1,69 @@
+namespace barman_blood.config_check
+
+fn empty_array(value: Option<toml.Value>, name: str) -> Result<bool, str> {
+    match value {
+        .None => .Ok(true),
+        .Some(.Array { items }) => .Ok(items.is_empty()),
+        .Some(_) => .Err("${name} must be an array"),
+    }
+}
+
+fn empty_table(value: Option<toml.Value>, name: str) -> Result<bool, str> {
+    match value {
+        .None => .Ok(true),
+        .Some(.Table { entries }) => .Ok(entries.is_empty()),
+        .Some(_) => .Err("${name} must be a TOML table"),
+    }
+}
+
+fn layout_is_empty(value: Option<toml.Value>) -> Result<bool, str> {
+    match value {
+        .None => .Ok(true),
+        .Some(.Table { entries }) => {
+            for entry in entries {
+                let entry = entry.clone()
+                if empty_array(.Some(entry.value), "layout.${entry.key}")? == false { return .Ok(false) }
+            }
+            .Ok(true)
+        },
+        .Some(_) => .Err("layout must be a TOML table"),
+    }
+}
+
+/// Validate syntax and schema for configurations with no packages, plugins,
+/// items or visible layout entries. Those configurations inspect to an empty
+/// report and produce the exact reference success line. Configurations that
+/// need package/plugin resolution fail explicitly until inspection is ported.
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+    let raw = barman_blood.config_argument(args)?
+    let snapshot = barman_blood.config_snapshot.snapshot_layered(raw)?
+    let user = match snapshot.user { .Some(text) => text, .None => "" }
+    let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
+    barman_blood.core_config.validate_value(layered.value.clone())?
+    let packages = empty_array(layered.value.get("packages"), "packages")?
+    let layout = layout_is_empty(layered.value.get("layout"))?
+    let plugins = empty_table(layered.value.get("plugins"), "plugins")?
+    let items = empty_table(layered.value.get("items"), "items")?
+    if !(packages && layout && plugins && items) {
+        return .Err("config check with packages, plugins, items or layout is not implemented yet")
+    }
+    .Ok("configuration OK: 0 package(s), 0 visible item(s)\n")
+}
+
+test "empty, bar and theme configurations match reference success" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${temp.path()}/config.toml"
+        provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+            std.sys.write_text(path, "[bar]\nheight = 30\n[theme]\nforeground = \"red\"\n")?
+            assert command(["--config", path.clone()]) == .Ok("configuration OK: 0 package(s), 0 visible item(s)\n")
+            std.sys.write_text(path, "packages = []\n[layout]\nleft = []\n")?
+            assert command(["--config", path.clone()]).is_ok()
+            std.sys.write_text(path, "packages = [\"one\"]\n")?
+            assert command(["--config", path.clone()]).is_err()
+            std.sys.write_text(path, "bar = 5\n")?
+            assert command(["--config", path.clone()]).is_err()
+        }
+    }
+}

@@ -4,7 +4,7 @@ This repository is the **initial bootstrap** for a planned rewrite of Barman in 
 
 ## Current scope
 
-The Blood CLI implements top-level usage, `server --help`, `config path`, basic `config show`, and stored `config view` (TOML, JSON and YAML). `config view --effective` and other commands fail explicitly while their implementations are ported. Internal, not-yet-wired components cover configuration schemas and layering, safe snapshots and transaction recovery, layout, launch-agent formatting, IPC framing, Lua 5.4 and AppKit. This is only a starting point; no Rust implementation has been copied into this repository.
+The Blood CLI implements top-level usage, `server --help`, `config path`, basic `config show`, stored `config view` (TOML, JSON and YAML), and basic `config check` for configurations without package/plugin/layout content. `config view --effective` and other commands fail explicitly while their implementations are ported. Internal, not-yet-wired components cover configuration schemas and layering, safe snapshots and transaction recovery, layout, launch-agent formatting, IPC framing, Lua 5.4 and AppKit. This is only a starting point; no Rust implementation has been copied into this repository.
 
 ## Build and test
 
