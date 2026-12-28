@@ -30,6 +30,15 @@ fn layout_is_empty(value: Option<toml.Value>) -> Result<bool, str> {
     }
 }
 
+/// True when inspection has no packages, plugins, items or visible layout.
+pub fn has_empty_runtime(value: toml.Value) -> Result<bool, str> {
+    let packages = empty_array(value.get("packages"), "packages")?
+    let layout = layout_is_empty(value.get("layout"))?
+    let plugins = empty_table(value.get("plugins"), "plugins")?
+    let items = empty_table(value.get("items"), "items")?
+    .Ok(packages && layout && plugins && items)
+}
+
 /// Validate syntax and schema for configurations with no packages, plugins,
 /// items or visible layout entries. Those configurations inspect to an empty
 /// report and produce the exact reference success line. Configurations that
@@ -40,11 +49,7 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
     let user = match snapshot.user { .Some(text) => text, .None => "" }
     let layered = barman_blood.config_layers.parse(user, snapshot.defaults)?
     barman_blood.core_config.validate_value(layered.value.clone())?
-    let packages = empty_array(layered.value.get("packages"), "packages")?
-    let layout = layout_is_empty(layered.value.get("layout"))?
-    let plugins = empty_table(layered.value.get("plugins"), "plugins")?
-    let items = empty_table(layered.value.get("items"), "items")?
-    if !(packages && layout && plugins && items) {
+    if !has_empty_runtime(layered.value.clone())? {
         return .Err("config check with packages, plugins, items or layout is not implemented yet")
     }
     .Ok("configuration OK: 0 package(s), 0 visible item(s)\n")
