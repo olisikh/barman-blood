@@ -123,6 +123,14 @@ pub fn main() -> u8 {
                     .Err(message) => error(message),
                 }
             }
+        } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "move" {
+            let options = args.slice(3, args.len())
+            provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
+                match barman_blood.config_layout_edit.move_command(options.view_of()) {
+                    .Ok(message) => CommandResult { message, exit_code: 0 },
+                    .Err(message) => error(message),
+                }
+            }
         } else if args.len() >= 3 && args[0] == "config" && args[1] == "layout" && args[2] == "show" {
             let options = args.slice(3, args.len())
             provide { std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {

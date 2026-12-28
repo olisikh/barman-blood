@@ -16,6 +16,11 @@ fn layout_entries(value: toml.Value, name: str) -> Result<Vec<str>, str> {
     .Ok([])
 }
 
+/// Read one layout section's string array from a layout table.
+pub fn section(value: toml.Value, name: str) -> Result<Vec<str>, str> {
+    layout_entries(value, name)
+}
+
 /// Read-only layout inspection from the layered configuration.
 pub fn show(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.config_snapshot.ConfigSnapshotFlock } {
     let raw = barman_blood.config_argument(args)?
