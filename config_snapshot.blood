@@ -80,7 +80,41 @@ pub extern service ConfigSnapshotFlock {
     fn flock(fd: i32, operation: i32) -> i32 = "flock"
 }
 
-fn read_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+/// Configuration file contents after safe snapshots of both layers.
+pub struct LayeredSnapshot {
+    pub user: Option<str>
+    pub defaults: Option<str>
+}
+
+/// Snapshot the user file and its optional sibling `default.toml`. The user
+/// snapshot is read first (including its lock protocol), then defaults, matching
+/// the reference load order. Both paths are checked for ordinary files.
+pub fn snapshot_layered(path: str) -> Result<LayeredSnapshot, str> needs { std.sys.Fs, std.os.Libc, ConfigSnapshotFlock } {
+    let user = snapshot_optional(path)?
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    let defaults_path = std.path.join(parent, "default.toml")
+    let defaults = read_defaults(defaults_path)?
+    .Ok(LayeredSnapshot { user, defaults })
+}
+
+fn read_defaults(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(.None),
+        std.sys.IoError { kind, .. } => return .Err("inspect defaults ${path}: ${kind}"),
+    }
+    let resolved = std.path.resolve(path) catch {
+        e => return .Err("inspect defaults ${path}: ${e.kind}"),
+    }
+    let metadata = std.sys.Fs.stat(resolved) catch {
+        e => return .Err("inspect defaults ${path}: ${e.kind}"),
+    }
+    if metadata.kind != .File {
+        return .Err("defaults path ${path} is not a file")
+    }
+    read_optional(path)
+}
+
+pub fn read_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
             // A dangling symlink is an error, not an absent configuration.
@@ -96,6 +130,34 @@ fn read_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
         std.Malformed { at } => return .Err("invalid config encoding at byte ${at}"),
     }
     .Ok(.Some(text))
+}
+
+test "layered snapshot keeps both layers and rejects non-file defaults" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("barman-config-layers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = "${temp.path()}/config.toml"
+        let defaults = "${temp.path()}/default.toml"
+        provide { std.os.Libc, ConfigSnapshotFlock } {
+            let empty = match snapshot_layered(config) {
+                .Ok(value) => value,
+                .Err(_) => { assert false; return },
+            }
+            assert empty.user == .None
+            assert empty.defaults == .None
+            std.sys.write_text(defaults, "base\n")?
+            std.sys.write_text(config, "user\n")?
+            let both = match snapshot_layered(config) {
+                .Ok(value) => value,
+                .Err(_) => { assert false; return },
+            }
+            assert both.user == .Some("user\n")
+            assert both.defaults == .Some("base\n")
+            std.sys.Fs.remove(defaults)?
+            std.sys.Fs.create_dir(defaults)?
+            assert snapshot_layered(config).is_err()
+        }
+    }
 }
 
 test "missing and empty config remain distinct" {

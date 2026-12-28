@@ -29,6 +29,18 @@ pub fn parse(user_text: str, defaults_text: Option<str>) -> Result<barman_blood.
     .Ok(config)
 }
 
+/// Validate a bar section that has already been merged with defaults.
+pub fn parse_value(bar: Option<toml.Value>) -> Result<barman_blood.bar_config.BarConfig, str> {
+    let config = barman_blood.bar_config.defaults()
+    if bar is .Some(value) {
+        if apply_bar(mut config, value, .None) is .Err(e) { return .Err(e) }
+    }
+    match barman_blood.bar_config.validate(config) {
+        .Err(e) => .Err(e),
+        .Ok(_) => .Ok(config),
+    }
+}
+
 fn apply_bar(mut config: barman_blood.bar_config.BarConfig, bar: toml.Value, shadowed: Option<toml.Value>) -> Result<(), str> {
     let fields = match bar {
         .Table(entries) => entries,

@@ -11,6 +11,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/dir"
 printf 'value = 1\n' > "$work/dir/config.toml"
+printf 'packages = ["one", "two"]\nactive = true\nname = "a\\"b\\\\c\\n\\t"\n[bar]\nheight=30\nbackground="#fff"\n[layout]\nleft=["a","b"]\n[plugins.clock]\narr=[1,2]\n[t]\nwhen=1979-05-27T07:32:00Z\n' > "$work/view.toml"
 printf 'value = 1' > "$work/no-newline.toml"
 : > "$work/empty.toml"
 ln -s "$work/dir/config.toml" "$work/link"
@@ -65,3 +66,13 @@ check config show --config "$work/dir"
 check config show --config
 check config show --unknown
 check config show --config first -c "$work/dir/config.toml"
+check config view --config "$work/missing"
+check config view --config "$work/missing" --json
+check config view --config "$work/missing" --yaml
+check config view --config "$work/view.toml"
+check config view --config "$work/view.toml" --toml
+check config view --config "$work/view.toml" --json
+check config view --config "$work/view.toml" --yaml
+check config view --config "$work/view.toml" --json --yaml
+check config view --unknown
+check config view --config

@@ -1,4 +1,4 @@
-namespace barman_blood
+namespace barman_blood.package_spec
 
 pub enum PackageSpec {
     Single(str),

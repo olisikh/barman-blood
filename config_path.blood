@@ -1,5 +1,12 @@
 namespace barman_blood
 
+pub fn default_config_path() -> Result<str, str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        return .Err("HOME is not set; pass --config PATH")
+    }
+    .Ok(std.path.join(home, ".config/barman/config.toml"))
+}
+
 pub fn config_argument(args: [str]) -> Result<str, str> needs { std.sys.Env } {
     let path: Option<str> = .None
     let index: u64 = 0
@@ -18,12 +25,7 @@ pub fn config_argument(args: [str]) -> Result<str, str> needs { std.sys.Env } {
     }
     match path {
         .Some(value) => .Ok(value),
-        .None => {
-            let .Some(home) = std.sys.Env.var("HOME") else {
-                return .Err("HOME is not set; pass --config PATH")
-            }
-            .Ok(std.path.join(home, ".config/barman/config.toml"))
-        },
+        .None => default_config_path(),
     }
 }
 
