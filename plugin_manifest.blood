@@ -1,0 +1,171 @@
+namespace barman_blood.plugin_manifest
+
+pub const API_VERSION: u32 = 1
+
+pub struct Manifest {
+    pub id: str,
+    pub version: str,
+    pub api_version: u32,
+    pub entrypoint: str,
+    pub defaults: Option<toml.Value>,
+}
+
+pub enum ManifestError {
+    Read(str),
+    Parse(str),
+    Invalid(str),
+    ApiVersion { package: str, found: u32, supported: u32 },
+}
+
+const ANIMATION_INTERVAL_ERROR: str = "defaults.animation_interval_ms must be an integer between 50 and 3600000"
+
+pub fn animation_interval_ms(manifest: Manifest) -> Result<Option<u64>, str> {
+    let .Some(defaults) = manifest.defaults else { return .Ok(.None) }
+    let .Some(value) = defaults.get("animation_interval_ms") else { return .Ok(.None) }
+    let .Int(interval) = value else { return .Err(ANIMATION_INTERVAL_ERROR) }
+    if interval < 50 || interval > 3_600_000 { return .Err(ANIMATION_INTERVAL_ERROR) }
+    .Ok(.Some(interval.to_u64()))
+}
+
+fn safe_package_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." || id.starts_with(".") { return false }
+    for c in id.chars() {
+        if c == '/' || c == '\\' || c == '\0' { return false }
+    }
+    true
+}
+
+fn safe_entrypoint(entrypoint: str) -> bool {
+    if entrypoint.is_empty() || entrypoint.starts_with("/") { return false }
+    for part in entrypoint.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+fn parse_u32(value: toml.Value, field: str) -> Result<u32, str> {
+    match value {
+        .Int(number) if number >= 0 && number <= std.u32.MAX.to_i64() => .Ok(number.to_u32()),
+        _ => .Err("${field} must be an unsigned 32-bit integer"),
+    }
+}
+
+pub fn parse(text: str) -> Result<Manifest, str> {
+    let value = toml.parse(text) catch { e => return .Err("invalid TOML: ${std.text.show(e)}") }
+    let .Table(entries) = value else { return .Err("plugin manifest must be a table") }
+    let id: Option<str> = .None
+    let version: Option<str> = .None
+    let api_version: Option<u32> = .None
+    let entrypoint = "init.lua"
+    let defaults: Option<toml.Value> = .None
+    for entry in entries.clone() {
+        if entry.key == "id" {
+            id = match entry.value { .Str(v) => .Some(v.clone()), _ => return .Err("id must be a string") }
+        } else if entry.key == "version" {
+            version = match entry.value { .Str(v) => .Some(v.clone()), _ => return .Err("version must be a string") }
+        } else if entry.key == "api_version" {
+            api_version = match parse_u32(entry.value, "api_version") { .Ok(value) => .Some(value), .Err(message) => return .Err(message) }
+        } else if entry.key == "entrypoint" {
+            entrypoint = match entry.value { .Str(v) => v.clone(), _ => return .Err("entrypoint must be a string") }
+        } else if entry.key == "defaults" {
+            defaults = .Some(entry.value.clone())
+        } else {
+            return .Err("unknown manifest field `${entry.key}`")
+        }
+    }
+    let .Some(plugin_id) = id else { return .Err("missing field `id`") }
+    let .Some(plugin_version) = version else { return .Err("missing field `version`") }
+    let .Some(api) = api_version else { return .Err("missing field `api_version`") }
+    if !safe_package_id(plugin_id) { return .Err("unsafe package ID `${plugin_id}`") }
+    let manifest = Manifest { id: plugin_id, version: plugin_version, api_version: api, entrypoint, defaults }
+    if animation_interval_ms(manifest.clone()) is .Err(message) { return .Err(message) }
+    .Ok(manifest)
+}
+
+/// Resolve a package directory, load `plugin.toml`, and apply load-time checks.
+pub fn load(package_path: str) -> Result<(str, Manifest), ManifestError> needs { std.sys.Fs } {
+    let package_dir = std.path.resolve(package_path) catch { _ => return .Err(.Invalid("cannot resolve package directory `${package_path}`")) }
+    let manifest_path = std.path.join(package_dir, "plugin.toml")
+    let text = std.sys.Fs.read_text(manifest_path) catch { _ => return .Err(.Read("cannot read ${manifest_path}")) }
+    let manifest = match parse(text) { .Ok(value) => value, .Err(message) => return .Err(.Parse("${manifest_path}: ${message}")) }
+    if validate_for_load(manifest.clone()) is .Err(error) { return .Err(error) }
+    .Ok((package_dir, manifest))
+}
+
+fn validate_for_load(move manifest: Manifest) -> Result<(), ManifestError> {
+    if manifest.api_version != API_VERSION {
+        return .Err(.ApiVersion { package: manifest.id, found: manifest.api_version, supported: API_VERSION })
+    }
+    if !safe_entrypoint(manifest.entrypoint) {
+        return .Err(.Invalid("entrypoint must stay inside the package directory"))
+    }
+    .Ok(())
+}
+
+/// Defaults are the base; user settings recursively replace matching leaves.
+pub fn merge_settings(move defaults: Option<toml.Value>, move user: Option<toml.Value>) -> toml.Value {
+    let base = defaults ?? toml.Value.Table { entries: [] }
+    let .Some(overlay) = user else { return base }
+    merge_value(base, overlay)
+}
+
+fn merge_value(move base: toml.Value, move overlay: toml.Value) -> toml.Value {
+    match (base, overlay) {
+        (.Table(base_entries), .Table(user_entries)) => {
+            let merged = base_entries
+            for user_entry in user_entries.clone() {
+                let found = false
+                for i in 0..merged.len() {
+                    if merged[i].key == user_entry.key {
+                        let child = merge_value(merged[i].value.clone(), user_entry.value.clone())
+                        merged[i].value = child
+                        found = true
+                        break
+                    }
+                }
+                if !found { merged.push(user_entry.clone()) }
+            }
+            .Table { entries: merged }
+        }
+        (_, value) => value,
+    }
+}
+
+test "manifest defaults and strict fields" {
+    let parsed = parse("id='clock'\nversion='1.2'\napi_version=1\n")
+    assert parsed.is_ok()
+    let .Ok(manifest) = parsed else { return }
+    assert manifest.entrypoint == "init.lua"
+    assert animation_interval_ms(manifest) == .Ok(.None)
+    assert parse("id='x'\nversion='1'\napi_version=1\nextra=true\n").is_err()
+    assert parse("id='x'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=50\n").is_ok()
+}
+
+test "invalid manifest identity api and animation interval" {
+    assert parse("id='../x'\nversion='1'\napi_version=1\n").is_err()
+    assert parse("id='x'\nversion='1'\napi_version=-1\n").is_err()
+    assert parse("id='x'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=49\n").is_err()
+    assert parse("id='x'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms='50'\n").is_err()
+    assert parse("id='x'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=3600001\n").is_err()
+    let valid = Manifest { id: "x", version: "1", api_version: 2, entrypoint: "init.lua", defaults: .None }
+    assert validate_for_load(valid).is_err()
+    assert !safe_entrypoint("../escape.lua")
+    assert !safe_entrypoint("/absolute.lua")
+    assert safe_entrypoint("nested/./init.lua")
+}
+
+test "settings merge recursively preserves defaults and replaces leaves" {
+    let base = toml.parse("name='default'\n[inner]\nkeep=true\nreplace=1\n") catch { _ => return }
+    let user = toml.parse("[inner]\nreplace=2\nadded='yes'\n") catch { _ => return }
+    let merged = merge_settings(.Some(base), .Some(user))
+    let .Some(name) = merged.get("name") else { assert false; return }
+    assert name is .Str(_)
+    let .Some(inner) = merged.get("inner") else { assert false; return }
+    let .Some(keep) = inner.get("keep") else { assert false; return }
+    let .Bool(kept) = keep else { assert false; return }
+    assert kept
+    let .Some(replace) = inner.get("replace") else { assert false; return }
+    let .Int(number) = replace else { assert false; return }
+    assert number == 2
+    assert inner.get("added") is .Some(_)
+}
