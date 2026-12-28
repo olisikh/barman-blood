@@ -23,6 +23,7 @@ printf "return {items={{id='time', content={type='text', text='12:00'}}}}\n" > "
 printf 'packages = ["%s/plugin"]\n[layout]\nleft = ["clock.time"]\n' "$work" > "$work/plugin-config.toml"
 printf 'packages = ["%s/plugin"]\n[layout]\nleft = ["clock.missing"]\n' "$work" > "$work/plugin-bad-layout.toml"
 printf 'packages = ["%s/plugin"]\n[plugins.other]\nx = 1\n' "$work" > "$work/plugin-bad-settings.toml"
+printf 'packages = ["%s/missing-package"]\n' "$work" > "$work/missing-package.toml"
 
 check() {
   set +e
@@ -116,3 +117,10 @@ check config view --config "$work/check.toml" --effective --yaml
 check config view --config "$work/plugin-config.toml" --effective
 check config view --config "$work/plugin-config.toml" --effective --json
 check config view --config "$work/plugin-config.toml" --effective --yaml
+check config check --config "$work/missing-package.toml"
+check config view --config "$work/missing-package.toml" --effective
+check config view --config "$work/missing-package.toml" --effective --json
+check config view --config "$work/missing-package.toml" --effective --yaml
+check config view --config "$work/plugin-bad-layout.toml" --effective
+check config view --config "$work/plugin-bad-layout.toml" --effective --json
+check config view --config "$work/plugin-bad-layout.toml" --effective --yaml

@@ -235,11 +235,14 @@ fn report_node(report: barman_blood.local_inspection.Inspection) -> Node {
     }
     let layout: Vec<Node> = []
     for group in report.groups.clone() { for id in group { layout.push(.Str(id.clone())) } }
-    .Obj([
-        ("packages", .Arr(packages)),
-        ("layout", .Arr(layout)),
-        ("configuration_errors", .Arr([])),
-    ])
+    let out: Node = Node.Obj([])
+    out = field(out, "packages", .Arr(packages))
+    out = field(out, "layout", .Arr(layout))
+    if report.layout_error is .Some(error) { out = field(out, "layout_error", .Str(error.clone())) }
+    let config_errors: Vec<Node> = []
+    for error in report.configuration_errors.clone() { config_errors.push(.Str(error.clone())) }
+    out = field(out, "configuration_errors", .Arr(config_errors))
+    out
 }
 
 fn json_escape(text: str) -> str {

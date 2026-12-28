@@ -14,6 +14,9 @@ pub struct Inspection {
     pub items: Vec<(str, barman_blood.content_model.Item)>
     pub groups: Vec<Vec<str>>
     pub package_reports: Vec<PackageInfo>
+    pub package_errors: Vec<str>
+    pub layout_error: Option<str>
+    pub configuration_errors: Vec<str>
 }
 
 fn config_strings(value: toml.Value, name: str) -> Result<Vec<str>, str> {
@@ -72,7 +75,32 @@ fn plugin_settings(value: toml.Value, id: str) -> Option<toml.Value> {
 /// Load local packages and validate layout membership. Git sources,
 /// plugin init execution, user item overrides and detailed package error text
 /// remain explicit gaps.
-pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn inspect_config(config_path: str, value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+    let report = inspect_config_report(config_path, value.clone())?
+    match inspection_error(report.clone()) {
+        .Some(message) => .Err(message),
+        .None => .Ok(report),
+    }
+}
+
+pub fn inspection_error(report: Inspection) -> Option<str> {
+    let combined = ""
+    for error in report.package_errors {
+        if !combined.is_empty() { combined.push("; ") }
+        combined.push(error)
+    }
+    if report.layout_error is .Some(layout) {
+        if !combined.is_empty() { combined.push("; ") }
+        combined.push(layout)
+    }
+    for error in report.configuration_errors {
+        if !combined.is_empty() { combined.push("; ") }
+        combined.push(error)
+    }
+    if combined.is_empty() { .None } else { .Some(combined) }
+}
+
+pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let specs = parse_specs(value.clone())?
     let effective = barman_blood.package_spec.effective_packages(specs.clone())
     let layout_items: Vec<barman_blood.LayoutItem> = []
@@ -193,29 +221,31 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
     if !package_errors.is_empty() {
         layout_errors.push("layout is partial because one or more packages failed")
     }
-    if !package_errors.is_empty() || !layout_errors.is_empty() || !item_errors.is_empty() {
-        let combined = ""
-        for error in package_errors {
-            if !combined.is_empty() { combined.push("; ") }
-            combined.push(error)
-        }
+    let layout_error: Option<str> = if layout_errors.is_empty() { .None } else {
+        let joined = ""
         for error in layout_errors {
-            if !combined.is_empty() { combined.push("; ") }
-            combined.push(error)
+            if !joined.is_empty() { joined.push("; ") }
+            joined.push(error)
         }
-        for error in item_errors {
-            if !combined.is_empty() { combined.push("; ") }
-            combined.push(error)
-        }
-        return .Err(combined)
+        .Some(joined)
     }
     let visible: u64 = 0
-    for group in groups_vec {
+    for group in groups_vec.clone() {
         for id in group {
             if item_visible.get_view(id) is .Some(flag) && flag { visible += 1 }
         }
     }
-    .Ok(Inspection { packages, visible_items: visible, plugin_ids, items, groups: groups_vec, package_reports })
+    .Ok(Inspection {
+        packages,
+        visible_items: visible,
+        plugin_ids,
+        items,
+        groups: groups_vec,
+        package_reports,
+        package_errors,
+        layout_error,
+        configuration_errors: item_errors,
+    })
 }
 
 test "loads a local plugin and counts visible layout items" {

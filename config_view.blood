@@ -4,7 +4,7 @@ pub enum Format { Toml, Json, Yaml }
 
 /// Parse view options and produce a stored view. Effective inspection still
 /// depends on plugin resolution and explicitly fails until that is ported.
-pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let path: Option<str> = .None
     let format = Format.Toml
     let format_set = false
@@ -44,8 +44,15 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
                 .Yaml => .Ok("packages: []\nlayout: []\nconfiguration_errors: []\n"),
             }
         }
-        let report = barman_blood.local_inspection.inspect_config(config_path, layered.value)?
-        return .Ok(barman_blood.effective_view.render(report, format))
+        let report = barman_blood.local_inspection.inspect_config_report(config_path, layered.value)?
+        let rendered = barman_blood.effective_view.render(report.clone(), format)
+        match barman_blood.local_inspection.inspection_error(report) {
+            .Some(message) => {
+                std.sys.Stdio.write_out(rendered) catch { _ => () }
+                return .Err(message)
+            },
+            .None => return .Ok(rendered),
+        }
     }
     stored(config_path, format)
 }
