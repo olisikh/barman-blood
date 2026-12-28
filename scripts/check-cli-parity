@@ -243,3 +243,22 @@ check config check --config "$work/p-undeclared-handler.toml"
 check config check --config "$work/m-empty-value.toml"
 check config check --config "$work/m-duplicate-key.toml"
 check config check --config "$work/m-unterminated-string.toml"
+printf 'packages = [{ source = "github:foo/bar", plugins = ["x"] }]\n' > "$work/lock-config.toml"
+check_lock() {
+  printf '%s' "$1" > "$work/.lock-config.toml.barman.lock"
+  check plugin check --config "$work/lock-config.toml"
+}
+check_lock 'bad toml
+'
+check_lock 'version = "x"
+'
+check_lock ''
+check_lock 'version=1
+packages={a={}}
+'
+check_lock 'version=1
+[packages.a]
+'
+check_lock 'version=1
+packages={a={revision=5}}
+'

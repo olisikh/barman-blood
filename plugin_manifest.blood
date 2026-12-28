@@ -108,7 +108,22 @@ fn locate_key(text: str, key: str) -> Option<Location> {
     .None
 }
 
-fn render_toml_error(text: str, line_no: u64, col: u64, caret: u64, message: str) -> str {
+pub fn toml_parse_message(message: str, text: str, line: u64) -> str {
+    if message == "expected a value" {
+        "invalid string\nexpected `\"`, `'`".clone()
+    } else if message == "control character in a string" {
+        "invalid basic string".clone()
+    } else if message == "duplicate key" {
+        let lines = text.split("\n")
+        let index = if line >= 1 && line <= lines.len() { line - 1 } else { 0u64 }
+        let key = lines[index].split("=")[0].trim()
+        "duplicate key `${key}` in document root".clone()
+    } else if message == "expected '=' after a key" {
+        "expected `.`, `=`".clone()
+    } else { message.clone() }
+}
+
+pub fn render_toml_error(text: str, line_no: u64, col: u64, caret: u64, message: str) -> str {
     let lines = text.split("\n")
     let line_text = if line_no >= 1 && line_no <= lines.len() {
         lines[line_no - 1].clone()
@@ -126,11 +141,76 @@ fn unknown_field_error(text: str, key: str) -> str {
     }
 }
 
-fn missing_field_error(text: str, field: str) -> str {
+pub fn missing_field_error(text: str, field: str) -> str {
     let lines = text.split("\n")
     let first = if lines.len() > 0 { lines[0].trim().clone() } else { "" }
     let caret = if first.len() == 0 { 1 } else { first.len() }
     render_toml_error(text, 1, 1, caret, "missing field `${field}`")
+}
+
+pub fn locate_key_any(text: str, key: str) -> Option<Location> {
+    let lines = text.split("\n")
+    let line_no: u64 = 0
+    for line in lines {
+        line_no += 1
+        let key_len = key.len()
+        if key_len == 0 || line.len() < key_len { continue }
+        let start: u64 = 0
+        while start + key_len <= line.len() {
+            let matched = true
+            for j in 0..key_len {
+                if std.text.byte(line, start + j) != std.text.byte(key, j) { matched = false; break }
+            }
+            if !matched { start += 1; continue }
+            let before_ok = if start == 0 { true } else {
+                let b = std.text.byte(line, start - 1)
+                !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '_'
+            }
+            if !before_ok { start += 1; continue }
+            let eq_idx = start + key_len
+            let probe = eq_idx
+            while probe < line.len() && (std.text.byte(line, probe) == ' ' || std.text.byte(line, probe) == '\t') { probe += 1 }
+            if probe >= line.len() || std.text.byte(line, probe) != '=' { start += 1; continue }
+            let value_idx = probe + 1
+            let trimmed_value = value_idx
+            while trimmed_value < line.len() && (std.text.byte(line, trimmed_value) == ' ' || std.text.byte(line, trimmed_value) == '\t') { trimmed_value += 1 }
+            let value_len: u64 = 0
+            if trimmed_value < line.len() {
+                let first = std.text.byte(line, trimmed_value)
+                if first == '"' || first == '\'' {
+                    value_len = 1
+                    while trimmed_value + value_len < line.len() {
+                        let b = std.text.byte(line, trimmed_value + value_len)
+                        value_len += 1
+                        if b == first && value_len > 1 { break }
+                    }
+                } else {
+                    while trimmed_value + value_len < line.len() {
+                        let b = std.text.byte(line, trimmed_value + value_len)
+                        if b == ' ' || b == '\t' || b == '\r' || b == ',' || b == '}' || b == ']' || b == '#' { break }
+                        value_len += 1
+                    }
+                }
+            }
+            return .Some(Location {
+                line: line_no,
+                key_col: start + 1,
+                value_col: trimmed_value + 1,
+                value_len: if value_len == 0 { 1 } else { value_len },
+                key_len,
+                line_text: line.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn wrong_type_error_any(text: str, key: str, value: toml.Value, expected: str) -> str {
+    let message = "invalid type: ${describe_type(value)}, expected ${expected}"
+    match locate_key_any(text, key) {
+        .Some(info) => render_toml_error(text, info.line, info.value_col, info.value_len, message),
+        .None => render_toml_error(text, 1, 1, 1, message),
+    }
 }
 
 fn describe_type(value: toml.Value) -> str {
@@ -145,7 +225,7 @@ fn describe_type(value: toml.Value) -> str {
     }
 }
 
-fn wrong_type_error(text: str, key: str, value: toml.Value, expected: str) -> str {
+pub fn wrong_type_error(text: str, key: str, value: toml.Value, expected: str) -> str {
     let message = "invalid type: ${describe_type(value)}, expected ${expected}"
     match locate_key(text, key) {
         .Some(info) => render_toml_error(text, info.line, info.value_col, info.value_len, message),
@@ -153,7 +233,7 @@ fn wrong_type_error(text: str, key: str, value: toml.Value, expected: str) -> st
     }
 }
 
-fn invalid_u32_error(text: str, key: str, value: toml.Value, field: str) -> str {
+pub fn invalid_u32_error(text: str, key: str, value: toml.Value, field: str) -> str {
     match value {
         .Int(number) => {
             let message = "invalid value: integer `${number}`, expected u32"
@@ -179,16 +259,7 @@ pub fn parse(text: str) -> Result<Manifest, str> {
         e => {
             let line = e.line
             let col = e.col
-            let message = if e.msg == "expected a value" {
-                "invalid string\nexpected `\"`, `'`".clone()
-            } else if e.msg == "control character in a string" {
-                "invalid basic string".clone()
-            } else if e.msg == "duplicate key" {
-                let lines = text.split("\n")
-                let index = if line >= 1 && line <= lines.len() { line - 1 } else { 0u64 }
-                let key = lines[index].split("=")[0].trim()
-                "duplicate key `${key}` in document root".clone()
-            } else { e.msg.clone() }
+            let message = toml_parse_message(e.msg.clone(), text, line)
             return .Err(render_toml_error(text, line, col, 1, message))
         },
     }
