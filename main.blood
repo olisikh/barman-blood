@@ -210,9 +210,13 @@ pub fn main() -> u8 {
         } else if args.len() >= 2 && args[0] == "config" && args[1] == "view" {
             let options = args.slice(2, args.len())
             provide { std.os.Libc, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock } {
-                match barman_blood.config_view.command(options.view_of()) {
-                    .Ok(message) => CommandResult { message, exit_code: 0 },
-                    .Err(message) => error(message),
+                provide { std.Unsafe } {
+                    provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+                        match barman_blood.config_view.command(options.view_of()) {
+                            .Ok(message) => CommandResult { message, exit_code: 0 },
+                            .Err(message) => error(message),
+                        }
+                    }
                 }
             }
         } else {

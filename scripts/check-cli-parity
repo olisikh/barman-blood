@@ -113,3 +113,6 @@ check config layout show --unknown
 check config view --config "$work/missing" --effective
 check config view --config "$work/check.toml" --effective --json
 check config view --config "$work/check.toml" --effective --yaml
+check config view --config "$work/plugin-config.toml" --effective
+check config view --config "$work/plugin-config.toml" --effective --json
+check config view --config "$work/plugin-config.toml" --effective --yaml

@@ -1,11 +1,18 @@
 namespace barman_blood.local_inspection
 
+pub struct PackageInfo {
+    pub id: str
+    pub path: str
+    pub items: Vec<barman_blood.content_model.Item>
+}
+
 pub struct Inspection {
     pub packages: u64
     pub visible_items: u64
     pub plugin_ids: Vec<str>
     pub items: Vec<(str, barman_blood.content_model.Item)>
     pub groups: Vec<Vec<str>>
+    pub package_reports: Vec<PackageInfo>
 }
 
 fn config_strings(value: toml.Value, name: str) -> Result<Vec<str>, str> {
@@ -73,6 +80,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
     let seen_packages = std.BTreeMap.new<str, bool>()
     let plugin_ids: Vec<str> = []
     let items: Vec<(str, barman_blood.content_model.Item)> = []
+    let package_reports: Vec<PackageInfo> = []
     let packages: u64 = 0
     for package in effective {
         let resolved = resolve_package_source(config_path, package.source.clone())?
@@ -83,10 +91,11 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
         let settings = plugin_settings(value.clone(), manifest.id.clone())
         if seen_packages.contains(manifest.id) { return .Err("duplicate package ID `${manifest.id}` in configuration") }
         seen_packages.insert(manifest.id.clone(), true)
-        let declaration = barman_blood.plugin_runtime.load_declaration(resolved, settings)?
+        let declaration = barman_blood.plugin_runtime.load_declaration(resolved.clone(), settings)?
         plugin_ids.push(declaration.id.clone())
+        package_reports.push(PackageInfo { id: declaration.id.clone(), path: resolved.clone(), items: declaration.items.clone() })
         packages += 1
-        for item in declaration.items {
+        for item in declaration.items.clone() {
             let qualified = "${declaration.id}.${item.id}"
             layout_items.push(barman_blood.LayoutItem { plugin: declaration.id.clone(), id: item.id.clone(), visible: item.visible })
             item_visible.insert(qualified.clone(), item.visible)
@@ -170,7 +179,7 @@ pub fn inspect_config(config_path: str, move value: toml.Value) -> Result<Inspec
             if item_visible.get_view(id) is .Some(flag) && flag { visible += 1 }
         }
     }
-    .Ok(Inspection { packages, visible_items: visible, plugin_ids, items, groups: groups_vec })
+    .Ok(Inspection { packages, visible_items: visible, plugin_ids, items, groups: groups_vec, package_reports })
 }
 
 test "loads a local plugin and counts visible layout items" {
