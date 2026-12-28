@@ -23,6 +23,11 @@ priv struct ItemViews {
     padding_bottom: f64
     border_width: f64
     align: barman_blood.style_model.TextAlign
+    rect_handle: u64
+    rect_background: Option<str>
+    rect_border_color: Option<str>
+    rect_border_width: f64
+    rect_corner_radius: f64
 }
 
 /// Hover/pressed state passed into a panel render/refresh so item and node
@@ -66,6 +71,11 @@ pub struct PlacedItemView {
     priv padding_bottom: f64
     priv border_width: f64
     priv align: barman_blood.style_model.TextAlign
+    priv rect_handle: u64
+    priv rect_background: Option<str>
+    priv rect_border_color: Option<str>
+    priv rect_border_width: f64
+    priv rect_corner_radius: f64
 }
 
 /// Retained AppKit panel state for selective redraw and interaction hit tests.
@@ -219,6 +229,11 @@ fn item_views_from_placed(placed: PlacedItemView) -> ItemViews {
         padding_bottom: placed.padding_bottom,
         border_width: placed.border_width,
         align: placed.align,
+        rect_handle: placed.rect_handle,
+        rect_background: placed.rect_background.clone(),
+        rect_border_color: placed.rect_border_color.clone(),
+        rect_border_width: placed.rect_border_width,
+        rect_corner_radius: placed.rect_corner_radius,
     }
 }
 
@@ -364,12 +379,41 @@ pub fn interaction_from_selection(state: barman_blood.bar_interaction.State, ite
     }
 }
 
-fn add_glyph_leaf(window: u64, text: str, color: str, font_size: f64, mut views: Vec<LeafView>, mut metrics: Vec<barman_blood.content_layout.ContentMetrics>) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
+fn ascii_lower(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = std.text.byte(value, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+fn font_name_for(spec: Option<barman_blood.style_model.FontSpec>) -> str {
+    match spec {
+        .Some(value) => match barman_blood.style_model.font_name(value.clone()) {
+            .Some(name) => name.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+fn font_bold_for(spec: Option<barman_blood.style_model.FontSpec>) -> bool {
+    match spec {
+        .Some(.Detailed(details)) => match details.weight {
+            .Some(weight) => ascii_lower(weight) == "bold",
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+fn add_glyph_leaf(window: u64, text: str, color: str, font_name: str, bold: bool, font_size: f64, mut views: Vec<LeafView>, mut metrics: Vec<barman_blood.content_layout.ContentMetrics>) -> () needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     if text.is_empty() {
         views.push(LeafView { handle: 0, width: 0.0, height: 0.0 })
         metrics.push(barman_blood.content_layout.ContentMetrics { width: 0.0, height: 0.0 })
     } else {
-        let label = barman_blood.appkit_bar.add_label(window, text, color, font_size, 0.0, 0.0)?
+        let label = barman_blood.appkit_bar.add_label_font(window, text, color, font_name.clone(), bold, font_size, 0.0, 0.0)?
         barman_blood.appkit_bar.set_hidden(label, true)
         let size = barman_blood.appkit_bar.label_size(label)
         let width = size.width + 2.0
@@ -397,26 +441,30 @@ fn add_leaf(window: u64, content: barman_blood.content_model.Content, parent: ba
             }
         },
         .Text { text, .. } => {
-            let size = font_px(style.font.clone(), 13.0)
-            add_glyph_leaf(window, text, style.foreground.clone(), size, mut views, mut metrics)?
+            let font = style.font.clone()
+            let size = font_px(font.clone(), 13.0)
+            add_glyph_leaf(window, text, style.foreground.clone(), font_name_for(font.clone()), font_bold_for(font), size, mut views, mut metrics)?
         },
         .Icon { icon, .. } => {
             let icon_color = match style.icon_color.clone() {
                 .Some(value) => value,
                 .None => style.foreground.clone(),
             }
-            let glyph_size = font_px(icon_font_spec(style.font.clone(), style.icon_font.clone()), 13.0)
+            let icon_font = icon_font_spec(style.font.clone(), style.icon_font.clone())
+            let glyph_size = font_px(icon_font.clone(), 13.0)
+            let glyph_font_name = font_name_for(icon_font.clone())
+            let glyph_bold = font_bold_for(icon_font.clone())
             match icon {
                 .Text(value) => {
                     if value.is_empty() {
                         views.push(LeafView { handle: 0, width: 0.0, height: 0.0 })
                         metrics.push(barman_blood.content_layout.ContentMetrics { width: 0.0, height: 0.0 })
                     } else {
-                        add_glyph_leaf(window, value, icon_color, glyph_size, mut views, mut metrics)?
+                        add_glyph_leaf(window, value, icon_color, glyph_font_name.clone(), glyph_bold, glyph_size, mut views, mut metrics)?
                     }
                 },
                 .Structured(spec) => match spec.kind {
-                    .Glyph => add_glyph_leaf(window, spec.value, icon_color, glyph_size, mut views, mut metrics)?,
+                    .Glyph => add_glyph_leaf(window, spec.value, icon_color, glyph_font_name.clone(), glyph_bold, glyph_size, mut views, mut metrics)?,
                     .SfSymbol => {
                         let size = icon_px(style)
                         let view = barman_blood.appkit_bar.add_symbol(window, spec.value.clone(), icon_color.clone(), size, 0.0, 0.0)
@@ -424,7 +472,7 @@ fn add_leaf(window: u64, content: barman_blood.content_model.Content, parent: ba
                             barman_blood.appkit_bar.set_hidden(view, true)
                             view
                         } else {
-                            let label = barman_blood.appkit_bar.add_label(window, spec.value, icon_color, glyph_size, 0.0, 0.0)?
+                            let label = barman_blood.appkit_bar.add_label_font(window, spec.value, icon_color, glyph_font_name.clone(), glyph_bold, glyph_size, 0.0, 0.0)?
                             barman_blood.appkit_bar.set_hidden(label, true)
                             label
                         }
@@ -447,14 +495,23 @@ fn add_leaf(window: u64, content: barman_blood.content_model.Content, parent: ba
 
 fn build_item_views(window: u64, foreground: str, item: barman_blood.content_model.Item, interaction: ItemInteraction) -> ItemViews needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
     let style = resolve_item_style(foreground.clone(), item.clone(), interaction.hovered, interaction.pressed)
-    let views: Vec<LeafView> = []
-    let metrics: Vec<barman_blood.content_layout.ContentMetrics> = []
-    add_leaf(window, item.content.clone(), style.clone(), Vec.new<u64>(), clone_opt_path(interaction.hovered_path), clone_opt_path(interaction.pressed_path), mut views, mut metrics)?
-    let content_size = barman_blood.content_layout.measure_content(item.content.clone(), metrics.view_of())
     let border = match style.border.clone() {
         .Some(value) => value.width.to_f64(),
         .None => 0.0,
     }
+    let rect_background = style.background.clone()
+    let rect_border_color: Option<str> = match style.border.clone() {
+        .Some(value) => .Some(value.color.clone()),
+        .None => .None,
+    }
+    let rect_corner_radius = style.corner_radius.to_f64()
+    let rect_handle = if rect_background is .Some(_) || rect_border_color is .Some(_) || rect_corner_radius > 0.0 {
+        barman_blood.appkit_bar.add_rect_view(window, 0.0, 0.0, 1.0, 1.0, rect_background.clone() ?? "", rect_border_color.clone() ?? "", border, rect_corner_radius)
+    } else { 0 }
+    let views: Vec<LeafView> = []
+    let metrics: Vec<barman_blood.content_layout.ContentMetrics> = []
+    add_leaf(window, item.content.clone(), style.clone(), Vec.new<u64>(), clone_opt_path(interaction.hovered_path), clone_opt_path(interaction.pressed_path), mut views, mut metrics)?
+    let content_size = barman_blood.content_layout.measure_content(item.content.clone(), metrics.view_of())
     let natural = style.padding_left.to_f64() + style.padding_right.to_f64() + content_size.width + border * 2.0
     let box_width = match style.width {
         .Some(width) => width.to_f64(),
@@ -481,6 +538,11 @@ fn build_item_views(window: u64, foreground: str, item: barman_blood.content_mod
         padding_bottom: style.padding_bottom.to_f64(),
         border_width: border,
         align: style.align,
+        rect_handle,
+        rect_background,
+        rect_border_color,
+        rect_border_width: border,
+        rect_corner_radius,
     }
 }
 
@@ -563,6 +625,7 @@ priv fn compute_placed(window: u64, screen_width: f64, height: f64, padding: f64
                 for leaf in group_views[g][index].leaves {
                     if leaf.handle != 0 { discarded_handles.push(leaf.handle) }
                 }
+                if group_views[g][index].rect_handle != 0 { discarded_handles.push(group_views[g][index].rect_handle) }
                 index += 1
                 continue
             }
@@ -578,6 +641,10 @@ priv fn compute_placed(window: u64, screen_width: f64, height: f64, padding: f64
             let inner_height = std.f64.max(box_height - view.padding_top - view.padding_bottom - border * 2.0, 0.0)
             let content_left = border + view.padding_left
             let content_top = border + view.padding_top
+            if view.rect_handle != 0 {
+                let rect_y = height - view.margin_top - box_height
+                barman_blood.appkit_bar.place_rect_view(view.rect_handle, box_x, rect_y, box_width, box_height, view.rect_background.clone() ?? "", view.rect_border_color.clone() ?? "", view.rect_border_width, view.rect_corner_radius)
+            }
             let (placements, nodes) = barman_blood.content_layout.layout_content_with_nodes(view.content.clone(), view.metrics.view_of(), inner_width, inner_height, view.align)
             for leaf in view.leaves {
                 if leaf.handle != 0 { barman_blood.appkit_bar.set_hidden(leaf.handle, true) }
@@ -617,6 +684,11 @@ priv fn compute_placed(window: u64, screen_width: f64, height: f64, padding: f64
                 padding_bottom: view.padding_bottom,
                 border_width: view.border_width,
                 align: view.align,
+                rect_handle: view.rect_handle,
+                rect_background: view.rect_background.clone(),
+                rect_border_color: view.rect_border_color.clone(),
+                rect_border_width: view.rect_border_width,
+                rect_corner_radius: view.rect_corner_radius,
             })
             remaining -= width
             x += width
@@ -629,6 +701,7 @@ priv fn compute_placed(window: u64, screen_width: f64, height: f64, padding: f64
             for leaf in old.leaves {
                 if leaf.handle != 0 { to_remove.push(leaf.handle) }
             }
+            if old.rect_handle != 0 { to_remove.push(old.rect_handle) }
         }
     }
     for handle in discarded_handles { to_remove.push(handle) }
@@ -805,6 +878,11 @@ priv fn build_popup_panel(window: u64, owner_panel: PanelView, item_id: str, ite
         padding_bottom: style.padding_bottom.to_f64(),
         border_width: border,
         align: style.align,
+        rect_handle: 0,
+        rect_background: .None,
+        rect_border_color: .None,
+        rect_border_width: 0.0,
+        rect_corner_radius: 0.0,
     }
     for leaf in old_leaves {
         if leaf.handle != 0 { barman_blood.appkit_bar.remove_view(leaf.handle) }
@@ -1137,6 +1215,11 @@ test "to_interaction_panel preserves item hit geometry and nodes" {
         padding_bottom: 1.0,
         border_width: 0.0,
         align: .Left,
+        rect_handle: 0,
+        rect_background: .None,
+        rect_border_color: .None,
+        rect_border_width: 0.0,
+        rect_corner_radius: 0.0,
     }
     let panel = PanelView {
         window: 99,

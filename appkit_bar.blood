@@ -43,6 +43,7 @@ extern service ObjC {
     fn send_alloc_window(receiver: u64, selector: u64, move frame: Rect, style: u64, backing: u64, defer: bool) -> u64 = "objc_msgSend"
     fn send_void_id(receiver: u64, selector: u64, value: u64) = "objc_msgSend"
     fn send_void_i64(receiver: u64, selector: u64, value: i64) = "objc_msgSend"
+    fn send_void_f64(receiver: u64, selector: u64, value: f64) = "objc_msgSend"
     fn send_close(receiver: u64, selector: u64) = "objc_msgSend"
     // AppKit's BOOL is a one-byte signed integer on macOS.
     fn send_bool(receiver: u64, selector: u64, value: i8) = "objc_msgSend"
@@ -53,6 +54,7 @@ extern service ObjC {
     fn send_cstr_id(receiver: u64, selector: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
     fn send_raw_ptr(receiver: u64, selector: u64) -> std.ffi.Ptr<u8> = "objc_msgSend"
     fn send_f64_id(receiver: u64, selector: u64, value: f64) -> u64 = "objc_msgSend"
+    fn send_font(receiver: u64, selector: u64, name: u64, size: f64) -> u64 = "objc_msgSend"
     fn send_color(receiver: u64, selector: u64, red: f64, green: f64, blue: f64, alpha: f64) -> u64 = "objc_msgSend"
     fn send_next_event(receiver: u64, selector: u64, mask: u64, date: u64, mode: u64, dequeue: i8) -> u64 = "objc_msgSend"
     fn send_symbol(receiver: u64, selector: u64, name: u64, description: u64) -> u64 = "objc_msgSend"
@@ -316,8 +318,8 @@ pub fn open_with(height: f64, background: str, foreground: str) -> u64 needs { O
     open_on_frame(frame, visible, height, background, foreground)?
 }
 
-/// Add one text label to the panel content view and return its view handle.
-pub fn add_label(window: u64, text: str, foreground: str, font_size: f64, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } fails { AppKitError } {
+/// Add one text label using an optional AppKit font name and bold fallback.
+pub fn add_label_font(window: u64, text: str, foreground: str, font_name: str, bold: bool, font_size: f64, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } fails { AppKitError } {
     require_main_thread(ObjC.main_thread() != 0)?
     let ns_string_class = ObjC.get_class(c"NSString")
     let c_text = std.ffi.CStr.from_str(text) catch { _ => fail .InitializationFailed }
@@ -335,7 +337,16 @@ pub fn add_label(window: u64, text: str, foreground: str, font_size: f64, x: f64
     ObjC.send_bool(label, ObjC.selector(c"setSelectable:"), 0)
     ObjC.send_void_id(label, ObjC.selector(c"setTextColor:"), ns_color(foreground))
     let font_class = ObjC.get_class(c"NSFont")
-    let font = ObjC.send_f64_id(font_class, ObjC.selector(c"systemFontOfSize:"), font_size)
+    let named_font = if !font_name.is_empty() {
+        let c_name = std.ffi.CStr.from_str(font_name) catch { _ => c"" }
+        let ns_name = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c_name)
+        ObjC.send_font(font_class, ObjC.selector(c"fontWithName:size:"), ns_name, font_size)
+    } else { 0 }
+    let font = if named_font != 0 { named_font } else if bold {
+        ObjC.send_f64_id(font_class, ObjC.selector(c"boldSystemFontOfSize:"), font_size)
+    } else {
+        ObjC.send_f64_id(font_class, ObjC.selector(c"systemFontOfSize:"), font_size)
+    }
     ObjC.send_void_id(label, ObjC.selector(c"setFont:"), font)
     ObjC.send_close(label, ObjC.selector(c"sizeToFit"))
     let sized = send_rect_abi(label, ObjC.selector(c"frame"))
@@ -343,6 +354,12 @@ pub fn add_label(window: u64, text: str, foreground: str, font_size: f64, x: f64
     ObjC.send_void_rect(label, ObjC.selector(c"setFrame:"), move placed)
     let content = ObjC.send_id(window, ObjC.selector(c"contentView"))
     ObjC.send_void_id(content, ObjC.selector(c"addSubview:"), label)
+    label
+}
+
+/// Add one text label to the panel content view and return its view handle.
+pub fn add_label(window: u64, text: str, foreground: str, font_size: f64, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } fails { AppKitError } {
+    let label = add_label_font(window, text, foreground, "", false, font_size, x, y)?
     label
 }
 
@@ -422,6 +439,51 @@ pub fn add_image(window: u64, source: str, width: f64, height: f64, fit: barman_
     let content = ObjC.send_id(window, ObjC.selector(c"contentView"))
     ObjC.send_void_id(content, ObjC.selector(c"addSubview:"), container)
     container
+}
+
+fn configure_rect_layer(view: u64, background: str, border_color: str, border_width: f64, corner_radius: f64) needs { ObjC } {
+    ObjC.send_bool(view, ObjC.selector(c"setWantsLayer:"), 1)
+    let layer = ObjC.send_id(view, ObjC.selector(c"layer"))
+    if layer == 0 { return }
+    if !background.is_empty() {
+        let color = ns_color(background)
+        let cg = ObjC.send_id(color, ObjC.selector(c"CGColor"))
+        ObjC.send_void_id(layer, ObjC.selector(c"setBackgroundColor:"), cg)
+    }
+    ObjC.send_void_f64(layer, ObjC.selector(c"setCornerRadius:"), std.f64.max(corner_radius, 0.0))
+    if border_width > 0.0 && !border_color.is_empty() {
+        let color = ns_color(border_color)
+        let cg = ObjC.send_id(color, ObjC.selector(c"CGColor"))
+        ObjC.send_void_f64(layer, ObjC.selector(c"setBorderWidth:"), border_width)
+        ObjC.send_void_id(layer, ObjC.selector(c"setBorderColor:"), cg)
+    }
+    ObjC.send_bool(layer, ObjC.selector(c"setMasksToBounds:"), 1)
+}
+
+/// Add a layer-backed background/border view and return its view handle.
+pub fn add_rect_view(window: u64, x: f64, y: f64, width: f64, height: f64, background: str, border_color: str, border_width: f64, corner_radius: f64) -> u64 needs { ObjC, std.Unsafe } {
+    if ObjC.main_thread() == 0 { return 0 }
+    let view_class = ObjC.get_class(c"NSView")
+    if view_class == 0 { return 0 }
+    let allocated = ObjC.send_id(view_class, ObjC.selector(c"alloc"))
+    if allocated == 0 { return 0 }
+    let frame = Rect { origin: Point { x, y }, size: Size { width, height } }
+    let view = ObjC.send_alloc_view(allocated, ObjC.selector(c"initWithFrame:"), move frame)
+    if view == 0 { return 0 }
+    configure_rect_layer(view, background, border_color, border_width, corner_radius)
+    ObjC.send_bool(view, ObjC.selector(c"setHidden:"), 1)
+    let content = ObjC.send_id(window, ObjC.selector(c"contentView"))
+    ObjC.send_void_id(content, ObjC.selector(c"addSubview:"), view)
+    view
+}
+
+/// Reposition and restyle an existing layer-backed rectangle view.
+pub fn place_rect_view(view: u64, x: f64, y: f64, width: f64, height: f64, background: str, border_color: str, border_width: f64, corner_radius: f64) needs { ObjC, std.Unsafe } {
+    if view == 0 { return }
+    let frame = Rect { origin: Point { x, y }, size: Size { width, height } }
+    ObjC.send_void_rect(view, ObjC.selector(c"setFrame:"), move frame)
+    configure_rect_layer(view, background, border_color, border_width, corner_radius)
+    ObjC.send_bool(view, ObjC.selector(c"setHidden:"), 0)
 }
 
 pub fn set_hidden(view: u64, hidden: bool) needs { ObjC } {
