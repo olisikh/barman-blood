@@ -1,0 +1,59 @@
+namespace barman_blood
+
+// Resolve the CLI's explicit configuration path without reading its contents.
+pub fn config_path(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs } {
+    let path: Option<str> = .None
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--config" || arg == "-c" {
+            index += 1
+            if index >= args.len() {
+                return error("--config requires a path")
+            }
+            path = .Some(args[index].clone())
+        } else {
+            return error("unknown argument `$arg`")
+        }
+        index += 1
+    }
+    let raw = match path {
+        .Some(value) => value,
+        .None => {
+            let .Some(home) = std.sys.Env.var("HOME") else {
+                return error("HOME is not set; pass --config PATH")
+            }
+            std.path.join(home, ".config/barman/config.toml")
+        },
+    }
+    let exists = std.sys.Fs.exists(raw) ?? false
+    if exists {
+        let resolved = std.path.resolve(raw) catch {
+            std.sys.IoError { .. } => raw.clone(),
+        }
+        if std.sys.Fs.exists(resolved) ?? false {
+            return CommandResult { message: "$resolved\n", exit_code: 0 }
+        }
+    }
+    CommandResult { message: "$raw\n", exit_code: 0 }
+}
+
+test "config path accepts overrides and reports invalid options" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let missing = config_path(["-c", "missing.toml"])
+            assert missing.exit_code == 0
+            assert missing.message == "missing.toml\n"
+            let last = config_path(["--config", "first", "-c", "last"])
+            assert last.message == "last\n"
+            assert config_path(["--config"]).message == "--config requires a path"
+            assert config_path(["--other"]).message == "unknown argument `--other`"
+            std.sys.Fs.make_dir_all("/configs")?
+            std.sys.write_text("/configs/user.toml", "")?
+            std.sys.Fs.symlink("/configs/user.toml", "/linked")?
+            std.sys.Fs.symlink("/missing", "/dangling")?
+            assert config_path(["-c", "/linked"]).message == "/configs/user.toml\n"
+            assert config_path(["-c", "/dangling"]).message == "/dangling\n"
+        }
+    }
+}

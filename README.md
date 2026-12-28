@@ -4,7 +4,7 @@ This repository is the **initial bootstrap** for a planned rewrite of Barman in 
 
 ## Current scope
 
-The project contains a tiny Blood executable that prints an explicit incomplete-status message, plus a test for that behavior. This is only a compiling starting point; no Rust implementation has been copied into this repository.
+The Blood CLI implements top-level usage, `server --help`, and `config path`; other commands fail explicitly while their implementations are ported. This is only a starting point; no Rust implementation has been copied into this repository.
 
 ## Build and test
 
@@ -12,7 +12,7 @@ The Nix flake currently supports **macOS arm64 only**. It fetches the Blood 0.0.
 
 ```sh
 nix build
-./result/bin/barman-blood
+./result/bin/barman server --help
 ```
 
 On a host with Blood 0.0.25 available, the project can also be validated directly:

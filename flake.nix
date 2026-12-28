@@ -32,14 +32,15 @@
           ${bloodToolchain}/blood check
           ${bloodToolchain}/blood test
           mkdir -p "$out/bin"
-          ${bloodToolchain}/blood build barman_blood.main -o "$out/bin/barman-blood"
+          ${bloodToolchain}/blood build barman_blood.main -o "$out/bin/barman"
+          ln -s barman "$out/bin/barman-blood"
           runHook postBuild
         '';
         doCheck = false;
         meta = {
           description = "Barman Blood rewrite bootstrap; full functionality is not implemented";
           homepage = "https://github.com/olisikh/barman-blood";
-          mainProgram = "barman-blood";
+          mainProgram = "barman";
           platforms = [ system ];
         };
       };
@@ -47,10 +48,12 @@
       packages.${system} = {
         default = barmanBlood;
         barman-blood = barmanBlood;
+        barman = barmanBlood;
       };
 
       overlays.default = final: prev: {
         barman-blood = barmanBlood;
+        barman = barmanBlood;
       };
     };
 }
