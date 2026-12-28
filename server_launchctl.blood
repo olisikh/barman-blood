@@ -1,0 +1,33 @@
+namespace barman_blood.server_launchctl
+
+pub struct LaunchctlResult {
+    pub success: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Run `/bin/launchctl` with captured output. Nonzero exits are data, not errors.
+pub fn execute(args: [str]) -> Result<LaunchctlResult, str> needs { std.sys.Process } {
+    let command = std.sys.command("/bin/launchctl")
+    for arg in args { command.args.push(arg.clone()) }
+    let output = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => {
+            return .Ok(LaunchctlResult { success: false, stdout: output.stdout, stderr: output.stderr })
+        },
+        std.sys.IoError { kind, .. } => return .Err("execute /bin/launchctl: ${kind}"),
+    }
+    .Ok(LaunchctlResult { success: true, stdout: output.stdout, stderr: output.stderr })
+}
+
+test "captures launchctl stdout and nonzero exit as data" {
+    provide { std.sys.SystemProcess } {
+        match execute(["version"]) {
+            .Ok(result) => assert result.success,
+            .Err(_) => assert false,
+        }
+        match execute(["print", "gui/999999999999/com.barman.agent"]) {
+            .Ok(result) => assert !result.success,
+            .Err(_) => assert false,
+        }
+    }
+}

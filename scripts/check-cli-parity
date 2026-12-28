@@ -84,3 +84,6 @@ check config check --unknown
 check server install --unknown
 check server install --config
 check server install --plist
+check server status --unknown
+check server status --plist
+check server status --config

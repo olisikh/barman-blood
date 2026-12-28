@@ -1,0 +1,185 @@
+namespace barman_blood
+
+const CLIENT_MAX_FRAME: u64 = 4096
+const DEFAULT_TIMEOUT_NS: u64 = 60000000000
+const POLLIN: i16 = 1
+const POLLOUT: i16 = 4
+
+extern service DaemonClientSys {
+    fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut bytes: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+/// Connect to a daemon and exchange one request/response stream.
+/// `deadline_ns` is an absolute `std.sys.Clock.now()` monotonic-nanosecond deadline;
+/// absent deadlines use the reference client's 60-second timeout.
+pub fn request_at_deadline(path: str, command: str, management_json: Option<str>, on_progress: fn(str) -> (), deadline_ns: Option<u64>) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
+    let fd = std.os.unix_connect(path) catch {
+        e => { return .Err("cannot connect to Barman: ${e}") }
+    }
+    defer std.os.close_quiet(move fd)
+    let deadline = deadline_ns ?? (std.sys.Clock.now() + DEFAULT_TIMEOUT_NS)
+    request_on_stream(std.os.Fd.borrow(fd).raw_fd(), command, management_json, on_progress, deadline)
+}
+
+/// Exchange exactly one request and read response frames until a final response arrives.
+pub fn request_on_stream(fd: i32, command: str, management_json: Option<str>, on_progress: fn(str) -> (), deadline_ns: u64) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
+    let framed = match barman_blood.encode_request(command, management_json) {
+        .Ok(bytes) => bytes,
+        .Err(message) => { return .Err(message) },
+    }
+    let request_error = write_exact(fd, framed.view_of(), deadline_ns)
+    if request_error is .Some(error) { return .Err("request outcome unknown: cannot send complete request: $error") }
+    let plugin_chunks = ""
+    loop {
+        let prefix = std.bytes.Bytes.with_capacity(4)
+        prefix.push_byte(0)
+        prefix.push_byte(0)
+        prefix.push_byte(0)
+        prefix.push_byte(0)
+        let prefix_error = read_exact(fd, mut prefix.slice_mut(0, 4), deadline_ns)
+        if prefix_error is .Some(error) {
+            return .Err("request outcome unknown: cannot read response length: $error")
+        }
+        let bytes = prefix.view_of()
+        let length = (bytes[0].to_u64() << 24) | (bytes[1].to_u64() << 16) | (bytes[2].to_u64() << 8) | bytes[3].to_u64()
+        if length > CLIENT_MAX_FRAME {
+            return .Err("request outcome unknown: response frame exceeded size limit")
+        }
+        let body = std.bytes.Bytes.with_capacity(length)
+        loop (i: u64 = 0) {
+            if i == length { break }
+            body.push_byte(0)
+            continue(i + 1)
+        }
+        let body_error = read_exact(fd, mut body.slice_mut(0, length), deadline_ns)
+        if body_error is .Some(error) {
+            return .Err("request outcome unknown: cannot read response: $error")
+        }
+        let text = std.text.from_utf8_slice(body.view_of()) catch {
+            std.Malformed { .. } => { return .Err("request outcome unknown: invalid response: malformed JSON") }
+        }
+        let value = std.json.Value.parse(text) catch {
+            std.json.Bad { .. } => { return .Err("request outcome unknown: invalid response: malformed JSON") }
+        }
+        let progress = value.get("progress") catch { NotFound { .. } => .Null }
+        if progress.as_str() is .Some(text) {
+            on_progress(text)
+            continue
+        }
+        let chunk = value.get("plugins_chunk") catch { NotFound { .. } => .Null }
+        if chunk.as_str() is .Some(part) {
+            if command != "plugins" { return .Err("request outcome unknown: unexpected plugin data") }
+            plugin_chunks.push(part)
+            continue
+        }
+        let ok = value.get("ok") catch { NotFound { .. } => { return .Err("request outcome unknown: invalid response: missing field `ok`") } }
+        let ok = ok.as_bool() ?? return .Err("request outcome unknown: invalid response: invalid field `ok`")
+        let message = value.get("message") catch { NotFound { .. } => { return .Err("request outcome unknown: invalid response: missing field `message`") } }
+        let message = message.as_str() ?? return .Err("request outcome unknown: invalid response: invalid field `message`")
+        if !ok { return .Err(message) }
+        if !plugin_chunks.is_empty() {
+            let list = std.json.Value.parse(plugin_chunks) catch {
+                std.json.Bad { .. } => { return .Err("request outcome unknown: invalid plugin list: malformed JSON") }
+            }
+            return .Ok(list)
+        }
+        let data = value.get("data") catch { NotFound { .. } => .Null }
+        if data.is_null() { return .Ok(string_value(message)) }
+        return .Ok(data)
+    }
+}
+
+priv fn wait_ready(fd: i32, events: i16, deadline_ns: u64) -> Option<str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return .Some("status deadline expired") }
+        let remaining = deadline_ns - now
+        let timeout_ms = ((remaining + 999999) / 1000000).to_i32()
+        if timeout_ms < 1 { timeout_ms = 1 }
+        let borrowed = std.os.from_raw(fd)
+        let batch = std.os.poll_batch_fd(std.os.Fd.borrow(borrowed), events)
+        // poll_batch_fd borrows this temporary owner; convert it back without closing.
+        let ready = DaemonClientSys.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms) catch {
+            std.os.Errno { code } if code == 4 => { let _ = std.os.into_raw(move borrowed); continue }
+            e => { let _ = std.os.into_raw(move borrowed); return .Some("poll failed: ${e}") }
+        }
+        let _ = std.os.into_raw(move borrowed)
+        if ready > 0 { return .None }
+        if ready == 0 { continue }
+    }
+}
+
+priv fn read_exact(fd: i32, mut bytes: [u8], deadline_ns: u64) -> Option<str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
+    let offset: u64 = 0
+    loop {
+        if offset == bytes.len() { return .None }
+        let readiness = wait_ready(fd, POLLIN, deadline_ns)
+        if readiness is .Some(error) { return .Some(error) }
+        let count = DaemonClientSys.read(fd, mut bytes[offset..]) catch {
+            std.os.Errno { code } if code == 4 => { continue }
+            e => { return .Some("read failed: ${e}") }
+        }
+        if count == 0 { return .Some("response closed") }
+        if count < 0 { return .Some("read failed") }
+        offset += count.to_u64()
+    }
+}
+
+priv fn write_exact(fd: i32, bytes: [u8], deadline_ns: u64) -> Option<str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
+    let offset: u64 = 0
+    loop {
+        if offset == bytes.len() { return .None }
+        let readiness = wait_ready(fd, POLLOUT, deadline_ns)
+        if readiness is .Some(error) { return .Some(error) }
+        let count = DaemonClientSys.write(fd, bytes[offset..]) catch {
+            std.os.Errno { code } if code == 4 => { continue }
+            e => { return .Some("write failed: ${e}") }
+        }
+        if count == 0 { return .Some("request closed") }
+        if count < 0 { return .Some("write failed") }
+        offset += count.to_u64()
+    }
+}
+
+priv fn string_value(text: str) -> std.json.Value {
+    let writer = std.json.Writer.new()
+    writer.str(text)
+    let encoded = writer.finish()
+    std.json.Value.parse(encoded) catch { std.json.Bad { .. } => .Null }
+}
+
+pub fn decode_response_frame(frame: [u8]) -> Result<std.json.Value, str> {
+    if frame.len() < 4 { return .Err("truncated response frame prefix") }
+    let length = (frame[0].to_u64() << 24) | (frame[1].to_u64() << 16) | (frame[2].to_u64() << 8) | frame[3].to_u64()
+    if length > CLIENT_MAX_FRAME { return .Err("response frame exceeded size limit") }
+    if frame.len() - 4 < length { return .Err("truncated response frame body") }
+    if frame.len() - 4 > length { return .Err("response frame contains trailing bytes") }
+    let body = std.text.from_utf8_slice(frame[4..frame.len()]) catch {
+        std.Malformed { .. } => { return .Err("invalid response: malformed JSON") }
+    }
+    let value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => { return .Err("invalid response: malformed JSON") }
+    }
+    .Ok(value)
+}
+
+test "response frame decoder accepts valid exact frame and rejects malformed lengths" {
+    let body = "{\"ok\":true,\"message\":\"done\",\"data\":{\"x\":1}}"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(body.len().to_u32())
+    bytes.push_str(body)
+    assert match decode_response_frame(bytes.view_of()) { .Ok(_) => true, .Err(_) => false }
+    let oversized = std.bytes.Bytes.new()
+    oversized.push_u32_be(4097)
+    assert decode_response_frame(oversized.view_of()) == .Err("response frame exceeded size limit")
+    assert decode_response_frame([]) == .Err("truncated response frame prefix")
+}
+
+test "response frame decoder rejects truncated and trailing data" {
+    let partial = [0u8, 0, 0, 2, '{']
+    assert decode_response_frame(partial) == .Err("truncated response frame body")
+    let trailing = [0u8, 0, 0, 2, '{', '}', 0]
+    assert decode_response_frame(trailing) == .Err("response frame contains trailing bytes")
+}
