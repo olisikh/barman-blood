@@ -4,6 +4,7 @@ pub struct GitPrepared {
     pub plugin_path: str,
     pub repo_key: str,
     pub revision: str,
+    pub cloned: bool,
     pub lock_path: str,
     pub lock: barman_blood.package_lock.LockFile,
 }
@@ -116,6 +117,7 @@ fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool) -> 
     }
     let key = if locked is .Some(_) && !force_refresh { lock_key.clone() } else { repo_key.clone() }
     let root = barman_blood.package_sources.checkout_path(paths.cache.clone(), key.clone(), revision.clone())
+    let cloned = false
     if std.sys.Fs.exists(root.clone()) ?? false {
         verify_checkout(root.clone(), revision.clone(), declaration.clone())?
     } else {
@@ -144,13 +146,14 @@ fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool) -> 
         std.os.rename(tmp.clone(), root.clone()) catch {
             _ => { let _ = git_shell("/bin/rm -rf -- \"$1\"", [tmp]); return .Err("publish checkout failed") },
         }
+        cloned = true
     }
     let plugin_path = match barman_blood.package_sources.plugin_path(root.clone(), declaration.clone(), subdir.view_of(), false) {
         .Ok(value) => value,
         .Err(e) => return .Err(e.message),
     }
     let updated_lock = lock_with(lock, key, revision.clone())
-    .Ok(GitPrepared { plugin_path, repo_key: key, revision, lock_path: paths.lock, lock: updated_lock })
+    .Ok(GitPrepared { plugin_path, repo_key: key, revision, cloned, lock_path: paths.lock, lock: updated_lock })
 }
 
 pub fn prepare_install(config_path: str, declaration: str) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
@@ -159,6 +162,15 @@ pub fn prepare_install(config_path: str, declaration: str) -> Result<GitPrepared
 
 pub fn prepare_update(config_path: str, declaration: str) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     prepare_checkout(config_path, declaration, true)
+}
+
+pub fn latest_revision(declaration: str) -> Result<str, str> needs { std.sys.Process } {
+    let parsed = match barman_blood.package_sources.source(declaration.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let .Git { repo_key, owner, repo, .. } = parsed else { return .Err("package `${declaration}` is not a Git source") }
+    remote_head(repo_key, owner, repo)
 }
 
 pub fn write_lock_file(path: str, lock: barman_blood.package_lock.LockFile) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {

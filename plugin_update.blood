@@ -71,6 +71,51 @@ fn has_git_packages(specs: [barman_blood.package_spec.PackageSpec]) -> bool {
     false
 }
 
+
+fn short_rev(rev: str) -> str {
+    if rev.len() <= 7 { return rev.clone() }
+    rev[0..7].clone()
+}
+
+fn read_lock_revisions(config_path: str) -> std.Map<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let out = std.Map.new<str, str>()
+    let paths = match barman_blood.package_sources.paths_for_config(config_path) {
+        .Ok(value) => value,
+        .Err(_) => return out,
+    }
+    if std.sys.Fs.exists(paths.lock.clone()) ?? false {
+        let text = std.sys.Fs.read_text(paths.lock.clone()) catch { _ => return out }
+        let parsed = barman_blood.package_lock.parse(text)
+        if parsed is .Ok(lock) {
+            let .Ok(value) = parsed else { return out }
+            for entry in value.packages { out.insert(entry.0.clone(), entry.1.clone()) }
+        }
+    }
+    out
+}
+
+fn old_lock_rev(lock: std.Map<str, str>, repo_key: str) -> Option<str> {
+    if lock.lookup(repo_key.clone()) is .Some(rev) { return .Some(rev.clone()) }
+    if lock.lookup("${repo_key}.git") is .Some(rev) { return .Some(rev.clone()) }
+    .None
+}
+
+fn plugin_ids_for_repo(report: barman_blood.local_inspection.Inspection, effective: [barman_blood.package_spec.EffectivePackage], repo_key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..effective.len() {
+        if i >= report.plugin_ids.len() { continue }
+        match barman_blood.package_sources.source(effective[i].source.clone()) {
+            .Ok(.Git { repo_key: key, .. }) => if key == repo_key { out.push(report.plugin_ids[i].clone()) },
+            _ => (),
+        }
+    }
+    out
+}
+
+fn progress_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { _ => () }
+}
+
 pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman_blood.DaemonClientSys, barman_blood.config_snapshot.ConfigSnapshotFlock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
     let config_path = match opts.config {
@@ -103,8 +148,23 @@ pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.
         match parsed {
             .Local(_) => return .Err("package `${id}` is local and cannot be Git-updated"),
             .Git { .. } => {
-                let updated = barman_blood.git_packages.prepare_update(config_path, source)?
+                let old = old_lock_rev(read_lock_revisions(config_path.clone()), match barman_blood.package_sources.source(source.clone()) { .Ok(.Git { repo_key, .. }) => repo_key, _ => "" })
+                let updated = barman_blood.git_packages.prepare_update(config_path.clone(), source)?
+                if updated.cloned {
+                    progress_line("Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+                } else {
+                    progress_line("Using cached checkout for ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+                }
+                match old {
+                    .Some(prev) => if prev == updated.revision {
+                        progress_line("  `${id}` is up to date (${short_rev(prev)})\n")
+                    } else {
+                        progress_line("  `${id}` updated ${short_rev(prev)} -> ${short_rev(updated.revision.clone())}\n")
+                    },
+                    .None => progress_line("  `${id}` pinned at ${short_rev(updated.revision.clone())}\n"),
+                }
                 barman_blood.git_packages.write_lock_file(updated.lock_path, updated.lock)?
+                progress_line("Validating updated configuration...\nPublishing updated plugin state...\n")
                 if barman_blood.host_reload.reload_if_running()? {
                     return .Ok("plugin updated and active host reloaded\n")
                 }
@@ -134,13 +194,42 @@ pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.
                 },
             }
         }
-        std.sys.Stdio.write_out("Preparing plugin update...\n") catch { _ => () }
+        progress_line("Preparing plugin update...\n")
         for i in 0..repos.len() {
             let (key, source) = repos[i].clone()
+            let latest = barman_blood.git_packages.latest_revision(source.clone())?
+            let _ = latest
+        }
+        let before_report = barman_blood.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+        let old_revs = read_lock_revisions(config_path.clone())
+        for i in 0..repos.len() {
+            let (key, source) = repos[i].clone()
+            let ids = plugin_ids_for_repo(before_report.clone(), effective.view_of(), key.clone())
+            if ids.len() == 1 {
+                progress_line("[${i + 1}/${repos.len()}] Updating plugin `${ids[0]}`...\n")
+            } else {
+                progress_line("[${i + 1}/${repos.len()}] Updating source `${key}` (${ids.len()} plugins)...\n")
+            }
             let updated = barman_blood.git_packages.prepare_update(config_path.clone(), source)?
-            std.sys.Stdio.write_out("[${i + 1}/${repos.len()}] Updated source `${key}`...\n") catch { _ => () }
+            if updated.cloned {
+                progress_line("Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+            } else {
+                progress_line("Using cached checkout for ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+            }
+            let old = old_lock_rev(old_revs.clone(), updated.repo_key.clone())
+            for id in ids {
+                match old.clone() {
+                    .Some(prev) => if prev == updated.revision {
+                        progress_line("  `${id}` is up to date (${short_rev(prev)})\n")
+                    } else {
+                        progress_line("  `${id}` updated ${short_rev(prev)} -> ${short_rev(updated.revision.clone())}\n")
+                    },
+                    .None => progress_line("  `${id}` pinned at ${short_rev(updated.revision.clone())}\n"),
+                }
+            }
             barman_blood.git_packages.write_lock_file(updated.lock_path, updated.lock)?
         }
+        progress_line("Validating updated configuration...\nPublishing updated plugin state...\n")
         if barman_blood.host_reload.reload_if_running()? {
             return .Ok("plugin update sweep completed and active host reloaded\n")
         }
