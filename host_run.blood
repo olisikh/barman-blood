@@ -111,6 +111,50 @@ fn initial_diagnostics(report: barman_blood.local_inspection.Inspection, set: ba
     out
 }
 
+fn lower_ascii(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = std.text.byte(value, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+fn is_font_path(path: str) -> bool {
+    let dot: i64 = -1
+    for i in 0..path.len() {
+        if std.text.byte(path, i) == '.' { dot = i.to_i64() }
+    }
+    if dot < 0 { return false }
+    let ext = lower_ascii(path[(dot + 1).to_u64()..].clone())
+    ext == "ttf" || ext == "otf" || ext == "ttc"
+}
+
+fn collect_font_files(directory: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(directory) catch { _ => return }
+    for entry in entries {
+        if entry.kind is .Symlink { continue }
+        let path = std.path.join(directory.clone(), entry.name.clone())
+        if entry.kind is .Dir {
+            collect_font_files(path, mut out)
+        } else if entry.kind is .File && is_font_path(path.clone()) {
+            out.push(path)
+        }
+    }
+}
+
+fn register_package_fonts(report: barman_blood.local_inspection.Inspection) needs { std.sys.Fs, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let files: Vec<str> = []
+    for package in report.package_reports {
+        if package.error is .None {
+            collect_font_files(package.path, mut files)
+        }
+    }
+    for path in files {
+        let _ = barman_blood.appkit_bar.register_font_file(path)
+    }
+}
+
 fn modifier_names(flags: u64) -> Vec<str> {
     let out: Vec<str> = []
     if (flags & 131072) != 0 { out.push("shift".clone()) }
@@ -672,6 +716,7 @@ fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
     }
+    register_package_fonts(report.clone())
     let displays_all = match bar.displays { .All => true, .Active => false }
     let panels = match barman_blood.bar_render.render_panels(report.clone(), displays_all, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone()) {
         .Ok(value) => value,

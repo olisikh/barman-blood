@@ -61,6 +61,21 @@ extern service ObjC {
     fn send_id_arg(receiver: u64, selector: u64, value: u64) -> u64 = "objc_msgSend"
     fn send_id_index(receiver: u64, selector: u64, index: u64) -> u64 = "objc_msgSend"
     fn main_thread() -> i32 = "pthread_main_np"
+    fn register_fonts(url: u64, scope: u32, error_out: Option<std.ffi.MutPtr<u64>>) -> i8 = "CTFontManagerRegisterFontsForURL"
+}
+
+/// Register one local font file for the current process using CoreText.
+pub fn register_font_file(path: str) -> bool needs { ObjC, std.mem.Arena, std.Unsafe } {
+    if ObjC.main_thread() == 0 { return false }
+    let ns_string_class = ObjC.get_class(c"NSString")
+    let url_class = ObjC.get_class(c"NSURL")
+    if ns_string_class == 0 || url_class == 0 { return false }
+    let c_path = std.ffi.CStr.from_str(path) catch { _ => return false }
+    let ns_path = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c_path)
+    if ns_path == 0 { return false }
+    let url = ObjC.send_id_arg(url_class, ObjC.selector(c"fileURLWithPath:"), ns_path)
+    if url == 0 { return false }
+    ObjC.register_fonts(url, 1, .None) != 0
 }
 
 pub const BAR_HEIGHT: f64 = 26.0
