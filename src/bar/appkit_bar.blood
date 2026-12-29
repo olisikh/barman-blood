@@ -31,6 +31,14 @@ pub enum AppKitError {
 
 extern service ObjC {
     fn get_class(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn alloc_class(base: u64, name: std.ffi.CStr, extra_bytes: u64) -> u64 = "objc_allocateClassPair"
+    fn register_class(class: u64) = "objc_registerClassPair"
+    fn dispose_class(class: u64) = "objc_disposeClassPair"
+    fn instance_method(class: u64, selector: u64) -> u64 = "class_getInstanceMethod"
+    fn method_encoding(method: u64) -> u64 = "method_getTypeEncoding"
+    @c_symbol("barman_unconstrained_bar_rect")
+    fn constrain_rect_address() -> std.ffi.CFn<fn(u64, u64, move Rect, u64) -> Rect>;
+    fn add_method(class: u64, selector: u64, implementation: std.ffi.CFn<fn(u64, u64, move Rect, u64) -> Rect>, encoding: u64) -> i8 = "class_addMethod"
     fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn send_id(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
     fn send_size(receiver: u64, selector: u64) -> Size = "objc_msgSend"
@@ -55,6 +63,7 @@ extern service ObjC {
     fn send_void_f64(receiver: u64, selector: u64, value: f64) = "objc_msgSend"
     fn send_close(receiver: u64, selector: u64) = "objc_msgSend"
     // AppKit's BOOL is a one-byte signed integer on macOS.
+    fn read_bool(receiver: u64, selector: u64) -> i8 = "objc_msgSend"
     fn send_bool(receiver: u64, selector: u64, value: i8) = "objc_msgSend"
     fn send_alloc_view(receiver: u64, selector: u64, move frame: Rect) -> u64 = "objc_msgSend"
     fn send_void_rect(receiver: u64, selector: u64, move frame: Rect) = "objc_msgSend"
@@ -112,16 +121,9 @@ priv fn send_rect_abi(receiver: u64, selector: u64) -> Rect needs { ObjC, std.Un
     }
 }
 
-priv fn menu_inset(screen: Rect, visible: Rect, presentation: u64) -> f64 {
-    if (presentation & 12) != 0 { return 0.0 }
-    let screen_top = screen.origin.y + screen.size.height
-    let visible_top = visible.origin.y + visible.size.height
-    std.f64.clamp(screen_top - visible_top, 0.0, std.f64.max(screen.size.height, 0.0))
-}
-
-priv fn top_frame(screen: Rect, height: f64, inset: f64) -> Rect {
+priv fn top_frame(screen: Rect, height: f64) -> Rect {
     Rect {
-        origin: Point { x: screen.origin.x, y: screen.origin.y + screen.size.height - inset - height }
+        origin: Point { x: screen.origin.x, y: screen.origin.y + screen.size.height - height }
         size: Size { width: screen.size.width, height: height }
     }
 }
@@ -220,10 +222,8 @@ pub fn set_window_background(window: u64, background: str) needs { ObjC } {
     }
 }
 
-pub fn set_window_visible(window: u64, visible: bool) needs { ObjC } {
-    if window == 0 { return }
-    if visible { ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless")) }
-    else { ObjC.send_void_id(window, ObjC.selector(c"orderOut:"), 0) }
+pub fn show_window(window: u64) needs { ObjC } {
+    if window != 0 { ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless")) }
 }
 
 /// Popup decorations draw the backing surface so rounded corners stay clear.
@@ -365,18 +365,43 @@ pub fn screen_pairs(displays_all: bool) -> Vec<(Rect, Rect)> needs { ObjC, std.U
     out
 }
 
-/// Open one bar panel on a specific screen frame.
-pub fn open_on_frame(screen_frame: Rect, visible_frame: Rect, height: f64, background: str, foreground: str) -> u64 needs { ObjC, std.Unsafe } fails { AppKitError } {
-    let _ = foreground
+// The bar sits at the physical top edge even when a native menu reserves
+// space. Its floating level keeps it below the native menu and overlays.
+@c_fn("barman_unconstrained_bar_rect")
+pub fn unconstrained_bar_rect(receiver: u64, method: u64, move frame: Rect, screen: u64) -> Rect {
+    let _ = (receiver, method, screen)
+    frame
+}
+
+fn bar_panel_class() -> u64 needs { ObjC } {
+    let existing = ObjC.get_class(c"BarmanBloodBarPanel")
+    if existing != 0 { return existing }
+    let base = ObjC.get_class(c"NSPanel")
+    if base == 0 { return 0 }
+    let selector = ObjC.selector(c"constrainFrameRect:toScreen:")
+    let method = ObjC.instance_method(base, selector)
+    if method == 0 { return 0 }
+    let implementation = ObjC.constrain_rect_address()
+    let subclass = ObjC.alloc_class(base, c"BarmanBloodBarPanel", 0)
+    if subclass == 0 { return 0 }
+    if ObjC.add_method(subclass, selector, implementation, ObjC.method_encoding(method)) == 0 {
+        ObjC.dispose_class(subclass)
+        return 0
+    }
+    ObjC.register_class(subclass)
+    subclass
+}
+
+/// Create a retained bar panel off-screen; callers order it front after activation.
+pub fn create_bar_panel(screen_frame: Rect, height: f64, background: str) -> u64 needs { ObjC, std.Unsafe } fails { AppKitError } {
     require_main_thread(ObjC.main_thread() != 0)?
     let app_class = ObjC.get_class(c"NSApplication")
     require_handle(app_class, .MissingApplication)?
     let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
     require_handle(app, .MissingApplication)?
     ObjC.send_void_i64(app, ObjC.selector(c"setActivationPolicy:"), 1)
-    let presentation = ObjC.send_unsigned(app, ObjC.selector(c"presentationOptions"))
-    let frame = top_frame(screen_frame, height, menu_inset(screen_frame, visible_frame, presentation))
-    let panel_class = ObjC.get_class(c"NSPanel")
+    let frame = top_frame(screen_frame, height)
+    let panel_class = bar_panel_class()
     require_handle(panel_class, .MissingPanelClass)?
     let allocated = ObjC.send_id(panel_class, ObjC.selector(c"alloc"))
     require_handle(allocated, .AllocationFailed)?
@@ -385,9 +410,12 @@ pub fn open_on_frame(screen_frame: Rect, visible_frame: Rect, height: f64, backg
     ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 3)
     ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
     ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
-    ObjC.send_bool(window, ObjC.selector(c"setOpaque:"), 1)
+    let (_, _, _, alpha) = rgba(background)
+    ObjC.send_bool(window, ObjC.selector(c"setOpaque:"), if alpha == 1.0 { 1 } else { 0 })
+    // CanJoinAllSpaces | Stationary | IgnoresCycle.
+    ObjC.send_void_i64(window, ObjC.selector(c"setCollectionBehavior:"), 273)
+    ObjC.send_bool(window, ObjC.selector(c"setAcceptsMouseMovedEvents:"), 1)
     ObjC.send_bool(window, ObjC.selector(c"setHasShadow:"), 0)
-    ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless"))
     window
 }
 
@@ -398,8 +426,10 @@ pub fn open_with(height: f64, background: str, foreground: str) -> u64 needs { O
     let screen = ObjC.send_id(screen_class, ObjC.selector(c"mainScreen"))
     require_handle(screen, .MissingScreen)?
     let frame = send_rect_abi(screen, ObjC.selector(c"frame"))
-    let visible = send_rect_abi(screen, ObjC.selector(c"visibleFrame"))
-    open_on_frame(frame, visible, height, background, foreground)?
+    let _ = foreground
+    let window = create_bar_panel(frame, height, background)?
+    show_window(window)
+    window
 }
 
 /// Add one text label using an optional AppKit font name and bold fallback.
@@ -855,37 +885,8 @@ pub fn move_label(label: u64, x: f64, y: f64) needs { ObjC, std.Unsafe } {
 /// Opens the minimal borderless bar panel. Call only on the AppKit main thread.
 /// The returned alloc-owned NSPanel must be passed to close.
 pub fn open() -> u64 needs { ObjC, std.Unsafe } fails { AppKitError } {
-    require_main_thread(ObjC.main_thread() != 0)?
-    let screen_class = ObjC.get_class(c"NSScreen")
-    require_handle(screen_class, .MissingScreen)?
-    let screen = ObjC.send_id(screen_class, ObjC.selector(c"mainScreen"))
-    require_handle(screen, .MissingScreen)?
-    let screen_frame = send_rect_abi(screen, ObjC.selector(c"frame"))
-    let visible_frame = send_rect_abi(screen, ObjC.selector(c"visibleFrame"))
-
-    let app_class = ObjC.get_class(c"NSApplication")
-    require_handle(app_class, .MissingApplication)?
-    let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
-    require_handle(app, .MissingApplication)?
-    // Accessory applications stay out of the Dock but can own a status panel.
-    ObjC.send_void_i64(app, ObjC.selector(c"setActivationPolicy:"), 1)
-    let presentation = ObjC.send_unsigned(app, ObjC.selector(c"presentationOptions"))
-    let frame = top_frame(screen_frame, BAR_HEIGHT, menu_inset(screen_frame, visible_frame, presentation))
-
-    let panel_class = ObjC.get_class(c"NSPanel")
-    require_handle(panel_class, .MissingPanelClass)?
-    let allocated = ObjC.send_id(panel_class, ObjC.selector(c"alloc"))
-    require_handle(allocated, .AllocationFailed)?
-    // Borderless | nonactivatingPanel, NSBackingStoreBuffered, no deferred creation.
-    let window = ObjC.send_alloc_window(allocated, ObjC.selector(c"initWithContentRect:styleMask:backing:defer:"), move frame, 128, 2, false)
-    require_handle(window, .InitializationFailed)?
-    // AppKit NSFloatingWindowLevel, below the system menu and overlays.
-    ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 3)
-    ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
-    ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless"))
-    window
+    open_with(BAR_HEIGHT, "#1e1e1e", "#ffffff")?
 }
-
 /// Opens and immediately closes a panel, for a bounded native ABI smoke run.
 pub fn smoke() -> u8 needs { ObjC, std.Unsafe } {
     let result = try {
@@ -906,7 +907,7 @@ pub fn close(window: u64) needs { ObjC } fails { AppKitError } {
 
 test "top frame spans the display at its upper edge" {
     let screen = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 } }
-    let frame = top_frame(screen, BAR_HEIGHT, 0.0)
+    let frame = top_frame(screen, BAR_HEIGHT)
     assert frame.origin.x == 0.0
     assert frame.origin.y == 874.0
     assert frame.size.width == 1440.0
@@ -915,18 +916,9 @@ test "top frame spans the display at its upper edge" {
 
 test "top frame respects display origin" {
     let screen = Rect { origin: Point { x: 20.0, y: 30.0 }, size: Size { width: 1200.0, height: 800.0 } }
-    let frame = top_frame(screen, BAR_HEIGHT, 0.0)
+    let frame = top_frame(screen, BAR_HEIGHT)
     assert frame.origin.x == 20.0
     assert frame.origin.y == 804.0
-}
-
-test "reserved menu strip applies unless the system menu auto-hides" {
-    let screen = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 } }
-    let visible = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 875.0 } }
-    assert menu_inset(screen, visible, 0) == 25.0
-    assert menu_inset(screen, visible, 4) == 0.0
-    assert menu_inset(screen, visible, 8) == 0.0
-    assert top_frame(screen, BAR_HEIGHT, menu_inset(screen, visible, 0)).origin.y == 849.0
 }
 
 test "rejects AppKit access from a non-main thread" {
@@ -1020,4 +1012,20 @@ test "display bounds alone differ from a change of topology, identity, or scale"
     assert screen_layout_changed([moved.clone(), main.clone()], [main.clone()])
     assert screen_layout_changed([main.clone()], [])
     assert screen_layout_changed([main.clone()], [moved.clone(), main.clone()])
+}
+
+
+test "native bar panels stay unlisted until explicitly shown" {
+    provide { std.Unsafe } {
+        provide { ObjC } {
+            let screens = screen_infos(true)
+            if screens.is_empty() { return }
+            let panel = create_bar_panel(screens[0].frame, BAR_HEIGHT, "#1e1e1e80")?
+            defer { close(panel) catch { _ => () } }
+            assert ObjC.read_bool(panel, ObjC.selector(c"isVisible")) == 0
+            assert ObjC.read_bool(panel, ObjC.selector(c"isOpaque")) == 0
+            show_window(panel)
+            assert ObjC.read_bool(panel, ObjC.selector(c"isVisible")) != 0
+        }
+    }
 }

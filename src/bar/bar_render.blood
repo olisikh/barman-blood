@@ -780,7 +780,7 @@ fn fill_panel(window: u64, frame: barman.geometry.Rect, screen: barman.appkit_ba
 fn render_groups_impl(groups: [Vec<str>], items: [(str, barman.content_model.Item)], screens: [barman.appkit_bar.ScreenInfo], height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, style_context: StyleContext, mut opened: Vec<u64>, mut images: barman.image_cache.Cache) -> Vec<PanelView> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
     let panels: Vec<PanelView> = []
     for info in screens {
-        let window = barman.appkit_bar.open_on_frame(info.frame, info.visible, height, background.clone(), foreground.clone())?
+        let window = barman.appkit_bar.create_bar_panel(info.frame, height, background.clone())?
         opened.push(window)
         let actual = geometry_rect(barman.appkit_bar.window_frame(window))
         let panel = fill_panel(window, actual, info, height, padding, foreground.clone(), groups, items, Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), interaction.clone(), style_context.clone(), mut images)?
@@ -789,7 +789,7 @@ fn render_groups_impl(groups: [Vec<str>], items: [(str, barman.content_model.Ite
     panels
 }
 
-/// Create retained panels for the current screens and items. Releases every
+/// Create hidden retained panels for the current screens and items. Releases every
 /// panel opened by this call if any display fails to render.
 pub fn render_panels_for_groups(groups: [Vec<str>], items: [(str, barman.content_model.Item)], displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, style_context: StyleContext, mut images: barman.image_cache.Cache) -> Result<Vec<PanelView>, barman.appkit_bar.AppKitError> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let screens = barman.appkit_bar.screen_infos(displays_all)

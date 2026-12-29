@@ -155,7 +155,7 @@ pub fn check_startup(move session: Session) -> (Session, Result<bool, str>) need
 }
 
 pub fn show(session: Session) needs { barman.appkit_bar.ObjC } {
-    for panel in session.state.panels { barman.appkit_bar.set_window_visible(panel.window, true) }
+    for panel in session.state.panels { barman.appkit_bar.show_window(panel.window) }
 }
 
 /// Current status, usable before the socket is published.
@@ -299,6 +299,7 @@ fn refresh_screens(mut session: SessionState, now: u64) needs { std.sys.Fs, std.
         .Ok(next_panels) => {
             for old_panel in session.panels { barman.bar_render.close_panel(old_panel) }
             session.panels = next_panels
+            for panel in session.panels { barman.appkit_bar.show_window(panel.window) }
         },
         .Err(_) => std.sys.Stdio.eprintln("barman: screen update error: cannot render bar panels"),
     }
@@ -313,7 +314,7 @@ pub fn close(move session: Session) needs { std.sys.Process, barman.Lua54, barma
     barman.appkit_bar.close_images(state.images)
 }
 
-/// Load live Lua instances and open the initial bar panels. On failure this
+/// Load live Lua instances and prepare hidden panels. On failure this
 /// releases what it opened; on success the caller must close the session.
 pub fn open(config_path: str) -> Result<Session, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let prepared = barman.host_config.load(config_path.clone())?
@@ -345,7 +346,6 @@ pub fn open_prepared(config_path: str, prepared: barman.host_config.PreparedConf
             return .Err("cannot render bar panels")
         },
     }
-    if strict { for panel in panels { barman.appkit_bar.set_window_visible(panel.window, false) } }
     let diagnostics = initial_diagnostics(report.clone(), plugin_set)
     let state = SessionState {
         images,
