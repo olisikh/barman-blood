@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Hold only the test host's publication worker before a durable rename on macOS."""
+"""Hold an authorized publication before allowing the real worker to commit."""
 import json
 import os
-import platform
+import shutil
 from pathlib import Path
 import socket
 import struct
@@ -11,50 +11,29 @@ import sys
 import tempfile
 import time
 
-FIXTURE = r'''
-#include <crt_externs.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
+# Only the isolated copy used for the host is replaced. Its children still run
+# the original signed executable. Hold the publication worker after reading
+# EOF so the host has delivered and authorized the complete request.
+FIXTURE = r'''import os
+from pathlib import Path
+import sys
+import time
 
-__attribute__((constructor)) static void fixture_preflight(void) {
-    const char *dir = getenv("BARMAN_PUBLICATION_PREFLIGHT");
-    if (!dir) return;
-    char marker[1024];
-    snprintf(marker, sizeof marker, "%s/preflight", dir);
-    int fd = open(marker, O_WRONLY | O_CREAT, 0600);
-    if (fd >= 0) close(fd);
-}
-
-static void hold_publication(void) {
-    char **argv = *_NSGetArgv();
-    const char *dir = getenv("BARMAN_PUBLICATION_FIXTURE");
-    if (dir && *_NSGetArgc() == 2 && !strcmp(argv[1], "__barman_publish_candidate")) {
-        char entered[1024], release[1024];
-        snprintf(entered, sizeof entered, "%s/entered", dir);
-        snprintf(release, sizeof release, "%s/release", dir);
-        int marker = open(entered, O_WRONLY | O_CREAT, 0600);
-        if (marker >= 0) close(marker);
-        for (int i = 0; i < 2000 && access(release, F_OK) != 0; ++i) usleep(10000);
-    }
-}
-static int fixture_rename(const char *old, const char *new) {
-    hold_publication();
-    return rename(old, new);
-}
-static int fixture_renameat(int from, const char *old, int to, const char *new) {
-    hold_publication();
-    return renameat(from, old, to, new);
-}
-__attribute__((used, section("__DATA,__interpose")))
-static const struct { const void *replacement, *original; } interpose[] = {
-    { (const void *)fixture_rename, (const void *)rename },
-    { (const void *)fixture_renameat, (const void *)renameat },
-};
+binary, work = Path(os.environ['BARMAN_SMOKE_BINARY']), Path(os.environ['BARMAN_SMOKE_WORK'])
+if sys.argv[1:] == ['__barman_publish_candidate']:
+    with (work / 'request').open('wb') as request:
+        while chunk := sys.stdin.buffer.read(65536):
+            request.write(chunk)
+    (work / 'entered').touch()
+    deadline = time.monotonic() + 15
+    while not (work / 'release').exists():
+        if time.monotonic() >= deadline:
+            sys.exit('publication fixture timed out')
+        time.sleep(0.01)
+    with (work / 'request').open('rb') as request:
+        os.dup2(request.fileno(), 0)
+os.execv(binary, [str(binary), *sys.argv[1:]])
 '''
-
 
 def wait_for(test, label):
     deadline = time.monotonic() + 8
@@ -74,10 +53,11 @@ def main():
         home = work / 'h'
         home.mkdir()
         env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(work / 'cache'))
-        hook = work / 'fixture.dylib'
-        subprocess.run(['/usr/bin/clang', '-arch', 'arm64', '-arch', 'x86_64',
-                        '-dynamiclib', '-x', 'c', '-', '-o', hook],
-                       input=FIXTURE, text=True, check=True, timeout=30)
+        launch = work / 'barman'
+        shutil.copy2(binary, launch)
+        fixture = work / 'fixture'
+        fixture.write_text(f'#!{sys.executable}\n' + FIXTURE)
+        fixture.chmod(0o700)
         config = work / 'config.toml'
         config.write_text('packages = []\n')
         widget = work / 'demo'
@@ -85,16 +65,9 @@ def main():
         (widget / 'plugin.toml').write_text("id='demo'\nversion='1'\napi_version=1\n")
         (widget / 'init.lua').write_text("return {items={{id='time',content={type='text',text='demo'}}}}\n")
         server_socket = home / '.config/barman/run/barman.sock'
-        host_env = dict(env, DYLD_INSERT_LIBRARIES=str(hook), BARMAN_PUBLICATION_FIXTURE=temp)
-        subprocess.run([binary, 'config', 'check', '--config', config], env=dict(host_env, BARMAN_PUBLICATION_PREFLIGHT=temp), capture_output=True, check=True, timeout=8)
-        if not (work / 'preflight').exists():
-            binary_kind = subprocess.check_output(['/usr/bin/file', '-b', binary], text=True, timeout=5)
-            if platform.machine() == 'arm64' and 'x86_64' in binary_kind:
-                print('SKIP: Rosetta did not execute the durable-rename fixture dylib', file=sys.stderr)
-                sys.exit(77)
-            raise RuntimeError('durable-rename fixture dylib did not initialize')
+        host_env = dict(env, BARMAN_SMOKE_BINARY=str(binary), BARMAN_SMOKE_WORK=temp)
         with (work / 'host.log').open('w+') as log:
-            with subprocess.Popen([binary, 'server', 'run', '--config', config], env=host_env,
+            with subprocess.Popen([launch, 'server', 'run', '--config', config], env=host_env,
                                   stdout=log, stderr=log) as host:
                 edit = None
                 try:
@@ -110,10 +83,15 @@ def main():
                         return b'"running"' in status
 
                     wait_for(ready, 'host startup')
+                    os.replace(fixture, launch)
                     edit = subprocess.Popen([binary, 'plugin', 'install', './demo', '--widget', 'time=left',
                                              '--config', config], env=env, stdout=subprocess.PIPE,
                                             stderr=subprocess.STDOUT)
-                    wait_for((work / 'entered').exists, 'publication worker durable rename')
+                    wait_for((work / 'entered').exists, 'authorized publication request')
+                    data = (work / 'request').read_bytes()
+                    assert struct.unpack('!I', data[:4])[0] == len(data) - 4
+                    request_body = json.loads(data[4:])
+                    assert 'demo.time' in request_body['user_after']
                     assert b'"demo"' not in plugins(), 'replacement visible before publication completes'
                     assert edit.poll() is None, 'management completed before disk write'
                     assert config.read_text() == 'packages = []\n'
@@ -158,7 +136,7 @@ def main():
                         except subprocess.TimeoutExpired:
                             host.kill()
                             host.wait()
-    print('ok: host served the old session and deferred stop while durable publication was blocked')
+    print('ok: host served the old session and deferred stop while authorized publication was held')
 
 
 if __name__ == '__main__':
