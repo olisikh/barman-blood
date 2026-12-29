@@ -8,6 +8,7 @@ const READS_PER_PUMP: u64 = 8
 linear struct Peer {
     process: barman.HostWorkerProcess
     id: str
+    item_ids: Vec<str>
     ready: bool
     startup_deadline: u64
     animation_due: u64
@@ -23,7 +24,7 @@ pub linear struct Set {
     pub failed: Vec<str>
 }
 
-pub struct Spec { pub id: str, pub path: str, pub settings: Option<toml.Value> }
+pub struct Spec { pub id: str, pub path: str, pub settings: Option<toml.Value>, pub item_ids: Vec<str> }
 
 pub fn load(specs: [Spec]) -> Result<Set, str> needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
     let executable = std.os.self_path() catch { _ => return .Err("cannot resolve the plugin worker executable") }
@@ -37,7 +38,7 @@ pub fn load(specs: [Spec]) -> Result<Set, str> needs { std.sys.Process, std.sys.
         let opened = barman.worker_duplex_start(executable, args, MAX_FRAME)
         match move opened {
             .Ok(process) => peers.push_linear(move Peer {
-                process, id: spec.id.clone(), ready: false,
+                process, id: spec.id.clone(), item_ids: spec.item_ids.clone(), ready: false,
                 startup_deadline: std.sys.Clock.now() + STARTUP_NS,
                 animation_due: 0, animation_ns: 0,
                 inflight: false, queue: [], send_offset: 0, input: std.bytes.Bytes.new(),
@@ -73,16 +74,34 @@ pub fn dispatch(move set: Set, event: barman.plugin_runtime.EventSpec) -> Set {
     let next = Vec.new_linear<Peer>()
     for peer in move peers {
         if event.item is .Some(qualified) {
-            let prefix = "${peer.id}."
-            if qualified.starts_with(prefix.clone()) {
+            if local_item(qualified, peer.id, peer.item_ids.view_of()) is .Some(id) {
                 let local = event.clone()
-                local.item = .Some(qualified[prefix.len()..].clone())
+                local.item = .Some(id.clone())
                 queue(mut peer.queue, local)
             }
         } else if event.kind == "tick" { queue(mut peer.queue, event) }
         next.push_linear(move peer)
     }
     Set { peers: next, failed }
+}
+
+fn local_item(qualified: str, plugin: str, ids: [str]) -> Option<str> {
+    let prefix = "${plugin}."
+    if !qualified.starts_with(prefix.clone()) { return .None }
+    let id = qualified[prefix.len()..]
+    for declared in ids { if declared == id { return .Some(declared.clone()) } }
+    .None
+}
+
+fn matches_item_ids(expected: [str], actual: [str]) -> bool {
+    if expected.len() != actual.len() { return false }
+    let remaining = std.BTreeMap.new<str, bool>()
+    for id in expected { remaining.insert(id.clone(), true) }
+    for id in actual {
+        if !remaining.contains(id) { return false }
+        remaining.remove(id)
+    }
+    true
 }
 
 fn advance(mut peer: Peer, now: u64, mut updates: Vec<(str, barman.content_model.ItemUpdate)>, mut status_changed: bool) -> Result<(), str> {
@@ -102,16 +121,21 @@ fn advance(mut peer: Peer, now: u64, mut updates: Vec<(str, barman.content_model
         let reply = std.json.decode<barman.plugin_worker.Reply>(line[barman.plugin_worker.FRAME.len()..]) catch { _ => return .Err("invalid plugin worker frame") }
         if reply.error is .Some(message) { return .Err(message.clone()) }
         if peer.ready {
-            if reply.ready.is_some() || !peer.inflight { return .Err("unexpected plugin worker reply") }
+            if reply.ready.is_some() || reply.item_ids.is_some() || !peer.inflight { return .Err("unexpected plugin worker reply") }
             peer.inflight = false
             if reply.updates is .Some(text) {
                 let value = toml.parse(text) catch { _ => return .Err("invalid plugin worker updates") }
                 let .Some(raw) = value.get("updates") else { return .Err("missing plugin worker updates") }
                 let list = barman.content_model.parse_updates(raw)?
+                for update in list { if !peer.item_ids.contains(update.id.clone()) { return .Err("worker updated an undeclared item") } }
                 for update in list { updates.push((peer.id.clone(), update.clone())) }
             }
         } else {
             if reply.ready != .Some(peer.id.clone()) || reply.updates.is_some() { return .Err("invalid plugin worker startup reply") }
+            let .Some(ids) = reply.item_ids else { return .Err("missing plugin worker item IDs") }
+            if !matches_item_ids(peer.item_ids.view_of(), ids.view_of()) {
+                return .Err("plugin worker declared different item IDs than inspection")
+            }
             peer.ready = true
             status_changed = true
             if reply.animation_interval_ms is .Some(interval) && interval >= 50 && interval <= 3600000 {
@@ -159,7 +183,7 @@ pub fn poll(move set: Set, now: u64) -> (Set, Vec<(str, barman.content_model.Ite
             .Ok(_) => next.push_linear(move peer),
             .Err(error) => {
                 let id = peer.id.clone()
-                let Peer { process, id: _, ready: _, startup_deadline: _, animation_due: _, animation_ns: _, inflight: _, queue: _, send_offset: _, input: _ } = move peer
+                let Peer { process, id: _, item_ids: _, ready: _, startup_deadline: _, animation_due: _, animation_ns: _, inflight: _, queue: _, send_offset: _, input: _ } = move peer
                 barman.worker_retire(move process, 50_000_000)
                 errors.push(if error.starts_with("plugin `${id}`") { error.clone() } else { "plugin `${id}`: ${error}" })
                 status_changed = true
@@ -172,7 +196,7 @@ pub fn poll(move set: Set, now: u64) -> (Set, Vec<(str, barman.content_model.Ite
 pub fn close(move set: Set) needs { std.sys.Process } {
     let Set { peers, failed: _ } = move set
     for peer in move peers {
-        let Peer { process, id: _, ready: _, startup_deadline: _, animation_due: _, animation_ns: _, inflight: _, queue: _, send_offset: _, input: _ } = move peer
+        let Peer { process, id: _, item_ids: _, ready: _, startup_deadline: _, animation_due: _, animation_ns: _, inflight: _, queue: _, send_offset: _, input: _ } = move peer
         barman.worker_retire(move process, 50_000_000)
     }
 }
@@ -191,4 +215,13 @@ test "slow plugin queues coalesce periodic events without consuming click slots"
     let click = barman.plugin_runtime.EventSpec { kind: "click", item: .Some("widget"), target: .None, button: .Some(1), modifiers: [], action: .None }
     queue(mut inbox, click)
     assert inbox.len() == 2 && inbox[1].0 == "click"
+}
+
+
+test "dotted package prefixes never receive another package's item events" {
+    assert local_item("a.b.c", "a", ["b.d"]).is_none()
+    assert local_item("a.b.c", "a.b", ["c"]) == .Some("c")
+    assert local_item("a.b.c", "a", ["b.c"]) == .Some("b.c")
+    assert matches_item_ids(["a", "b"], ["b", "a"])
+    assert !matches_item_ids(["a", "b"], ["a", "a"])
 }

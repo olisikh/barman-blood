@@ -8,6 +8,7 @@ pub const MAX_FRAME: u64 = 1024 * 1024
 @derive(std.Json)
 pub struct Reply {
     pub ready: Option<str>,
+    pub item_ids: Option<Vec<str>>,
     pub animation_interval_ms: Option<u64>,
     pub updates: Option<str>,
     pub error: Option<str>,
@@ -121,7 +122,7 @@ fn send(reply: Reply) -> Result<(), str> needs { std.sys.Stdio } {
     .Ok(())
 }
 fn error(message: str) needs { std.sys.Stdio } {
-    let _ = send(Reply { ready: .None, animation_interval_ms: .None, updates: .None, error: .Some(message.clone()) })
+    let _ = send(Reply { ready: .None, item_ids: .None, animation_interval_ms: .None, updates: .None, error: .Some(message.clone()) })
 }
 
 /// Run one initialized Lua state until EOF or the first malformed/event failure.
@@ -141,7 +142,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
         .Err(message) => { error(message); return 1 },
     }
     defer barman.plugin_runtime.runtime_shutdown(move runtime)
-    if send(Reply { ready: .Some(runtime.id.clone()), animation_interval_ms: runtime.animation_interval_ms, updates: .None, error: .None }).is_err() { return 1 }
+    let item_ids: Vec<str> = []
+    for item in runtime.items { item_ids.push(item.id.clone()) }
+    if send(Reply { ready: .Some(runtime.id.clone()), item_ids: .Some(item_ids), animation_interval_ms: runtime.animation_interval_ms, updates: .None, error: .None }).is_err() { return 1 }
     let line = std.bytes.Bytes.new()
     loop {
         let chunk = std.bytes.Bytes.new()
@@ -158,7 +161,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
                 let result = barman.plugin_runtime.runtime_event_value(mut runtime, spec.kind.clone(), spec.item.clone(), barman.plugin_runtime.event_literal(spec))
                 let value = match result { .Ok(value) => value, .Err(message) => { error(message); return 1 } }
                 let text = match inline(value) { .Ok(value) => "updates = ${value}", .Err(message) => { error(message); return 1 } }
-                if send(Reply { ready: .None, animation_interval_ms: .None, updates: .Some(text), error: .None }).is_err() { error("plugin worker response failed or exceeded limit"); return 1 }
+                if send(Reply { ready: .None, item_ids: .None, animation_interval_ms: .None, updates: .Some(text), error: .None }).is_err() { error("plugin worker response failed or exceeded limit"); return 1 }
                 line = std.bytes.Bytes.new()
             } else {
                 if line.len() >= MAX_FRAME { error("plugin worker request exceeds limit"); return 1 }

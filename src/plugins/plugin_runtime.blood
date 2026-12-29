@@ -448,10 +448,12 @@ pub fn dispatch_event(move set: PluginSet, event: EventSpec) -> (PluginSet, Vec<
         match event.item {
             .None => { should_call = global },
             .Some(qualified) => {
-                let prefix = "${runtime.id}."
-                if qualified.starts_with(prefix.clone()) {
-                    should_call = true
-                    local_item = .Some(qualified[prefix.len()..].clone())
+                for item in runtime.items {
+                    if qualified == "${runtime.id}.${item.id}" {
+                        should_call = true
+                        local_item = .Some(item.id.clone())
+                        break
+                    }
                 }
             },
         }

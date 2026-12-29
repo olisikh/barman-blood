@@ -106,22 +106,62 @@ pub fn inspect_config_with(config_path: str, move value: toml.Value, lock: Optio
 
 pub struct Probe { pub path: str, pub declaration: Result<barman.plugin_runtime.PluginDeclaration, str> }
 
-/// Resolve paths first; missing files and bad manifests are still reported by
-/// ordinary inspection. Never call Lua on this orchestration path.
-pub fn startup_specs(path: str, value: toml.Value) -> Result<Vec<barman.live_plugins.Spec>, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+/// Resolve manifest ownership before any initializer can run. Both the
+/// startup supervisor and ordinary inspection use these preflight decisions.
+fn resolve_slots(path: str, value: toml.Value, lock: Option<barman.package_lock.LockFile>) -> Result<Vec<PackageInfo>, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let specs = parse_specs(value)?
-    let out: Vec<barman.live_plugins.Spec> = []
-    let seen = std.BTreeMap.new<str, bool>()
+    let slots: Vec<PackageInfo> = []
+    let counts = std.BTreeMap.new<str, u64>()
     for spec in barman.package_spec.effective_packages(specs) {
-        let .Ok(resolved) = barman.git_packages.resolve_package(path, spec.source) else { continue }
-        if seen.contains(resolved) { continue }
-        let .Ok((_, manifest)) = barman.plugin_manifest.load(resolved) else { continue }
-        seen.insert(resolved.clone(), true)
-        out.push(barman.live_plugins.Spec { id: manifest.id.clone(), path: resolved, settings: plugin_settings(value, manifest.id) })
+        let resolved = match barman.git_packages.resolve_package_with(path, spec.source, lock) {
+            .Ok(local) => local,
+            .Err(error) => { slots.push(PackageInfo { id: .None, path: spec.source.clone(), items: [], error: .Some(error.clone()) }); continue },
+        }
+        let manifest_path = std.path.join(resolved, "plugin.toml")
+        let (_, manifest) = match barman.plugin_manifest.load(resolved) {
+            .Ok(pair) => pair,
+            .Err(error) => {
+                let message = match error {
+                    .Read(detail) | .Parse(detail) | .Invalid(detail) => "cannot load manifest at ${manifest_path}: ${detail}",
+                    .ApiVersion { package: id, found, supported: _ } => "plugin `${id}` failed: package `${id}` uses unsupported API version ${found} (host supports 1)",
+                }
+                slots.push(PackageInfo { id: .None, path: resolved.clone(), items: [], error: .Some(message) })
+                continue
+            },
+        }
+        let declared = manifest.id.clone()
+        counts.insert(declared.clone(), count_for(counts, declared) + 1)
+        let error: Option<str> = if spec.plugin_id is .Some(expected) && expected != declared {
+            .Some("plugin selected as `${expected}` declared ID `${declared}` at ${manifest_path}")
+        } else { .None }
+        slots.push(PackageInfo { id: .Some(declared), path: resolved.clone(), items: [], error })
+    }
+    for i in 0..slots.len() {
+        let slot = slots[i].clone()
+        if slot.id is .Some(id) && count_for(counts, id) > 1 {
+            slot.error = .Some("duplicate package ID `${id}` in configuration")
+            slots[i] = slot
+        }
+    }
+    .Ok(slots)
+}
+
+fn count_for(counts: std.BTreeMap<str, u64>, id: str) -> u64 {
+    if counts.get_view(id) is .Some(count) { count + 0 } else { 0 }
+}
+
+pub struct StartupSpec { pub id: str, pub path: str, pub settings: Option<toml.Value> }
+
+pub fn startup_specs(path: str, value: toml.Value) -> Result<Vec<StartupSpec>, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let out: Vec<StartupSpec> = []
+    for slot in resolve_slots(path, value, .None)? {
+        if slot.error.is_some() { continue }
+        if slot.id is .Some(id) {
+            out.push(StartupSpec { id: id.clone(), path: slot.path.clone(), settings: plugin_settings(value, id) })
+        }
     }
     .Ok(out)
 }
-
 pub fn inspect_startup(config_path: str, move value: toml.Value, probes: Vec<Probe>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     inspect_resolved(config_path, move value, .None, .Some(probes.clone()))
 }
@@ -132,62 +172,65 @@ fn find_probe(probes: [Probe], path: str) -> Result<barman.plugin_runtime.Plugin
 }
 
 fn inspect_resolved(config_path: str, move value: toml.Value, lock: Option<barman.package_lock.LockFile>, probes: Option<Vec<Probe>>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
-    let specs = parse_specs(value.clone())?
-    let effective = barman.package_spec.effective_packages(specs.clone())
-    let layout_items: Vec<barman.LayoutItem> = []
     let item_visible = std.BTreeMap.new<str, bool>()
     let all_items = std.BTreeMap.new<str, barman.content_model.Item>()
     let seen_packages = std.BTreeMap.new<str, bool>()
     let plugin_ids: Vec<str> = []
     let items: Vec<(str, barman.content_model.Item)> = []
-    let package_reports: Vec<PackageInfo> = []
-    let failed_ids: Vec<str> = []
+    let package_reports = resolve_slots(config_path, value, lock)?
+    let declared = std.BTreeMap.new<str, Vec<u64>>()
+    let failed_ids = std.BTreeMap.new<str, bool>()
     let unknown_manifest_failure = false
     let package_errors: Vec<str> = []
     let packages: u64 = 0
-    for package in effective {
-        let resolved = match barman.git_packages.resolve_package_with(config_path, package.source.clone(), lock.clone()) {
-            .Ok(value) => value,
-            .Err(message) => { package_errors.push(message); continue },
-        }
-        let manifest_path = std.path.join(resolved.clone(), "plugin.toml")
-        let (_, manifest) = match barman.plugin_manifest.load(resolved.clone()) {
-            .Ok(pair) => pair,
-            .Err(error) => {
-                let message = match error {
-                    .Read(detail) | .Parse(detail) => "cannot load manifest at ${manifest_path}: ${detail}",
-                    .Invalid(detail) => "cannot load manifest at ${manifest_path}: ${detail}",
-                    .ApiVersion { package: id, found, supported: _ } => "plugin `${id}` failed: package `${id}` uses unsupported API version ${found} (host supports 1)",
-                }
-                package_errors.push(message)
-                package_reports.push(PackageInfo { id: .None, path: resolved.clone(), items: [], error: .Some(package_errors[package_errors.len() - 1].clone()) })
-                unknown_manifest_failure = true
-                continue
-            },
-        }
-        let settings = plugin_settings(value.clone(), manifest.id.clone())
-        if seen_packages.contains(manifest.id) { return .Err("duplicate package ID `${manifest.id}` in configuration") }
-        seen_packages.insert(manifest.id.clone(), true)
+    for i in 0..package_reports.len() {
+        let slot = package_reports[i].clone()
+        let .Some(id) = slot.id else { unknown_manifest_failure = true; continue }
+        seen_packages.insert(id.clone(), true)
+        if slot.error.is_some() { continue }
         let result = match probes {
-            .Some(prepared) => find_probe(prepared.view_of(), resolved),
-            .None => barman.plugin_runtime.load_declaration(resolved.clone(), settings),
+            .Some(prepared) => find_probe(prepared.view_of(), slot.path),
+            .None => barman.plugin_runtime.load_declaration(slot.path, plugin_settings(value, id)),
         }
-        let declaration = match result {
-            .Ok(value) => value,
-            .Err(message) => {
-                let full = "plugin `${manifest.id}` failed: ${message}"
-                package_errors.push(full.clone())
-                package_reports.push(PackageInfo { id: .Some(manifest.id.clone()), path: resolved.clone(), items: [], error: .Some(full) })
-                failed_ids.push(manifest.id.clone())
-                continue
+        match result {
+            .Ok(declaration) if declaration.id != id => slot.error = .Some("plugin `${id}` changed its package ID during inspection"),
+            .Ok(declaration) => {
+                for item in declaration.items {
+                    let qualified = "${id}.${item.id}"
+                    let owners: Vec<u64> = []
+                    if declared.get_view(qualified) is .Some(found) { for index in found { owners.push(index) } }
+                    owners.push(i)
+                    declared.insert(qualified, owners)
+                }
+                slot.items = declaration.items.clone()
             },
+            .Err(message) => slot.error = .Some("plugin `${id}` failed: ${message}"),
         }
-        plugin_ids.push(declaration.id.clone())
-        package_reports.push(PackageInfo { id: .Some(declaration.id.clone()), path: resolved.clone(), items: declaration.items.clone(), error: .None })
+        package_reports[i] = slot
+    }
+    // Qualified IDs are wire strings. A package that contributes an ambiguous
+    // item has no valid runtime, even when some of its other items are unique.
+    for (qualified, owners) in declared.entries_cloned() {
+        if owners.len() < 2 { continue }
+        let failure = "ambiguous qualified item ID `${qualified}` declared by multiple packages"
+        for index in owners {
+            let slot = package_reports[index].clone()
+            slot.error = if slot.error is .Some(previous) { .Some("${previous}; ${failure}") } else { .Some(failure.clone()) }
+            slot.items = []
+            package_reports[index] = slot
+        }
+    }
+    for slot in package_reports {
+        if slot.error is .Some(message) {
+            package_errors.push(message.clone())
+            if slot.id is .Some(id) { failed_ids.insert(id.clone(), true) }
+            continue
+        }
+        let .Some(id) = slot.id else { continue }
         packages += 1
-        for item in declaration.items.clone() {
-            let qualified = "${declaration.id}.${item.id}"
-            layout_items.push(barman.LayoutItem { plugin: declaration.id.clone(), id: item.id.clone(), visible: item.visible })
+        plugin_ids.push(id.clone())
+        for item in slot.items {
+            let qualified = "${id}.${item.id}"
             item_visible.insert(qualified.clone(), item.visible)
             items.push((qualified.clone(), item.clone()))
             all_items.insert(qualified, item.clone())
@@ -234,14 +277,20 @@ fn inspect_resolved(config_path: str, move value: toml.Value, lock: Option<barma
     let sections = [config_strings(layout_value.clone(), "left")?, config_strings(layout_value.clone(), "center")?, config_strings(layout_value, "right")?]
     let seen_ids = std.BTreeMap.new<str, bool>()
     let layout_errors: Vec<str> = []
+    let uncertain = false
+    let known = seen_packages.entries_cloned()
     let groups_vec: Vec<Vec<str>> = []
     for section in sections {
         let resolved: Vec<str> = []
         for id in section {
             if !item_visible.contains(id.clone()) {
-                let failed_owner = false
-                for failed_id in failed_ids.clone() { if id.starts_with("${failed_id}.") { failed_owner = true } }
-                if !failed_owner { layout_errors.push("layout references unknown item `${id}`") }
+                let owner = ""
+                for (id_prefix, _) in known {
+                    if id_prefix.len() > owner.len() && id.starts_with("${id_prefix}.") { owner = id_prefix.clone() }
+                }
+                if failed_ids.contains(owner) { continue }
+                if unknown_manifest_failure && owner.is_empty() { uncertain = true; continue }
+                layout_errors.push("layout references unknown item `${id}`")
                 continue
             }
             if seen_ids.contains(id.clone()) {
@@ -253,6 +302,7 @@ fn inspect_resolved(config_path: str, move value: toml.Value, lock: Option<barma
         }
         groups_vec.push(resolved)
     }
+    if uncertain { layout_errors.push("layout has references that cannot be checked because a package manifest is unavailable") }
     if !package_errors.is_empty() {
         layout_errors.push("layout is partial because one or more packages failed")
     }

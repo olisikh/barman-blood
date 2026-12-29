@@ -410,6 +410,37 @@ for name in display menu separator; do
   check config check --config "$work/lua-$name.toml"
   check config view --config "$work/lua-$name.toml" --effective --json
 done
+# Dotted package IDs and widget IDs can serialize to the same identity.
+for row in 'owner:a:b.c' 'other:a.b:c' 'duplicate:a:elsewhere' 'healthy:healthy:alive'; do
+  dir=${row%%:*}; rest=${row#*:}; pkg=${rest%%:*}; item=${rest#*:}
+  mkdir -p "$work/identity/$dir"
+  printf "id='%s'\nversion='1'\napi_version=1\n" "$pkg" > "$work/identity/$dir/plugin.toml"
+  printf "return {items={{id='%s',content={type='text',text='ready'}}}}\n" "$item" > "$work/identity/$dir/init.lua"
+done
+cat > "$work/identity/ambiguous.toml" <<'TOML'
+packages=['./owner','./other']
+[layout]
+left=['a.b.c']
+TOML
+cat > "$work/identity/duplicate.toml" <<'TOML'
+packages=['./owner','./duplicate','./healthy']
+[layout]
+left=['a.b.c', 'healthy.alive']
+TOML
+cat > "$work/identity/wrong-selection.toml" <<'TOML'
+packages=[{source='.', plugins=['owner']}, './healthy']
+[layout]
+left=['a.b.c', 'healthy.alive']
+TOML
+cat > "$work/identity/longest-owner.toml" <<'TOML'
+packages=['./owner','./duplicate','./other']
+[layout]
+left=['a.b.missing', 'a.b.c']
+TOML
+for name in ambiguous duplicate wrong-selection longest-owner; do
+  check config check --config "$work/identity/$name.toml"
+  check config view --config "$work/identity/$name.toml" --effective --json
+done
 if [ "$mismatches" -ne 0 ]; then
   printf '%s CLI comparison(s) diverged\n' "$mismatches" >&2
   exit 1

@@ -110,6 +110,24 @@ fi
 edit_pid=
 grep -q 'live worker init failed' "$work/edit.log"
 cmp "$work/before" "$work/config.toml"
+# A live initializer may produce newer content, but it may not change who
+# owns an inspected item. The old session remains published on mismatch.
+mkdir "$work/changed-ids"
+printf "id='changed-ids'\nversion='1'\napi_version=1\n" >"$work/changed-ids/plugin.toml"
+cat > "$work/changed-ids/init.lua" <<'LUA'
+local plugin = {items={{id='inspected', content={type='text', text='ready'}}}}
+function plugin.init(_, ctx)
+  local parent = ctx.run('/bin/ps -o command= -p "$PPID"')
+  if parent:find('__barman_plugin_worker', 1, true) then plugin.items[1].id = 'different' end
+end
+return plugin
+LUA
+if "$binary" plugin install ./changed-ids --config "$work/config.toml" >"$work/edit.log" 2>&1; then
+  echo 'published a candidate whose live item IDs differ from inspection' >&2
+  exit 1
+fi
+grep -q 'declared different item IDs than inspection' "$work/edit.log"
+cmp "$work/before" "$work/config.toml"
 kill -TERM "$pid"
 wait "$pid"
 pid=
@@ -143,4 +161,51 @@ grep -q '"running"' "$work/initial.reply"
 kill -TERM "$pid"
 wait "$pid"
 pid=
-echo 'ok: native-blocked Lua plugin did not stall IPC or sibling ticks; worker state persisted, shutdown ran, failed startup did not publish, and a timed-out declaration kept healthy widgets'
+# Startup disables all owners of an ambiguous qualified ID. Duplicate
+# manifests do not run at all, and an unrelated package stays available.
+for row in owner:a:b.c other:a.b:c duplicate-one:dupe:one duplicate-two:dupe:two; do
+  dir=${row%%:*}; rest=${row#*:}; package=${rest%%:*}; item=${rest#*:}
+  mkdir "$work/$dir"
+  printf "id='%s'\nversion='1'\napi_version=1\n" "$package" >"$work/$dir/plugin.toml"
+  cat > "$work/$dir/init.lua" <<LUA
+local dir = assert(os.getenv('BARMAN_PLUGIN_SMOKE'))
+return { items={{id='$item', content={type='text', text='ready'}}},
+  init=function(_, ctx)
+    assert(io.open(dir..'/$dir-init','w')):close()
+    local parent = ctx.run('/bin/ps -o command= -p "\$PPID"')
+    if parent:find('__barman_plugin_worker', 1, true) then
+      assert(io.open(dir..'/$dir-live','w')):close()
+    end
+  end,
+}
+LUA
+done
+cat > "$work/identities.toml" <<'TOML'
+packages=['./owner','./other','./duplicate-one','./duplicate-two','./fast']
+[layout]
+left=['a.b.c', 'dupe.one', 'fast.item']
+TOML
+"$binary" server run --config "$work/identities.toml" >"$work/host.log" 2>&1 &
+pid=$!
+for ((i=0; i<100; i++)); do
+  if [[ -S $HOME/.config/barman/run/barman.sock ]]; then
+    "$binary" server plugins >"$work/identity.reply" 2>/dev/null || true
+    if grep -q '"failed"' "$work/identity.reply" && grep -q '"running"' "$work/identity.reply"; then break; fi
+  fi
+  sleep .05
+done
+python3 - "$work/identity.reply" <<'PY'
+import json
+from pathlib import Path
+import sys
+reply = json.loads(Path(sys.argv[1]).read_text())
+statuses = dict(reply)
+assert statuses == {'a':'failed','a.b':'failed','dupe':'failed','fast':'running'}, statuses
+PY
+[[ -f $work/owner-init && -f $work/other-init ]]
+[[ ! -e $work/owner-live && ! -e $work/other-live ]]
+[[ ! -e $work/duplicate-one-init && ! -e $work/duplicate-two-init ]]
+kill -TERM "$pid"
+wait "$pid"
+pid=
+echo 'ok: isolated Lua workers, startup deadlines, readiness, and qualified item ownership'

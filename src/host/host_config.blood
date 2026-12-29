@@ -71,7 +71,9 @@ fn assemble(layered: barman.config_layers.Layered, report: barman.local_inspecti
     for report_pkg in report.package_reports.clone() {
         if report_pkg.id is .Some(id) {
             if report_pkg.error is .None {
-                entries.push(barman.live_plugins.Spec { id: id.clone(), path: report_pkg.path.clone(), settings: barman.local_inspection.plugin_settings(layered.value.clone(), id) })
+                let item_ids: Vec<str> = []
+                for item in report_pkg.items { item_ids.push(item.id.clone()) }
+                entries.push(barman.live_plugins.Spec { id: id.clone(), path: report_pkg.path.clone(), settings: barman.local_inspection.plugin_settings(layered.value.clone(), id), item_ids })
             }
         }
     }
