@@ -315,7 +315,7 @@ pub fn open(config_path: str) -> Result<Session, str> needs { std.sys.Env, std.s
 pub fn open_prepared(config_path: str, prepared: barman.host_config.PreparedConfig, strict: bool) -> Result<Session, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let report = prepared.report.clone()
     let bar = prepared.bar.clone()
-    let style_context = barman.bar_render.StyleContext { theme: prepared.theme.clone(), item_configs: prepared.item_configs.clone() }
+    let style_context = barman.bar_render.StyleContext { sheet: prepared.sheet.clone(), theme: prepared.theme.clone(), item_configs: prepared.item_configs.clone() }
     let plugin_set = match barman.plugin_runtime.load_plugin_set(prepared.entries.view_of()) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),

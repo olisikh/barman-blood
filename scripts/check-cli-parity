@@ -287,6 +287,41 @@ for name in syntax schema-root schema-bar schema-layout schema-theme schema-item
   check config check --config "$work/$name.toml"
 done
 check config view --config "$work/schema-root.toml" --effective
+# Current selector schema, including Lua classes and nested border fields.
+mkdir -p "$work/selector-plugin"
+cat > "$work/selector-plugin/plugin.toml" <<'TOML'
+id = "styled"
+version = "1"
+api_version = 1
+TOML
+cat > "$work/selector-plugin/init.lua" <<'LUA'
+return { items = {{
+    id = 'status', classes = {'status', 'control'}, style = {border = {width = 0, radius = 3}},
+    content = {type = 'row', classes = {'row-class'}, children = {
+        {type = 'text', id = 'label', classes = {'label'}, text = 'ready'},
+    }},
+    popup = {classes = {'pop'}, content = {type = 'text', text = 'popup'}},
+}}}
+LUA
+cat > "$work/selector-valid.toml" <<'TOML'
+packages = ['./selector-plugin']
+[layout]
+left = ['styled.status']
+[style.'item.control']
+foreground = '#111111'
+[style.'item.control > popup text']
+foreground = '#eeeeee'
+TOML
+check config check --config "$work/selector-valid.toml"
+for format in toml json yaml; do
+  check config view --config "$work/selector-valid.toml" --effective --"$format"
+done
+printf '[style."??"]\nforeground="#ffffff"\n' > "$work/selector-bad.toml"
+check config check --config "$work/selector-bad.toml"
+check config view --config "$work/selector-bad.toml" --effective --json
+printf '[style."item.scope"]\nforeground="#ffffff"\n' > "$work/selector-unmatched.toml"
+check config check --config "$work/selector-unmatched.toml"
+check config view --config "$work/selector-unmatched.toml" --effective --toml
 if [ "$mismatches" -ne 0 ]; then
   printf '%s CLI comparison(s) diverged\n' "$mismatches" >&2
   exit 1

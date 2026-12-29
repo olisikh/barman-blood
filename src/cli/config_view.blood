@@ -37,14 +37,17 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
         let user = match snapshot.user { .Some(text) => text, .None => "" }
         let layered = barman.config_layers.parse_at(user, snapshot.defaults, config_path.clone())?
         barman.core_config.validate_value(layered.value.clone())?
-        if barman.config_check.has_empty_runtime(layered.value.clone())? {
+        if layered.default_style.is_none() && layered.user_style.is_none() && barman.config_check.has_empty_runtime(layered.value.clone())? {
             return match format {
                 .Toml => .Ok("packages = []\nlayout = []\nconfiguration_errors = []\n"),
                 .Json => .Ok("{\n  \"packages\": [],\n  \"layout\": [],\n  \"configuration_errors\": []\n}\n"),
                 .Yaml => .Ok("packages: []\nlayout: []\nconfiguration_errors: []\n"),
             }
         }
-        let report = barman.local_inspection.inspect_config_report(config_path, layered.value)?
+        let report = barman.local_inspection.inspect_config_report(config_path, layered.value.clone())?
+        let styles = barman.style_inspection.for_layers(report, layered)
+        barman.style_inspection.print_warnings(styles)
+        for error in styles.errors { report.configuration_errors.push(error.clone()) }
         let rendered = barman.effective_view.render(report.clone(), format)
         match barman.local_inspection.inspection_error(report) {
             .Some(message) => {

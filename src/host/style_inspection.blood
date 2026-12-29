@@ -1,0 +1,95 @@
+namespace barman.style_inspection
+
+pub struct Diagnostics { pub errors: Vec<str>, pub warnings: Vec<str> }
+
+/// Use the same ancestry as the renderer. Inspect inactive and active states
+/// ahead of publication so equal-priority conflicts cannot abort a UI update.
+pub fn inspect(report: barman.local_inspection.Inspection, sheet: barman.style_sheet.Sheet) -> Diagnostics {
+    let diagnostics = Diagnostics { errors: [], warnings: [] }
+    if barman.style_sheet.is_empty(sheet) { return diagnostics }
+    let chains: Vec<Vec<barman.style_selector.MatchTarget>> = []
+    for (qualified, item) in report.items {
+        let group: Option<u64> = .None
+        for i in 0..report.groups.len() {
+            if report.groups[i].contains(qualified.clone()) { group = .Some(i); break }
+        }
+        let states = variants(item.state, item.states)
+        for variant in states {
+            for interaction in 0..4 {
+                let hovered = (interaction & 1) != 0
+                let pressed = (interaction & 2) != 0
+                let active = barman.style_targets.active(hovered, pressed, variant)
+                let target = barman.style_targets.item(qualified, item, group, active)
+                let chain: Vec<barman.style_selector.MatchTarget> = [target.clone()]
+                validate(sheet, chain, mut chains, mut diagnostics.errors)
+                walk(sheet, item.content, chain, hovered, pressed, mut chains, mut diagnostics.errors)
+                if item.popup is .Some(popup) {
+                    let popup_variants = variants(popup.state, popup.states)
+                    for state in popup_variants {
+                        let popup_target = barman.style_targets.popup(target, popup, hovered, pressed)
+                        popup_target.states = barman.style_targets.active(hovered, pressed, state)
+                        let chain: Vec<barman.style_selector.MatchTarget> = [target.clone(), popup_target]
+                        validate(sheet, chain, mut chains, mut diagnostics.errors)
+                        walk(sheet, popup.content, chain, hovered, pressed, mut chains, mut diagnostics.errors)
+                    }
+                }
+            }
+        }
+    }
+    warn_unmatched(sheet.defaults.view_of(), "default.toml", chains.view_of(), mut diagnostics.warnings)
+    warn_unmatched(sheet.user.view_of(), "config.toml", chains.view_of(), mut diagnostics.warnings)
+    diagnostics
+}
+
+fn variants(current: Option<str>, declared: Map<str, barman.style_model.Style>) -> Vec<Option<str>> {
+    let variants: Vec<Option<str>> = [.None]
+    if current.is_some() { variants.push(current.clone()) }
+    for key in declared.keys_view() {
+        let state: Option<str> = .Some(key.clone())
+        if key != "hover" && key != "pressed" && !variants.contains(state.clone()) { variants.push(state) }
+    }
+    variants
+}
+
+fn validate(sheet: barman.style_sheet.Sheet, chain: Vec<barman.style_selector.MatchTarget>, mut chains: Vec<Vec<barman.style_selector.MatchTarget>>, mut errors: Vec<str>) {
+    let last = chain[chain.len() - 1]
+    chains.push(chain.clone())
+    let style = barman.style_model.initial("#ffffff")
+    if barman.style_sheet.apply(sheet, chain.view_of(), barman.style_targets.describe(last), mut style) is .Err(err) {
+        let message = "invalid style: ${err}"
+        if !errors.contains(message.clone()) { errors.push(message) }
+    }
+}
+
+fn walk(sheet: barman.style_sheet.Sheet, content: barman.content_model.Content, ancestry: Vec<barman.style_selector.MatchTarget>, hovered: bool, pressed: bool, mut chains: Vec<Vec<barman.style_selector.MatchTarget>>, mut errors: Vec<str>) {
+    let (kind, meta) = barman.style_targets.content_meta(content)
+    let target = barman.style_targets.node(ancestry[0], kind, meta, hovered && meta.action.is_some(), pressed && meta.action.is_some())
+    let chain = ancestry.clone()
+    chain.push(target)
+    validate(sheet, chain, mut chains, mut errors)
+    match content {
+        .Row { children, .. } | .Column { children, .. } => for child in children { walk(sheet, child, chain, hovered, pressed, mut chains, mut errors) },
+        _ => (),
+    }
+}
+
+fn warn_unmatched(rules: [barman.style_sheet.Rule], source: str, chains: [Vec<barman.style_selector.MatchTarget>], mut warnings: Vec<str>) {
+    for rule in rules {
+        let found = false
+        for chain in chains {
+            if barman.style_selector.matches_potential(rule.selector, chain.view_of()) { found = true; break }
+        }
+        if !found { warnings.push("selector `${rule.selector.source}` in ${source} does not match any configured target") }
+    }
+}
+
+pub fn for_layers(report: barman.local_inspection.Inspection, layers: barman.config_layers.Layered) -> Diagnostics {
+    match barman.style_sheet.compile(layers.default_style, layers.user_style) {
+        .Ok(sheet) => inspect(report, sheet),
+        .Err(err) => Diagnostics { errors: ["invalid style: ${err}"], warnings: [] },
+    }
+}
+
+pub fn print_warnings(diagnostics: Diagnostics) needs { std.sys.Stdio } {
+    for warning in diagnostics.warnings { std.sys.Stdio.eprintln("barman: warning: ${warning}") }
+}

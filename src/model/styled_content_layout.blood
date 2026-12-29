@@ -1,0 +1,212 @@
+/// Styled content box layout, independent of AppKit. Styles are supplied in
+/// content preorder after resolving ancestry and states. Missing styles use a
+/// zero-box default; extra styles are ignored. Leaf metrics use leaf preorder.
+namespace barman.styled_content_layout
+
+@derive(Copy)
+pub struct Rect {
+    pub x: f64
+    pub top: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// Unclipped border/content/outer boxes plus the ancestor clip. NodePlacement
+/// is separately clipped for the existing bar hit tester; margins are not hit.
+pub struct StyledNode {
+    pub path: Vec<u64>
+    pub border: Rect
+    pub outer: Rect
+    pub content: Rect
+    pub clip: Rect
+}
+
+fn rect(x: f64, top: f64, width: f64, height: f64) -> Rect { Rect { x, top, width, height } }
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = std.f64.max(a.x, b.x)
+    let y = std.f64.max(a.top, b.top)
+    rect(x, y, std.f64.max(std.f64.min(a.x + a.width, b.x + b.width) - x, 0.0), std.f64.max(std.f64.min(a.top + a.height, b.top + b.height) - y, 0.0))
+}
+fn style_at(styles: [barman.style_model.ResolvedStyle], index: u64) -> barman.style_model.ResolvedStyle {
+    if index < styles.len() { styles[index].clone() } else { barman.style_model.initial("#ffffff") }
+}
+fn stroke(style: barman.style_model.ResolvedStyle) -> f64 {
+    if style.border is .Some(border) { border.width.to_f64() } else { 0.0 }
+}
+
+// Returns outer size and cursors after this subtree.
+fn measure_node(content: barman.content_model.Content, styles: [barman.style_model.ResolvedStyle], leaves: [barman.content_layout.ContentMetrics], node: u64, move leaf: u64) -> (barman.content_layout.ContentMetrics, u64, u64) {
+    let style = style_at(styles, node)
+    let next_node = node + 1
+    let w = 0.0
+    let h = 0.0
+    match content {
+        .Text { .. } | .Icon { .. } | .Image { .. } => {
+            if leaf < leaves.len() { w = leaves[leaf].width; h = leaves[leaf].height }
+            leaf += 1
+        },
+        .Row { gap, children, .. } => {
+            for i in 0..children.len() {
+                let (size, n, l) = measure_node(children[i].clone(), styles, leaves, next_node, leaf)
+                next_node = n; leaf = l
+                w += size.width
+                if i + 1 < children.len() { w += (style.gap ?? (gap ?? 0)).to_f64() }
+                h = std.f64.max(h, size.height)
+            }
+        },
+        .Column { gap, children, .. } => {
+            for i in 0..children.len() {
+                let (size, n, l) = measure_node(children[i].clone(), styles, leaves, next_node, leaf)
+                next_node = n; leaf = l
+                w = std.f64.max(w, size.width)
+                h += size.height
+                if i + 1 < children.len() { h += (style.gap ?? (gap ?? 0)).to_f64() }
+            }
+        },
+    }
+    let border = stroke(style.clone())
+    w += style.padding_left.to_f64() + style.padding_right.to_f64() + 2.0 * border
+    h += style.padding_top.to_f64() + style.padding_bottom.to_f64() + 2.0 * border
+    if style.width is .Some(value) { w = value.to_f64() }
+    if style.height is .Some(value) { h = value.to_f64() }
+    (barman.content_layout.ContentMetrics { width: std.f64.max(w, 0.0) + style.margin_left.to_f64() + style.margin_right.to_f64(), height: std.f64.max(h, 0.0) + style.margin_top.to_f64() + style.margin_bottom.to_f64() }, next_node, leaf)
+}
+
+/// Natural outer size, including root margins and all descendant boxes.
+pub fn measure_styled_content(content: barman.content_model.Content, styles: [barman.style_model.ResolvedStyle], leaves: [barman.content_layout.ContentMetrics]) -> barman.content_layout.ContentMetrics {
+    let (size, _, _) = measure_node(content, styles, leaves, 0, 0)
+    size
+}
+
+fn place_node(content: barman.content_model.Content, styles: [barman.style_model.ResolvedStyle], leaves: [barman.content_layout.ContentMetrics], node: u64, leaf: u64, outer_x: f64, outer_y: f64, clip: Rect, path: Vec<u64>, move placements: Vec<barman.content_layout.LeafPlacement>, move nodes: Vec<barman.content_layout.NodePlacement>, move boxes: Vec<StyledNode>) -> (u64, u64, Vec<barman.content_layout.LeafPlacement>, Vec<barman.content_layout.NodePlacement>, Vec<StyledNode>) {
+    let (size, end_node, end_leaf) = measure_node(content.clone(), styles, leaves, node, leaf)
+    let style = style_at(styles, node)
+    let x = outer_x + style.margin_left.to_f64()
+    let y = outer_y + style.margin_top.to_f64()
+    let width = size.width - style.margin_left.to_f64() - style.margin_right.to_f64()
+    let height = size.height - style.margin_top.to_f64() - style.margin_bottom.to_f64()
+    let border = rect(x, y, width, height)
+    let outer = rect(outer_x, outer_y, size.width, size.height)
+    let s = stroke(style.clone())
+    let inner = rect(x + s + style.padding_left.to_f64(), y + s + style.padding_top.to_f64(), std.f64.max(width - 2.0 * s - style.padding_left.to_f64() - style.padding_right.to_f64(), 0.0), std.f64.max(height - 2.0 * s - style.padding_top.to_f64() - style.padding_bottom.to_f64(), 0.0))
+    let visible = intersect(border, clip)
+    let meta = match content.clone() { .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta }
+    boxes.push(StyledNode { path: path.clone(), border, outer, content: inner, clip })
+    if visible.width > 0.0 && visible.height > 0.0 && nodes.len() < barman.content_model.MAX_CONTENT_NODES {
+        nodes.push(barman.content_layout.NodePlacement { path: path.clone(), x: visible.x, top: visible.top, width: visible.width, height: visible.height, id: meta.id.clone(), action: meta.action.clone() })
+    }
+    let child_clip = intersect(clip, inner)
+    match content {
+        .Text { .. } | .Icon { .. } | .Image { .. } => {
+            if child_clip.width > 0.0 && child_clip.height > 0.0 {
+                placements.push(barman.content_layout.LeafPlacement { leaf, x: child_clip.x, top: child_clip.top, width: child_clip.width, height: child_clip.height })
+            }
+        },
+        .Row { gap, align, children, .. } => {
+            let cursor = inner.x
+            let child_node = node + 1
+            let child_leaf = leaf
+            let index: u64 = 0
+            for child in children {
+                let (child_size, _, _) = measure_node(child.clone(), styles, leaves, child_node, child_leaf)
+                let child_y = inner.top + match align ?? .Center { .Start => 0.0, .Center => (inner.height - child_size.height) / 2.0, .End => inner.height - child_size.height }
+                let child_path = path.clone(); child_path.push(index)
+                let (n, l, p, ns, bs) = place_node(child, styles, leaves, child_node, child_leaf, cursor, child_y, child_clip, child_path, move placements, move nodes, move boxes)
+                child_node = n; child_leaf = l; placements = p; nodes = ns; boxes = bs
+                cursor += child_size.width + (style.gap ?? (gap ?? 0)).to_f64(); index += 1
+            }
+        },
+        .Column { gap, align, children, .. } => {
+            let cursor = inner.top
+            let child_node = node + 1
+            let child_leaf = leaf
+            let index: u64 = 0
+            for child in children {
+                let (child_size, _, _) = measure_node(child.clone(), styles, leaves, child_node, child_leaf)
+                let child_x = inner.x + match align ?? .Start { .Start => 0.0, .Center => (inner.width - child_size.width) / 2.0, .End => inner.width - child_size.width }
+                let child_path = path.clone(); child_path.push(index)
+                let (n, l, p, ns, bs) = place_node(child, styles, leaves, child_node, child_leaf, child_x, cursor, child_clip, child_path, move placements, move nodes, move boxes)
+                child_node = n; child_leaf = l; placements = p; nodes = ns; boxes = bs
+                cursor += child_size.height + (style.gap ?? (gap ?? 0)).to_f64(); index += 1
+            }
+        },
+    }
+    (end_node, end_leaf, placements, nodes, boxes)
+}
+
+/// Root alignment is against its outer box. Coordinates are top-left and local
+/// to the item content area. Returns clipped leaves, clipped hit nodes, and
+/// unabridged styled boxes in preorder for drawing and ancestor clipping.
+pub fn layout_styled_content(content: barman.content_model.Content, styles: [barman.style_model.ResolvedStyle], leaves: [barman.content_layout.ContentMetrics], inner_width: f64, inner_height: f64, item_align: barman.style_model.TextAlign) -> (Vec<barman.content_layout.LeafPlacement>, Vec<barman.content_layout.NodePlacement>, Vec<StyledNode>) {
+    let width = std.f64.max(inner_width, 0.0)
+    let height = std.f64.max(inner_height, 0.0)
+    let size = measure_styled_content(content.clone(), styles, leaves)
+    let x = match item_align { .Left => 0.0, .Center => std.f64.max((width - size.width) / 2.0, 0.0), .Right => std.f64.max(width - size.width, 0.0) }
+    let y = if size.height <= height { (height - size.height) / 2.0 } else { 0.0 }
+    let (_, _, placements, nodes, boxes) = place_node(content, styles, leaves, 0, 0, x, y, rect(0.0, 0.0, width, height), Vec.new<u64>(), Vec.new<barman.content_layout.LeafPlacement>(), Vec.new<barman.content_layout.NodePlacement>(), Vec.new<StyledNode>())
+    (placements, nodes, boxes)
+}
+
+fn text() -> barman.content_model.Content { .Text { meta: barman.content_model.empty_meta(), text: "x" } }
+fn row(move children: Vec<barman.content_model.Content>) -> barman.content_model.Content { .Row { meta: barman.content_model.empty_meta(), gap: .Some(3), align: .Some(.End), children } }
+fn style() -> barman.style_model.ResolvedStyle { barman.style_model.initial("#ffffff") }
+
+test "styled boxes include margins padding border and explicit dimensions" {
+    let root = style()
+    root.padding_left = 2; root.padding_right = 1; root.padding_top = 1; root.padding_bottom = 1
+    root.border = .Some(barman.style_model.Border { color: "#ffffff", width: 1 })
+    root.margin_left = 3; root.margin_top = 2
+    let child = style()
+    child.width = .Some(12); child.height = .Some(6); child.margin_left = 2; child.margin_bottom = 1
+    let styles = [root, child, style()]
+    let leaves = [barman.content_layout.ContentMetrics { width: 5.0, height: 2.0 }, barman.content_layout.ContentMetrics { width: 4.0, height: 3.0 }]
+    let content = row([text(), text()])
+    let size = measure_styled_content(content.clone(), styles, leaves)
+    assert size.width == 29.0 && size.height == 13.0
+    let (placed, nodes, boxes) = layout_styled_content(content, styles, leaves, 40.0, 20.0, .Right)
+    assert boxes.len() == 3 && nodes.len() == 3 && placed.len() == 2
+    assert boxes[0].outer.x == 11.0 && boxes[0].outer.top == 3.5
+    assert boxes[0].border.x == 14.0 && boxes[0].border.top == 5.5
+    assert boxes[1].outer.x == 17.0 && boxes[1].border.x == 19.0
+    assert boxes[1].border.width == 12.0 && boxes[1].border.height == 6.0
+    assert boxes[2].border.x == 34.0 && boxes[2].border.top == 11.5
+}
+
+test "fixed undersized parent clips aligned children and margin is not a hit" {
+    let root = style(); root.width = .Some(8); root.height = .Some(4)
+    let child = style(); child.margin_left = 2
+    let styles = [root, child]
+    let leaves = [barman.content_layout.ContentMetrics { width: 10.0, height: 6.0 }]
+    let content = row([text()])
+    let (placed, nodes, boxes) = layout_styled_content(content, styles, leaves, 8.0, 4.0, .Left)
+    assert boxes[1].border.x == 2.0 && boxes[1].border.top == -2.0
+    assert placed.len() == 1 && placed[0].x == 2.0 && placed[0].top == 0.0 && placed[0].width == 6.0 && placed[0].height == 4.0
+    assert nodes.len() == 2 && nodes[1].x == 2.0 && nodes[1].top == 0.0
+}
+
+test "column alignment uses outer dimensions and root margins" {
+    let root = style(); root.width = .Some(20); root.margin_left = 2; root.margin_right = 3
+    let first = style(); first.margin_left = 1; first.margin_right = 2
+    let styles = [root, first, style()]
+    let leaves = [barman.content_layout.ContentMetrics { width: 5.0, height: 4.0 }, barman.content_layout.ContentMetrics { width: 8.0, height: 2.0 }]
+    let content: barman.content_model.Content = .Column { meta: barman.content_model.empty_meta(), gap: .Some(2), align: .Some(.Center), children: [text(), text()] }
+    let size = measure_styled_content(content.clone(), styles, leaves)
+    assert size.width == 25.0 && size.height == 8.0
+    let (_, _, boxes) = layout_styled_content(content, styles, leaves, 25.0, 8.0, .Left)
+    assert boxes[1].border.x == 9.0 && boxes[1].border.top == 0.0
+    assert boxes[2].border.x == 8.0 && boxes[2].border.top == 6.0
+}
+
+test "leaf padding and border preserve content area while clipping to ancestors" {
+    let root = style(); root.width = .Some(8); root.height = .Some(8)
+    let child = style(); child.padding_left = 2; child.padding_right = 1; child.padding_top = 1
+    child.border = .Some(barman.style_model.Border { color: "#ffffff", width: 1 })
+    let styles = [root, child]
+    let leaves = [barman.content_layout.ContentMetrics { width: 10.0, height: 5.0 }]
+    let content: barman.content_model.Content = .Column { meta: barman.content_model.empty_meta(), gap: .None, align: .Some(.Start), children: [text()] }
+    let (placed, nodes, boxes) = layout_styled_content(content, styles, leaves, 8.0, 8.0, .Left)
+    assert boxes[1].border.width == 15.0 && boxes[1].border.height == 8.0
+    assert boxes[1].content.x == 3.0 && boxes[1].content.top == 2.0 && boxes[1].content.width == 10.0 && boxes[1].content.height == 5.0
+    assert placed.len() == 1 && placed[0].x == 3.0 && placed[0].width == 5.0 && placed[0].height == 5.0
+    assert nodes[1].width == 8.0 && nodes[1].height == 8.0
+}

@@ -3,6 +3,8 @@ namespace barman.config_layers
 /// Parsed user configuration layered over optional defaults.
 pub struct Layered {
     pub value: toml.Value,
+    pub default_style: Option<toml.Value>,
+    pub user_style: Option<toml.Value>,
     pub default_only_plugins: Vec<str>,
     pub default_only_items: Vec<str>,
 }
@@ -72,6 +74,7 @@ pub fn parse_at(user_text: str, defaults_text: Option<str>, config_path: str) ->
         },
     }
     if user is .Table(_) {} else { return .Err("user TOML must contain a table") }
+    let user_style = user.get("style")
     if defaults_text is .Some(text) {
         let defaults_path = if config_path.is_empty() { "default.toml".clone() } else {
             let parent = std.path.parent(config_path) catch { NotFound => ".".clone() }
@@ -88,12 +91,14 @@ pub fn parse_at(user_text: str, defaults_text: Option<str>, config_path: str) ->
         let plugins = only_keys(table_keys(defaults, "plugins"), table_keys(user, "plugins"))
         let items = only_keys(table_keys(defaults, "items"), table_keys(user, "items"))
         .Ok(Layered {
+            default_style: defaults.get("style"),
+            user_style,
             value: merge_values(defaults, user),
             default_only_plugins: plugins,
             default_only_items: items,
         })
     } else {
-        .Ok(Layered { value: user, default_only_plugins: [], default_only_items: [] })
+        .Ok(Layered { value: user, default_style: .None, user_style, default_only_plugins: [], default_only_items: [] })
     }
 }
 

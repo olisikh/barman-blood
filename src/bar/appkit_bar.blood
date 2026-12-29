@@ -38,6 +38,7 @@ extern service ObjC {
     fn send_rect(receiver: u64, selector: u64) -> Rect = "objc_msgSend"
     fn lookup_symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     @indirect fn invoke_rect(fp: u64, receiver: u64, selector: u64) -> Rect
+    fn send_f64(receiver: u64, selector: u64) -> f64 = "objc_msgSend"
     fn send_unsigned(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
     // NSRect is a C struct passed by value, not a pointer.
     fn send_alloc_window(receiver: u64, selector: u64, move frame: Rect, style: u64, backing: u64, defer: bool) -> u64 = "objc_msgSend"
@@ -207,6 +208,14 @@ pub fn set_window_background(window: u64, background: str) needs { ObjC } {
     if window != 0 {
         ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
     }
+}
+
+/// Popup decorations draw the backing surface so rounded corners stay clear.
+pub fn set_window_transparent(window: u64) needs { ObjC } {
+    if window == 0 { return }
+    ObjC.send_bool(window, ObjC.selector(c"setOpaque:"), 0)
+    let clear = ObjC.send_id(ObjC.get_class(c"NSColor"), ObjC.selector(c"clearColor"))
+    ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), clear)
 }
 
 pub struct ScreenInfo {
@@ -552,6 +561,14 @@ pub fn place_rect_view(view: u64, x: f64, y: f64, width: f64, height: f64, backg
     ObjC.send_bool(view, ObjC.selector(c"setHidden:"), 0)
 }
 
+/// Move an alloc-owned view beneath a layer-backed decoration. AppKit retains
+/// the child while attached; the caller retains ownership for selective removal.
+pub fn reparent_view(view: u64, parent: u64) needs { ObjC } {
+    if view != 0 && parent != 0 {
+        ObjC.send_void_id(parent, ObjC.selector(c"addSubview:"), view)
+    }
+}
+
 pub fn set_hidden(view: u64, hidden: bool) needs { ObjC } {
     if view != 0 { ObjC.send_bool(view, ObjC.selector(c"setHidden:"), if hidden { 1 } else { 0 }) }
 }
@@ -787,4 +804,32 @@ test "rejects nil Objective-C handles" {
     let rejected = try { require_handle(0, .MissingScreen)? }
     assert rejected.is_err()
     require_handle(1, .MissingScreen)?
+}
+
+test "native layer clips a reparented descendant at rounded bounds" {
+    provide { std.mem.Arena, std.Unsafe } {
+        provide { ObjC } {
+            assert ObjC.main_thread() != 0
+            let class = ObjC.get_class(c"NSView")
+            let frame = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 20.0, height: 20.0 } }
+            let parent = ObjC.send_alloc_view(ObjC.send_id(class, ObjC.selector(c"alloc")), ObjC.selector(c"initWithFrame:"), frame)
+            let child = ObjC.send_alloc_view(ObjC.send_id(class, ObjC.selector(c"alloc")), ObjC.selector(c"initWithFrame:"), frame)
+            let sibling = ObjC.send_alloc_view(ObjC.send_id(class, ObjC.selector(c"alloc")), ObjC.selector(c"initWithFrame:"), frame)
+            assert parent != 0 && child != 0 && sibling != 0
+            configure_rect_layer(parent, "", "", 0.0, 7.0)
+            reparent_view(child, parent)
+            reparent_view(sibling, parent)
+            assert ObjC.send_id(child, ObjC.selector(c"superview")) == parent
+            let subviews = ObjC.send_id(parent, ObjC.selector(c"subviews"))
+            assert ObjC.send_id_index(subviews, ObjC.selector(c"objectAtIndex:"), 0) == child
+            assert ObjC.send_id_index(subviews, ObjC.selector(c"objectAtIndex:"), 1) == sibling
+            let layer = ObjC.send_id(parent, ObjC.selector(c"layer"))
+            assert layer != 0
+            assert ObjC.send_unsigned(layer, ObjC.selector(c"masksToBounds")) != 0
+            assert ObjC.send_f64(layer, ObjC.selector(c"cornerRadius")) == 7.0
+            remove_view(child)
+            remove_view(sibling)
+            ObjC.send_close(parent, ObjC.selector(c"release"))
+        }
+    }
 }

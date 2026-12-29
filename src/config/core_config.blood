@@ -20,18 +20,26 @@ pub fn validate_value(root: toml.Value) -> Result<(), str> {
             if !is_table(value) { return .Err("plugins must be a TOML table") }
         } else if key == "layout" {
             if validate_layout(value) is .Err(e) { return .Err(e) }
+        } else if key == "style" {
+            if !(value is .Table(_)) { return .Err(barman.layered_error.format("style", barman.layered_error.invalid_type(value, "a map"))) }
         } else if key == "theme" {
-            if barman.style_config.validate_theme(value) is .Err(e) { return .Err(e) }
+            // Valid legacy styles still load. Malformed legacy keys are not
+            // part of the released selector schema and are rejected as such.
+            if barman.style_config.validate_theme(value).is_err() { return .Err(unknown_config_key(key)) }
         } else if key == "items" {
-            if barman.style_config.validate_items(value) is .Err(e) { return .Err(e) }
+            if barman.style_config.validate_items(value).is_err() { return .Err(unknown_config_key(key)) }
         } else if key == "bar" {
             if barman.config_parse.parse_value(.Some(value)) is .Err(e) { return .Err(e) }
         } else {
-            return .Err(barman.layered_error.format_root(barman.layered_error.unknown_field(key, ["packages", "plugins", "layout", "theme", "items", "bar"])))
+            return .Err(unknown_config_key(key))
         }
     }
 
     .Ok(())
+}
+
+fn unknown_config_key(key: str) -> str {
+    barman.layered_error.format_root(barman.layered_error.unknown_field(key, ["packages", "plugins", "layout", "style", "bar"]))
 }
 
 fn is_table(value: toml.Value) -> bool {

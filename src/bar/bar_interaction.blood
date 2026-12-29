@@ -504,6 +504,7 @@ fn popup_panel() -> Panel {
 
 fn base_item(id: str) -> barman.content_model.Item {
     barman.content_model.Item {
+        classes: [],
         id: id.clone(),
         position: .Right,
         content: .Text { meta: barman.content_model.empty_meta(), text: "x" },
@@ -522,6 +523,7 @@ fn base_item(id: str) -> barman.content_model.Item {
 
 fn popup_for(trigger: barman.content_model.PopupTrigger) -> barman.content_model.Popup {
     barman.content_model.Popup {
+        classes: [],
         trigger,
         placement: .Below,
         content: .Text { meta: barman.content_model.empty_meta(), text: "popup" },

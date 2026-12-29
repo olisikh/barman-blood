@@ -1,0 +1,190 @@
+namespace barman.style_sheet
+
+pub struct Rule {
+    pub selector: barman.style_selector.Selector
+    pub style: barman.style_model.Style
+}
+
+/// Default and user rules keep independent precedence and conflict sets.
+pub struct Sheet {
+    pub defaults: Vec<Rule>
+    pub user: Vec<Rule>
+}
+
+pub fn empty() -> Sheet { Sheet { defaults: [], user: [] } }
+
+pub fn compile(defaults: Option<toml.Value>, user: Option<toml.Value>) -> Result<Sheet, str> {
+    .Ok(Sheet { defaults: compile_layer(defaults, "default.toml")?, user: compile_layer(user, "config.toml")? })
+}
+
+fn compile_layer(value: Option<toml.Value>, source: str) -> Result<Vec<Rule>, str> {
+    let rules: Vec<Rule> = []
+    let .Some(raw) = value else { return .Ok(rules) }
+    let .Table { entries } = raw else { return .Err("invalid style table in ${source}: style must be a table") }
+    let order = std.BTreeMap.new<str, toml.Value>()
+    for entry in entries { order.insert(entry.key.clone(), entry.value.clone()) }
+    let seen: Vec<str> = []
+    for (key, value) in order.entries_cloned() {
+        let selector = match barman.style_selector.parse(key) {
+            .Ok(selector) => selector,
+            .Err(e) => return .Err("invalid selector `${key}` in ${source}: ${e}"),
+        }
+        let normalized = barman.style_selector.canonical(selector)
+        if seen.contains(normalized.clone()) {
+            return .Err("duplicate selector `${key}` in ${source} (normalizes to `${normalized}`)")
+        }
+        seen.push(normalized)
+        let style = match barman.content_model.parse_style(value) {
+            .Ok(style) => style,
+            .Err(e) => return .Err("selector `${key}` in ${source}: ${e}"),
+        }
+        if barman.style_model.validate_style(style) is .Err(e) { return .Err("selector `${key}` in ${source}: ${e}") }
+        rules.push(Rule { selector, style })
+    }
+    .Ok(rules)
+}
+
+fn before(a: Rule, b: Rule) -> bool {
+    let sa = barman.style_selector.specificity(a.selector)
+    let sb = barman.style_selector.specificity(b.selector)
+    if sa.ids != sb.ids { return sa.ids < sb.ids }
+    if sa.classes != sb.classes { return sa.classes < sb.classes }
+    if sa.types != sb.types { return sa.types < sb.types }
+    let ra = barman.style_selector.state_rank(a.selector)
+    let rb = barman.style_selector.state_rank(b.selector)
+    if ra != rb { return ra < rb }
+    barman.style_selector.canonical(a.selector) < barman.style_selector.canonical(b.selector)
+}
+
+fn same_priority(a: Rule, b: Rule) -> bool {
+    let sa = barman.style_selector.specificity(a.selector)
+    let sb = barman.style_selector.specificity(b.selector)
+    sa.ids == sb.ids && sa.classes == sb.classes && sa.types == sb.types && barman.style_selector.state_rank(a.selector) == barman.style_selector.state_rank(b.selector)
+}
+
+fn both_differ<T: std.Eq>(a: Option<T>, b: Option<T>) -> bool {
+    a.is_some() && b.is_some() && a != b
+}
+
+fn edges(value: barman.style_model.Insets) -> barman.style_model.InsetEdges {
+    match value {
+        .Uniform(v) => barman.style_model.InsetEdges { left: .Some(v), right: .Some(v), top: .Some(v), bottom: .Some(v) },
+        .Edges(v) => v.clone(),
+    }
+}
+
+fn inset_conflict(left: Option<barman.style_model.Insets>, right: Option<barman.style_model.Insets>) -> Option<str> {
+    let .Some(left) = left else { return .None }
+    let .Some(right) = right else { return .None }
+    let a = edges(left)
+    let b = edges(right)
+    if both_differ(a.left, b.left) { return .Some("left") }
+    if both_differ(a.right, b.right) { return .Some("right") }
+    if both_differ(a.top, b.top) { return .Some("top") }
+    if both_differ(a.bottom, b.bottom) { return .Some("bottom") }
+    .None
+}
+
+fn conflict(a: barman.style_model.Style, b: barman.style_model.Style) -> Option<str> {
+    if both_differ(a.font, b.font) { return .Some("font") }
+    if a.icon is .Some(x) && b.icon is .Some(y) {
+        if both_differ(x.color, y.color) { return .Some("icon.color") }
+        if both_differ(x.font, y.font) { return .Some("icon.font") }
+        if both_differ(x.size, y.size) { return .Some("icon.size") }
+    }
+    if both_differ(a.foreground, b.foreground) { return .Some("foreground") }
+    if both_differ(a.background, b.background) { return .Some("background") }
+    if inset_conflict(a.padding, b.padding) is .Some(edge) { return .Some("padding.${edge}") }
+    if inset_conflict(a.margin, b.margin) is .Some(edge) { return .Some("margin.${edge}") }
+    let ab = border_patch(a)
+    let bb = border_patch(b)
+    if both_differ(ab.color, bb.color) { return .Some("border.color") }
+    if both_differ(ab.width, bb.width) { return .Some("border.width") }
+    if both_differ(ab.radius, bb.radius) { return .Some("border.radius") }
+    if both_differ(a.width, b.width) { return .Some("width") }
+    if both_differ(a.height, b.height) { return .Some("height") }
+    if both_differ(a.align, b.align) { return .Some("align") }
+    if both_differ(a.gap, b.gap) { return .Some("gap") }
+    .None
+}
+
+fn border_patch(style: barman.style_model.Style) -> barman.style_model.BorderPatch {
+    let base = barman.style_model.BorderPatch { color: .None, width: .None, radius: style.corner_radius }
+    if style.border is .Some(border) { base.color = .Some(border.color.clone()); base.width = .Some(border.width) }
+    if style.border_patch is .Some(patch) {
+        if patch.color.is_some() { base.color = patch.color.clone() }
+        if patch.width.is_some() { base.width = patch.width }
+        if patch.radius.is_some() { base.radius = patch.radius }
+    }
+    base
+}
+
+fn apply_layer(rules: [Rule], chain: [barman.style_selector.MatchTarget], target: str, mut style: barman.style_model.ResolvedStyle) -> Result<(), str> {
+    let matched: Vec<Rule> = []
+    for rule in rules {
+        if barman.style_selector.matches(rule.selector, chain) { matched.push(rule.clone()) }
+    }
+    // Rule order in TOML does not affect the cascade or conflict diagnostics.
+    for i in 1..matched.len() {
+        let j = i
+        while j > 0 && before(matched[j], matched[j - 1]) {
+            let saved = matched[j].clone()
+            matched[j] = matched[j - 1].clone()
+            matched[j - 1] = saved
+            j -= 1
+        }
+    }
+    for i in 0..matched.len() {
+        for j in i + 1..matched.len() {
+            let left = matched[i]
+            let right = matched[j]
+            if !same_priority(left, right) { break }
+            if conflict(left.style, right.style) is .Some(field) {
+                let a = left.selector.source.clone()
+                let b = right.selector.source.clone()
+                return .Err("conflicting selectors `${a}` and `${b}` on ${target}: both set `${field}`")
+            }
+        }
+        barman.style_model.apply_style(mut style, matched[i].style)
+    }
+    .Ok(())
+}
+
+pub fn apply(sheet: Sheet, chain: [barman.style_selector.MatchTarget], target: str, mut style: barman.style_model.ResolvedStyle) -> Result<(), str> {
+    apply_layer(sheet.defaults.view_of(), chain, target, mut style)?
+    apply_layer(sheet.user.view_of(), chain, target, mut style)
+}
+
+pub fn is_empty(sheet: Sheet) -> bool { sheet.defaults.is_empty() && sheet.user.is_empty() }
+
+/// Apply the rule layers to a resolved plugin/legacy style for the current target.
+pub fn resolve(sheet: Sheet, chain: [barman.style_selector.MatchTarget], base: barman.style_model.ResolvedStyle) -> Result<barman.style_model.ResolvedStyle, str> {
+    if chain.is_empty() || is_empty(sheet) { return .Ok(base.clone()) }
+    let next = base.clone()
+    apply(sheet, chain, barman.style_targets.describe(chain[chain.len() - 1]), mut next)?
+    .Ok(next)
+}
+
+test "selectors cascade by source before specificity, preserving unassigned fields" {
+    let defaults = toml.parse("['item#time']\nforeground='#111111'\npadding=4\n") ?? .Bool(false)
+    let user = toml.parse("[item]\nforeground='#222222'\n[\"item[state=hover]\"]\nforeground='#333333'\n") ?? .Bool(false)
+    let .Ok(sheet) = compile(.Some(defaults), .Some(user)) else { assert false; return }
+    let target = barman.style_selector.MatchTarget { plugin: "clock", item: "time", id: .Some("time"), kind: .Item, classes: [], states: ["hover"], action: .None, section: .None }
+    let .Ok(style) = resolve(sheet, [target], barman.style_model.initial("#ffffff")) else { assert false; return }
+    assert style.foreground == "#333333"
+    assert style.padding_top == 4
+}
+
+test "same layer conflicting selectors identify the target and property" {
+    let user = toml.parse("['.bright']\nforeground='#111111'\n['[plugin=clock]']\nforeground='#222222'\n") ?? .Bool(false)
+    let .Ok(sheet) = compile(.None, .Some(user)) else { assert false; return }
+    let target = barman.style_selector.MatchTarget { plugin: "clock", item: "time", id: .Some("time"), kind: .Item, classes: ["bright"], states: [], action: .None, section: .None }
+    let result = resolve(sheet, [target], barman.style_model.initial("#ffffff"))
+    assert result is .Err(message) && message == "conflicting selectors `.bright` and `[plugin=clock]` on item `clock.time`: both set `foreground`"
+}
+
+/// Live updates can introduce states not declared in the inspected candidate.
+/// A conflict falls back to the plugin/default style until the next update.
+pub fn resolve_or_base(sheet: Sheet, chain: [barman.style_selector.MatchTarget], base: barman.style_model.ResolvedStyle) -> barman.style_model.ResolvedStyle {
+    match resolve(sheet, chain, base) { .Ok(style) => style, .Err(_) => base.clone() }
+}

@@ -146,6 +146,14 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
             edited = next
         }
     }
+    if layered.user_style is .Some(.Table(rules)) {
+        for rule in rules {
+            if barman.style_selector.parse(rule.key) is .Ok(selector) && barman.style_selector.explicitly_targets_plugin(selector, opts.id) {
+                let key = toml.format_toml_string(rule.key)
+                edited = try { toml.delete_path_with(edited, "style.${key}", true, toml.Spec.V1_1)? } catch { _ => return .Err("remove style selector `${rule.key}` failed") }
+            }
+        }
+    }
     .Ok(edited)
 }
 
