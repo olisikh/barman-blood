@@ -1,4 +1,4 @@
-namespace barman_blood.plugin_check
+namespace barman.plugin_check
 
 struct Update {
     source: str
@@ -7,7 +7,7 @@ struct Update {
 }
 
 fn package_sources(value: toml.Value) -> Result<Vec<str>, str> {
-    let specs: Vec<barman_blood.package_spec.PackageSpec> = []
+    let specs: Vec<barman.package_spec.PackageSpec> = []
     if value.get("packages") is .Some(raw) {
         let .Array { items } = raw else { return .Err("packages must be an array") }
         for item in items {
@@ -28,7 +28,7 @@ fn package_sources(value: toml.Value) -> Result<Vec<str>, str> {
             }
         }
     }
-    let effective = barman_blood.package_spec.effective_packages(specs.view_of())
+    let effective = barman.package_spec.effective_packages(specs.view_of())
     let out: Vec<str> = []
     for pkg in effective { out.push(pkg.source.clone()) }
     .Ok(out)
@@ -61,7 +61,7 @@ fn remote_head(declaration: str, owner: str, repo: str) -> Result<str, str> need
     .Ok(revision)
 }
 
-fn locked_revision(lock: barman_blood.package_lock.LockFile, canonical: str) -> Result<Option<str>, str> {
+fn locked_revision(lock: barman.package_lock.LockFile, canonical: str) -> Result<Option<str>, str> {
     let legacy = "${canonical}.git"
     let canonical_value: Option<str> = .None
     let legacy_value: Option<str> = .None
@@ -79,7 +79,7 @@ fn locked_revision(lock: barman_blood.package_lock.LockFile, canonical: str) -> 
 fn check_updates(config_path: str, sources: [str]) -> Result<Vec<Update>, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
     let git_sources = std.Map.new<str, (str, str)>()
     for declaration in sources {
-        let parsed = match barman_blood.package_sources.source(declaration.clone()) {
+        let parsed = match barman.package_sources.source(declaration.clone()) {
             .Ok(value) => value,
             .Err(e) => return .Err(e.message),
         }
@@ -91,17 +91,17 @@ fn check_updates(config_path: str, sources: [str]) -> Result<Vec<Update>, str> n
         }
     }
     if git_sources.is_empty() { return .Ok([]) }
-    let paths = match barman_blood.package_sources.paths_for_config(config_path) {
+    let paths = match barman.package_sources.paths_for_config(config_path) {
         .Ok(value) => value,
         .Err(e) => return .Err(e.message),
     }
     let lock = if std.sys.Fs.exists(paths.lock.clone()) ?? false {
         let text = std.sys.Fs.read_text(paths.lock.clone()) catch { _ => return .Err("read ${paths.lock}: failed") }
-        let parsed = barman_blood.package_lock.parse(text)?
+        let parsed = barman.package_lock.parse(text)?
         if parsed.version != 1 { return .Err("unsupported package lock version ${parsed.version}") }
         parsed
     } else {
-        barman_blood.package_lock.LockFile { version: 1, packages: [] }
+        barman.package_lock.LockFile { version: 1, packages: [] }
     }
     let keys = git_sources.keys_view().clone()
     let out: Vec<Update> = []
@@ -137,7 +137,7 @@ fn format_updates(updates: [Update]) -> str {
     output
 }
 
-pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman_blood.flock_service.Flock } {
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.flock_service.Flock } {
     let argument: Option<str> = .None
     let config: Option<str> = .None
     let widgets: u64 = 0
@@ -169,19 +169,19 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
     if argument.is_some() || widgets > 0 { return .Err("plugin check does not accept an ID or --widget") }
     let path = match config {
         .Some(value) => value,
-        .None => barman_blood.default_config_path()?,
+        .None => barman.default_config_path()?,
     }
-    let snapshot = barman_blood.config_snapshot.snapshot_layered(path.clone())?
+    let snapshot = barman.config_snapshot.snapshot_layered(path.clone())?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse_at(user, snapshot.defaults, path.clone())?
-    barman_blood.core_config.validate_value(layered.value.clone())?
+    let layered = barman.config_layers.parse_at(user, snapshot.defaults, path.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
     let sources = package_sources(layered.value)?
     let updates = check_updates(path, sources)?
     .Ok("${format_updates(updates)}\n")
 }
 
 test "check rejects arguments options and reports local packages up to date" {
-    provide { std.sys.Host, std.os.Libc, barman_blood.flock_service.Flock } {
+    provide { std.sys.Host, std.os.Libc, barman.flock_service.Flock } {
         provide { std.sys.SystemProcess } {
             assert command(["check", "--verbose"]).is_err()
             assert command(["check", "id"]).is_err()

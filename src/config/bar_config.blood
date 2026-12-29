@@ -1,4 +1,4 @@
-namespace barman_blood.bar_config
+namespace barman.bar_config
 
 @derive(Copy, std.Eq)
 pub enum BarDisplays {

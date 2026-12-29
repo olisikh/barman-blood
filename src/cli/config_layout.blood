@@ -1,4 +1,4 @@
-namespace barman_blood.config_layout
+namespace barman.config_layout
 
 fn layout_entries(value: toml.Value, name: str) -> Result<Vec<str>, str> {
     let .Table(entries) = value else { return .Err("layout must be a TOML table") }
@@ -22,12 +22,12 @@ pub fn section(value: toml.Value, name: str) -> Result<Vec<str>, str> {
 }
 
 /// Read-only layout inspection from the layered configuration.
-pub fn show(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
-    let raw = barman_blood.config_argument(args)?
-    let snapshot = barman_blood.config_snapshot.snapshot_layered(raw)?
+pub fn show(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
+    let raw = barman.config_argument(args)?
+    let snapshot = barman.config_snapshot.snapshot_layered(raw)?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse_at(user, snapshot.defaults, raw.clone())?
-    barman_blood.core_config.validate_value(layered.value.clone())?
+    let layered = barman.config_layers.parse_at(user, snapshot.defaults, raw.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
     let left = match layered.value.get("layout") {
         .Some(value) => layout_entries(value.clone(), "left")?,
         .None => [],
@@ -60,7 +60,7 @@ test "layout show renders sections and defaults" {
         let defaults = "${temp.path()}/default.toml"
         std.sys.write_text(defaults, "[layout]\nleft = [\"a\"]\n")?
         std.sys.write_text(config, "[layout]\ncenter = [\"b\"]\nright = [\"c\", \"d\"]\n")?
-        provide { std.os.Libc, barman_blood.flock_service.Flock } {
+        provide { std.os.Libc, barman.flock_service.Flock } {
             match show(["--config", config]) {
                 .Ok(text) => assert text == "left:\n  a\ncenter:\n  b\nright:\n  c\n  d\n",
                 .Err(_) => assert false,

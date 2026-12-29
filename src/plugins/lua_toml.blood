@@ -1,4 +1,4 @@
-namespace barman_blood
+namespace barman
 
 /// Convert a detached Lua snapshot into the TOML value model used by plugin
 /// declaration decoders. Function markers are rejected rather than discarded.

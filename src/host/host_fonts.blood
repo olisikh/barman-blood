@@ -1,4 +1,4 @@
-namespace barman_blood.host_fonts
+namespace barman.host_fonts
 
 fn lower_ascii(value: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -33,7 +33,7 @@ fn collect_font_files(directory: str, mut out: Vec<str>) needs { std.sys.Fs } {
 }
 
 /// Register supported files under successful packages on the AppKit thread.
-pub fn register_package_fonts(packages: [barman_blood.local_inspection.PackageInfo]) needs { std.sys.Fs, barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+pub fn register_package_fonts(packages: [barman.local_inspection.PackageInfo]) needs { std.sys.Fs, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let files: Vec<str> = []
     for package in packages {
         if package.error is .None {
@@ -41,6 +41,6 @@ pub fn register_package_fonts(packages: [barman_blood.local_inspection.PackageIn
         }
     }
     for path in files {
-        let _ = barman_blood.appkit_bar.register_font_file(path)
+        let _ = barman.appkit_bar.register_font_file(path)
     }
 }

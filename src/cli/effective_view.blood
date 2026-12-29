@@ -1,4 +1,4 @@
-namespace barman_blood.effective_view
+namespace barman.effective_view
 
 pub enum Node {
     Null
@@ -31,7 +31,7 @@ fn req_u32(node: Node, key: str, value: Option<u32>) -> Node {
     match value.clone() { .Some(v) => field(node, key, .Int(v.to_i64())), .None => field(node, key, Node.Null) }
 }
 
-fn font_node(font: barman_blood.style_model.FontSpec) -> Node {
+fn font_node(font: barman.style_model.FontSpec) -> Node {
     match font.clone() {
         .Name(name) => .Str(name),
         .Detailed(details) => {
@@ -44,7 +44,7 @@ fn font_node(font: barman_blood.style_model.FontSpec) -> Node {
     }
 }
 
-fn insets_node(insets: barman_blood.style_model.Insets) -> Node {
+fn insets_node(insets: barman.style_model.Insets) -> Node {
     match insets.clone() {
         .Uniform(v) => .Int(v.to_i64()),
         .Edges(edges) => {
@@ -57,17 +57,17 @@ fn insets_node(insets: barman_blood.style_model.Insets) -> Node {
     }
 }
 
-fn style_is_empty(style: barman_blood.style_model.Style) -> bool {
+fn style_is_empty(style: barman.style_model.Style) -> bool {
     style.font is .None && style.icon is .None && style.foreground is .None && style.background is .None &&
     style.padding is .None && style.margin is .None && style.corner_radius is .None && style.border is .None &&
     style.width is .None && style.height is .None && style.align is .None && style.gap is .None
 }
 
-fn align_name(align: barman_blood.style_model.TextAlign) -> str {
+fn align_name(align: barman.style_model.TextAlign) -> str {
     match align { .Left => "left", .Center => "center", .Right => "right" }
 }
 
-fn style_node(style: barman_blood.style_model.Style) -> Node {
+fn style_node(style: barman.style_model.Style) -> Node {
     let style = style.clone()
     let out: Node = Node.Obj([])
     if style.font is .Some(v) { out = field(out, "font", font_node(v.clone())) }
@@ -95,7 +95,7 @@ fn style_node(style: barman_blood.style_model.Style) -> Node {
     out
 }
 
-fn meta_fields(node: Node, meta: barman_blood.content_model.NodeMeta) -> Node {
+fn meta_fields(node: Node, meta: barman.content_model.NodeMeta) -> Node {
     let out = node.clone()
     out = opt_str(out, "id", meta.id)
     out = opt_str(out, "action", meta.action)
@@ -110,15 +110,15 @@ fn meta_fields(node: Node, meta: barman_blood.content_model.NodeMeta) -> Node {
     opt_str(out, "state", meta.state)
 }
 
-fn content_align_name(align: barman_blood.content_model.ContentAlign) -> str {
+fn content_align_name(align: barman.content_model.ContentAlign) -> str {
     match align { .Start => "start", .Center => "center", .End => "end" }
 }
 
-fn fit_name(fit: barman_blood.content_model.ImageFit) -> str {
+fn fit_name(fit: barman.content_model.ImageFit) -> str {
     match fit { .Contain => "contain", .Cover => "cover", .Fill => "fill", .None => "none", .ScaleDown => "scale_down" }
 }
 
-fn content_node(content: barman_blood.content_model.Content) -> Node {
+fn content_node(content: barman.content_model.Content) -> Node {
     match content.clone() {
         .Row { meta, gap, align, children } | .Column { meta, gap, align, children } => {
             let kind = if content is .Row { "row" } else { "column" }
@@ -159,7 +159,7 @@ fn content_node(content: barman_blood.content_model.Content) -> Node {
     }
 }
 
-fn menu_node(item: barman_blood.content_model.MenuItemSpec) -> Node {
+fn menu_node(item: barman.content_model.MenuItemSpec) -> Node {
     let item = item.clone()
     let out: Node = Node.Obj([])
     out = req_str(out, "id", item.id)
@@ -169,7 +169,7 @@ fn menu_node(item: barman_blood.content_model.MenuItemSpec) -> Node {
     field(out, "checked", .Bool(item.checked))
 }
 
-fn popup_node(popup: barman_blood.content_model.Popup) -> Node {
+fn popup_node(popup: barman.content_model.Popup) -> Node {
     let popup = popup.clone()
     let out: Node = Node.Obj([])
     let trigger = match popup.trigger { .Hover => "hover", .Click => "click", .RightClick => "right_click" }
@@ -188,11 +188,11 @@ fn popup_node(popup: barman_blood.content_model.Popup) -> Node {
     opt_str(out, "state", popup.state)
 }
 
-fn position_name(position: barman_blood.content_model.Position) -> str {
+fn position_name(position: barman.content_model.Position) -> str {
     match position { .Left => "left", .Center => "center", .Right => "right" }
 }
 
-fn item_node(item: barman_blood.content_model.Item) -> Node {
+fn item_node(item: barman.content_model.Item) -> Node {
     let item = item.clone()
     let out: Node = Node.Obj([])
     out = field(out, "id", .Str(item.id))
@@ -221,7 +221,7 @@ fn item_node(item: barman_blood.content_model.Item) -> Node {
     out
 }
 
-fn report_node(report: barman_blood.local_inspection.Inspection) -> Node {
+fn report_node(report: barman.local_inspection.Inspection) -> Node {
     let packages: Vec<Node> = []
     for pkg in report.package_reports.clone() {
         let items: Vec<Node> = []
@@ -522,7 +522,7 @@ fn toml_report(node: Node) -> str {
     out
 }
 
-pub fn render(report: barman_blood.local_inspection.Inspection, format: barman_blood.config_view.Format) -> str {
+pub fn render(report: barman.local_inspection.Inspection, format: barman.config_view.Format) -> str {
     let node = report_node(report)
     match format {
         .Toml => toml_report(node),

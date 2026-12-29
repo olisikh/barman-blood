@@ -1,4 +1,4 @@
-namespace barman_blood.config_layers
+namespace barman.config_layers
 
 /// Parsed user configuration layered over optional defaults.
 pub struct Layered {
@@ -66,9 +66,9 @@ fn only_keys(defaults: Vec<str>, user: Vec<str>) -> Vec<str> {
 pub fn parse_at(user_text: str, defaults_text: Option<str>, config_path: str) -> Result<Layered, str> {
     let user = toml.parse(user_text) catch {
         e => {
-            let (line, col) = barman_blood.plugin_manifest.toml_error_location(user_text, e.line, e.col, e.msg.clone())
-            let message = barman_blood.plugin_manifest.toml_parse_message(e.msg.clone(), user_text, line)
-            return .Err("invalid TOML in ${config_path}: ${barman_blood.plugin_manifest.render_toml_error(user_text, line, col, 1, message)}")
+            let (line, col) = barman.plugin_manifest.toml_error_location(user_text, e.line, e.col, e.msg.clone())
+            let message = barman.plugin_manifest.toml_parse_message(e.msg.clone(), user_text, line)
+            return .Err("invalid TOML in ${config_path}: ${barman.plugin_manifest.render_toml_error(user_text, line, col, 1, message)}")
         },
     }
     if user is .Table(_) {} else { return .Err("user TOML must contain a table") }
@@ -79,9 +79,9 @@ pub fn parse_at(user_text: str, defaults_text: Option<str>, config_path: str) ->
         }
         let defaults = toml.parse(text) catch {
             e => {
-                let (line, col) = barman_blood.plugin_manifest.toml_error_location(text, e.line, e.col, e.msg.clone())
-                let message = barman_blood.plugin_manifest.toml_parse_message(e.msg.clone(), text, line)
-                return .Err("invalid TOML in ${defaults_path}: ${barman_blood.plugin_manifest.render_toml_error(text, line, col, 1, message)}")
+                let (line, col) = barman.plugin_manifest.toml_error_location(text, e.line, e.col, e.msg.clone())
+                let message = barman.plugin_manifest.toml_parse_message(e.msg.clone(), text, line)
+                return .Err("invalid TOML in ${defaults_path}: ${barman.plugin_manifest.render_toml_error(text, line, col, 1, message)}")
             },
         }
         if defaults is .Table(_) {} else { return .Err("default TOML must contain a table") }

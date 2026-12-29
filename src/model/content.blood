@@ -1,4 +1,4 @@
-namespace barman_blood.content
+namespace barman.content
 
 pub const MAX_CONTENT_DEPTH: u64 = 8
 pub const MAX_CONTENT_LEAVES: u64 = 64
@@ -94,10 +94,10 @@ fn validate_node_meta(meta: NodeMeta, mut ids: std.BTreeMap<str, bool>) -> Resul
     }
     if meta.action is .Some(action) && action.trim().is_empty() { return .Err("node action must not be empty") }
     if meta.state is .Some(state) && state.trim().is_empty() { return .Err("node state must not be empty") }
-    if meta.foreground is .Some(color) && !barman_blood.bar_config.valid_color(color) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
-    if meta.background is .Some(color) && !barman_blood.bar_config.valid_color(color) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
-    if meta.icon_color is .Some(color) && !barman_blood.bar_config.valid_color(color) { return .Err("icon.color must be a #RRGGBB or #RRGGBBAA color") }
-    if meta.border_color is .Some(color) && !barman_blood.bar_config.valid_color(color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
+    if meta.foreground is .Some(color) && !barman.bar_config.valid_color(color) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
+    if meta.background is .Some(color) && !barman.bar_config.valid_color(color) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
+    if meta.icon_color is .Some(color) && !barman.bar_config.valid_color(color) { return .Err("icon.color must be a #RRGGBB or #RRGGBBAA color") }
+    if meta.border_color is .Some(color) && !barman.bar_config.valid_color(color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
     if meta.font_size is .Some(0) { return .Err("font.size must be greater than 0") }
     if meta.icon_size is .Some(0) { return .Err("icon.size must be greater than 0") }
     if meta.border_width is .Some(0) { return .Err("border.width must be greater than 0") }

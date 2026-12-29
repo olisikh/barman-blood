@@ -1,4 +1,4 @@
-namespace barman_blood.daemon_runtime
+namespace barman.daemon_runtime
 
 const POLLIN: i16 = 1
 const MAX_FRAME: u64 = 4096
@@ -29,19 +29,19 @@ pub enum ServeStep {
 /// The caller controls when to poll; the runtime has no UI dependencies.
 pub linear struct HostServer {
     listener: std.os.Fd
-    slot: barman_blood.HostSlot
+    slot: barman.HostSlot
     watcher: std.sys.SignalWatcher
     snapshot: Snapshot
     socket_path: str
 }
 
-fn release_slot_quiet(move slot: barman_blood.HostSlot) needs { std.os.Libc } {
-    let _ = barman_blood.release(move slot) catch { e => { let _ = e } }
+fn release_slot_quiet(move slot: barman.HostSlot) needs { std.os.Libc } {
+    let _ = barman.release(move slot) catch { e => { let _ = e } }
 }
 
 pub fn start_host(socket_path: str, snapshot: Snapshot) -> Result<HostServer, str> needs { std.os.Libc, RuntimeSys, std.sys.Signals } {
     let dir = std.path.parent(socket_path) catch { NotFound { .. } => return .Err("socket path has no parent") }
-    let acquired = barman_blood.try_acquire_at(dir) catch { e => return .Err("cannot acquire host slot: ${e}") }
+    let acquired = barman.try_acquire_at(dir) catch { e => return .Err("cannot acquire host slot: ${e}") }
     let .Some(slot) = acquired else { return .Err("Barman host is already running") }
     match prepare_socket(socket_path) {
         .Err(e) => { release_slot_quiet(move slot); return .Err(e) },
@@ -110,10 +110,10 @@ pub fn update_snapshot(mut server: HostServer, move snapshot: Snapshot) {
 /// for another client; malformed requests receive a protocol error response.
 fn serve_client(fd: i32, snapshot: Snapshot) -> Result<ServeStep, str> needs { std.os.Libc, RuntimeSys } {
     let request = read_request(fd)?
-    let decoded = barman_blood.decode_request_frame(request.view_of())
+    let decoded = barman.decode_request_frame(request.view_of())
     let .Some(message) = decoded.error else {
         let .Some(parsed) = decoded.request else { return .Err("invalid request") }
-        let validated = match barman_blood.validate_protocol(parsed) {
+        let validated = match barman.validate_protocol(parsed) {
             .Ok(request) => request,
             .Err(e) => return write_error(fd, "unsupported protocol version", e),
         }
@@ -338,5 +338,5 @@ test "response framing round trips through the daemon client decoder" {
     let frame = std.bytes.Bytes.with_capacity(encoded.len() + 4)
     frame.push_u32_be(encoded.len().to_u32())
     frame.push_bytes(encoded.view_of())
-    assert match barman_blood.decode_response_frame(frame.view_of()) { .Ok(_) => true, .Err(_) => false }
+    assert match barman.decode_response_frame(frame.view_of()) { .Ok(_) => true, .Err(_) => false }
 }

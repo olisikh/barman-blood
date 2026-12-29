@@ -1,4 +1,4 @@
-namespace barman_blood.server_lifecycle
+namespace barman.server_lifecycle
 
 struct Options {
     plist: str
@@ -42,18 +42,18 @@ fn launch_installed(path: str) -> Result<bool, str> needs { std.sys.Fs, std.os.L
     .Ok(true)
 }
 
-fn launch_status(installed: bool) -> Result<barman_blood.server_status.LaunchAgentStatus, str> needs { std.sys.Env, std.os.Libc, std.sys.Process } {
+fn launch_status(installed: bool) -> Result<barman.server_status.LaunchAgentStatus, str> needs { std.sys.Env, std.os.Libc, std.sys.Process } {
     let euid = std.os.current_euid() ?? { return .Err("current user unavailable") }
     let target = "gui/${euid}/com.barman.agent"
-    let raw = barman_blood.server_launchctl.execute(["print", target])?
-    let converted = barman_blood.server_status.LaunchctlResult { success: raw.success, stdout: raw.stdout, stderr: raw.stderr }
-    barman_blood.server_status.parse_launchctl(installed, converted)
+    let raw = barman.server_launchctl.execute(["print", target])?
+    let converted = barman.server_status.LaunchctlResult { success: raw.success, stdout: raw.stdout, stderr: raw.stderr }
+    barman.server_status.parse_launchctl(installed, converted)
 }
 
-fn host_snapshot(deadline_ns: u64) -> Option<std.json.Value> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+fn host_snapshot(deadline_ns: u64) -> Option<std.json.Value> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
     let .Some(home) = std.sys.Env.var("HOME") else { return .None }
     let socket = std.path.join(home, ".config/barman/run/barman.sock")
-    match barman_blood.request_at_deadline(socket, "status", .None, |m: str| { let _ = m }, .Some(deadline_ns)) {
+    match barman.request_at_deadline(socket, "status", .None, |m: str| { let _ = m }, .Some(deadline_ns)) {
         .Ok(value) => .Some(value),
         .Err(_) => .None,
     }
@@ -69,7 +69,7 @@ fn host_state(value: std.json.Value) -> Option<str> {
     match state.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
 }
 
-fn wait_host_ready(expected_pid: Option<u64>, timeout_ns: u64) -> Result<(), str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+fn wait_host_ready(expected_pid: Option<u64>, timeout_ns: u64) -> Result<(), str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
     let deadline = std.sys.Clock.now() + timeout_ns
     loop {
         let now = std.sys.Clock.now()
@@ -84,7 +84,7 @@ fn wait_host_ready(expected_pid: Option<u64>, timeout_ns: u64) -> Result<(), str
     }
 }
 
-fn wait_host_stopped() -> Result<(), str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+fn wait_host_stopped() -> Result<(), str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
     let deadline = std.sys.Clock.now() + 5_000_000_000
     loop {
         let now = std.sys.Clock.now()
@@ -95,7 +95,7 @@ fn wait_host_stopped() -> Result<(), str> needs { std.sys.Env, std.os.Libc, std.
 }
 
 fn launchctl_checked(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
-    let raw = barman_blood.server_launchctl.execute(args)?
+    let raw = barman.server_launchctl.execute(args)?
     if raw.success { return .Ok(()) }
     let detail = if !raw.stderr.trim().is_empty() { raw.stderr.trim().clone() } else if !raw.stdout.trim().is_empty() { raw.stdout.trim().clone() } else { "no diagnostic output" }
     let action = args[0]
@@ -108,24 +108,24 @@ fn target() -> Result<(str, str), str> needs { std.os.Libc } {
     .Ok((domain.clone(), "${domain}/com.barman.agent"))
 }
 
-fn stop_direct() -> Result<(), str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+fn stop_direct() -> Result<(), str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
     if host_snapshot(std.sys.Clock.now() + 3_000_000_000) is .None { return .Ok(()) }
     let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
     let socket = std.path.join(home, ".config/barman/run/barman.sock")
-    let _ = barman_blood.request_at_deadline(socket, "stop", .None, |m: str| { let _ = m }, .None)?
+    let _ = barman.request_at_deadline(socket, "stop", .None, |m: str| { let _ = m }, .None)?
     wait_host_stopped()
 }
 
-fn direct_start(config: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys } {
+fn direct_start(config: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys } {
     let config_path = match config {
         .Some(path) => path.clone(),
-        .None => barman_blood.default_config_path()?,
+        .None => barman.default_config_path()?,
     }
     let executable = std.os.self_path() catch { _ => return .Err("resolve barman executable") }
     let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
     let log_path = std.path.join(home, "Library/Logs/Barman/barman.log")
     let log_parent = std.path.parent(log_path.clone()) catch { NotFound => "." }
-    let _ = barman_blood.launchd_install.ensure_owned_directory(log_parent)?
+    let _ = barman.launchd_install.ensure_owned_directory(log_parent)?
     let script = "umask 077; : >> \"$2\"; \"$1\" server run --config \"$3\" >> \"$2\" 2>&1 & echo $!"
     let command = std.sys.command("/bin/sh")
     command.args.push("-c")
@@ -140,7 +140,7 @@ fn direct_start(config: Option<str>) -> Result<str, str> needs { std.sys.Env, st
     .Ok("Barman server started directly (pid ${pid})")
 }
 
-pub fn start(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys } {
+pub fn start(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys } {
     let opts = parse_options(args)?
     let host_running = host_snapshot(std.sys.Clock.now() + 10_000_000_000).is_some()
     let installed = launch_installed(opts.plist.clone())?
@@ -168,7 +168,7 @@ pub fn start(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, s
     direct_start(opts.config)
 }
 
-pub fn stop(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys } {
+pub fn stop(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys } {
     let opts = parse_options(args)?
     let installed = launch_installed(opts.plist)?
     let launch = launch_status(installed)?
@@ -186,7 +186,7 @@ pub fn stop(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, st
     .Ok("Barman server is already stopped")
 }
 
-pub fn restart(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys } {
+pub fn restart(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys } {
     let opts = parse_options(args)?
     let installed = launch_installed(opts.plist.clone())?
     let launch = launch_status(installed)?
@@ -211,7 +211,7 @@ pub fn restart(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
 
 test "server lifecycle commands reject malformed arguments" {
     provide { std.sys.Host } {
-        provide { std.os.Libc, std.sys.SystemProcess, barman_blood.DaemonClientSys } {
+        provide { std.os.Libc, std.sys.SystemProcess, barman.DaemonClientSys } {
         assert start(["--unknown"]).is_err()
         assert stop(["--plist"]).is_err()
         assert restart(["--config"]).is_err()

@@ -1,4 +1,4 @@
-namespace barman_blood.server_status
+namespace barman.server_status
 
 @derive(std.Json)
 pub struct ServerStatus {

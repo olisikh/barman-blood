@@ -1,8 +1,8 @@
-namespace barman_blood.config_snapshot
+namespace barman.config_snapshot
 
 // Snapshot the user file, completing an authorized interrupted publication first. Publication
 // writers keep their lock inode, so an absent-lock read is verified afterwards.
-pub fn snapshot_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
+pub fn snapshot_optional(path: str) -> Result<Option<str>, str> needs { std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
     let parent = std.path.parent(path) catch { NotFound => "." }
     let name = std.path.file_name(path) catch { NotFound => return .Err("config path has no file name") }
     let writer = std.path.join(parent, ".${name}.barman.writer.lock")
@@ -26,7 +26,7 @@ pub fn snapshot_optional(path: str) -> Result<Option<str>, str> needs { std.sys.
                 .Some(fd) => std.sys.Fs.close_quiet(move fd),
                 .None => (),
             }
-            barman_blood.transaction_recovery.recover(path)?
+            barman.transaction_recovery.recover(path)?
             continue(attempt + 1)
         }
         let bytes = read_optional(path)
@@ -48,7 +48,7 @@ fn path_exists(path: str) -> Result<bool, str> needs { std.sys.Fs } {
     .Ok(true)
 }
 
-fn acquire_reader(path: str) -> Result<Option<std.os.Fd>, str> needs { std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
+fn acquire_reader(path: str) -> Result<Option<std.os.Fd>, str> needs { std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
         e => match e.kind {
             .NotFound => return .Ok(.None),
@@ -68,7 +68,7 @@ fn acquire_reader(path: str) -> Result<Option<std.os.Fd>, str> needs { std.sys.F
         return .Err("refusing unsafe package lock file")
     }
     let raw = std.os.into_raw(move fd)
-    let result = barman_blood.flock_service.Flock.flock(raw, std.os.LOCK_SH | std.os.LOCK_NB)
+    let result = barman.flock_service.Flock.flock(raw, std.os.LOCK_SH | std.os.LOCK_NB)
     if result != 0 {
         let fd = std.os.from_raw(raw)
         std.sys.Fs.close_quiet(move fd)
@@ -86,7 +86,7 @@ pub struct LayeredSnapshot {
 /// Snapshot the user file and its optional sibling `default.toml`. The user
 /// snapshot is read first (including its lock protocol), then defaults, matching
 /// the reference load order. Both paths are checked for ordinary files.
-pub fn snapshot_layered(path: str) -> Result<LayeredSnapshot, str> needs { std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
+pub fn snapshot_layered(path: str) -> Result<LayeredSnapshot, str> needs { std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
     let user = snapshot_optional(path)?
     let parent = std.path.parent(path) catch { NotFound => "." }
     let defaults_path = std.path.join(parent, "default.toml")
@@ -135,7 +135,7 @@ test "layered snapshot keeps both layers and rejects non-file defaults" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let config = "${temp.path()}/config.toml"
         let defaults = "${temp.path()}/default.toml"
-        provide { std.os.Libc, barman_blood.flock_service.Flock } {
+        provide { std.os.Libc, barman.flock_service.Flock } {
             let empty = match snapshot_layered(config) {
                 .Ok(value) => value,
                 .Err(_) => { assert false; return },
@@ -162,7 +162,7 @@ test "missing and empty config remain distinct" {
         let temp = std.r#test.TempDir.with_prefix("barman-config-snapshot")?
         defer std.r#test.TempDir.close_quiet(move temp)
         provide { std.os.Libc } {
-            provide { barman_blood.flock_service.Flock } {
+            provide { barman.flock_service.Flock } {
                 let missing = snapshot_optional("${temp.path()}/absent.toml")
                 assert missing == .Ok(.None)
                 let path = "${temp.path()}/empty.toml"
@@ -179,7 +179,7 @@ test "dangling config symlink is an error" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = "${temp.path()}/link.toml"
         std.sys.Fs.symlink("${temp.path()}/missing", path)?
-        provide { std.os.Libc, barman_blood.flock_service.Flock } {
+        provide { std.os.Libc, barman.flock_service.Flock } {
             assert snapshot_optional(path).is_err()
         }
     }
@@ -191,7 +191,7 @@ test "invalid UTF-8 reports the byte offset" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = "${temp.path()}/invalid.toml"
         std.sys.Fs.write_atomic(path, [0xffu8])?
-        provide { std.os.Libc, barman_blood.flock_service.Flock } {
+        provide { std.os.Libc, barman.flock_service.Flock } {
             assert show(path) == .Err("invalid config encoding at byte 0")
         }
     }
@@ -204,7 +204,7 @@ test "reads a plain configuration file" {
         let path = "${temp.path()}/config.toml"
         std.sys.write_text(path, "[bar]\nheight = 30\n")?
         provide { std.os.Libc } {
-            provide { barman_blood.flock_service.Flock } {
+            provide { barman.flock_service.Flock } {
                 assert snapshot_optional(path) == .Ok(.Some("[bar]\nheight = 30\n"))
             }
         }
@@ -220,10 +220,10 @@ test "lock contention is rejected without waiting" {
         std.sys.write_text(config, "safe\n")?
         std.sys.write_text(lock, "")?
         provide { std.os.Libc } {
-            provide { barman_blood.flock_service.Flock } {
+            provide { barman.flock_service.Flock } {
                 let fd = std.sys.Fs.open(lock, .ReadNonBlockNoFollow)?
                 let raw = std.os.into_raw(move fd)
-                assert barman_blood.flock_service.Flock.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB) == 0
+                assert barman.flock_service.Flock.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB) == 0
                 assert snapshot_optional(config) == .Err("lock package state: shared lock is unavailable")
                 let fd = std.os.from_raw(raw)
                 std.sys.Fs.close_quiet(move fd)
@@ -243,7 +243,7 @@ test "lock symlink is rejected" {
         std.sys.write_text(target, "")?
         std.sys.Fs.symlink(target, lock)?
         provide { std.os.Libc } {
-            provide { barman_blood.flock_service.Flock } {
+            provide { barman.flock_service.Flock } {
                 assert snapshot_optional(config) == .Err("refusing unsafe package lock file")
             }
         }
@@ -259,7 +259,7 @@ test "recovery journal is completed before reading" {
         let journal = "${temp.path()}/.config.toml.barman.lock.transaction"
         std.sys.write_text(journal, "{\"version\":2,\"config_before\":null,\"config_after\":[115,97,102,101,10],\"lock_before\":null,\"lock_after\":[118,101,114,115,105,111,110,61,49,10],\"config_mode\":384}")?
         provide { std.os.Libc } {
-            provide { barman_blood.flock_service.Flock } {
+            provide { barman.flock_service.Flock } {
                 assert snapshot_optional(config) == .Ok(.Some("safe\n"))
             }
         }
@@ -273,7 +273,7 @@ test "show adds exactly one trailing newline" {
         let path = "${temp.path()}/config.toml"
         std.sys.write_text(path, "value")?
         provide { std.os.Libc } {
-            provide { barman_blood.flock_service.Flock } {
+            provide { barman.flock_service.Flock } {
                 assert show(path) == .Ok("value\n")
                 std.sys.write_text(path, "value\n")?
                 assert show(path) == .Ok("value\n")
@@ -282,7 +282,7 @@ test "show adds exactly one trailing newline" {
     }
 }
 
-pub fn show(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
+pub fn show(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
     let .Some(text) = snapshot_optional(path)? else { return .Ok("") }
     if text.ends_with("\n") { return .Ok(text) }
     .Ok("${text}\n")

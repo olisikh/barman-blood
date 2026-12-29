@@ -1,19 +1,19 @@
-namespace barman_blood.launchd
+namespace barman.launchd
 
 /// Build the same LaunchAgent document used by the reference host. This only
 /// formats the plist; installing or loading the agent is not implemented here.
 pub fn plist(executable: str, config: str, log_dir: str) -> Result<str, str> needs { std.sys.Fs } {
     std.sys.Fs.stat(executable) catch {
-        std.sys.IoError { kind, .. } => return .Err("resolve executable: ${barman_blood.plugin_manifest.describe_io(kind)}"),
+        std.sys.IoError { kind, .. } => return .Err("resolve executable: ${barman.plugin_manifest.describe_io(kind)}"),
     }
     let executable = std.path.resolve(executable) catch {
-        std.sys.IoError { kind, .. } => return .Err("resolve executable: ${barman_blood.plugin_manifest.describe_io(kind)}"),
+        std.sys.IoError { kind, .. } => return .Err("resolve executable: ${barman.plugin_manifest.describe_io(kind)}"),
     }
     std.sys.Fs.stat(config) catch {
-        std.sys.IoError { kind, .. } => return .Err("resolve config: ${barman_blood.plugin_manifest.describe_io(kind)}"),
+        std.sys.IoError { kind, .. } => return .Err("resolve config: ${barman.plugin_manifest.describe_io(kind)}"),
     }
     let config = std.path.resolve(config) catch {
-        std.sys.IoError { kind, .. } => return .Err("resolve config: ${barman_blood.plugin_manifest.describe_io(kind)}"),
+        std.sys.IoError { kind, .. } => return .Err("resolve config: ${barman.plugin_manifest.describe_io(kind)}"),
     }
     if !executable.starts_with("/") || !config.starts_with("/") {
         return .Err("launch agent paths must be absolute")

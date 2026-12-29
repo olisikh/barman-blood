@@ -1,4 +1,4 @@
-namespace barman_blood
+namespace barman
 
 extern service Lua54 {
     fn new_state() -> Option<std.ffi.Ptr<u8>> = "luaL_newstate"

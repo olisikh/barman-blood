@@ -1,4 +1,4 @@
-namespace barman_blood.server_launchctl
+namespace barman.server_launchctl
 
 pub struct LaunchctlResult {
     pub success: bool

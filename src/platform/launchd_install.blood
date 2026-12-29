@@ -1,4 +1,4 @@
-namespace barman_blood.launchd_install
+namespace barman.launchd_install
 
 /// Install a LaunchAgent plist without loading it. The caller supplies all paths,
 /// making HOME selection and executable discovery an integration concern.
@@ -8,7 +8,7 @@ pub fn install(executable: str, config: str, log_dir: str, destination: str) -> 
     let parent = prepare_launch_agent_parent(parent)?
     let name = std.path.file_name(destination) catch { NotFound => return .Err("launch agent destination has no file name") }
     let target = std.path.join(parent, name)
-    let contents = barman_blood.launchd.plist(executable, config, logs)?
+    let contents = barman.launchd.plist(executable, config, logs)?
     validate_plist_target(target)?
     // write_atomic stages beside the destination and atomically renames over it.
     // Its replacement file mode matches the reference's mkstemp-equivalent 0600.

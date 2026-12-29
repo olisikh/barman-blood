@@ -1,26 +1,26 @@
-namespace barman_blood.server_requests
+namespace barman.server_requests
 
 /// Send one daemon request over the default per-user runtime socket and pretty
 /// print the returned JSON. Progress messages are ignored like the reference.
-pub fn request(command: str) -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+pub fn request(command: str) -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
     let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
     let socket = std.path.join(home, ".config/barman/run/barman.sock")
-    let value = barman_blood.request_at_deadline(socket, command, .None, |message: str| { let _ = message }, .None)?
+    let value = barman.request_at_deadline(socket, command, .None, |message: str| { let _ = message }, .None)?
     let encoded = value.encode()
     .Ok("${std.json.format_pretty(encoded) ?? encoded}\n")
 }
 
-pub fn plugins() -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+pub fn plugins() -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
     request("plugins")
 }
 
-pub fn reload() -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+pub fn reload() -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
     request("reload")
 }
 
 /// Parse shared server options (currently ignored by daemon requests) and run
 /// the requested action.
-pub fn run(action: str, args: [str]) -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys } {
+pub fn run(action: str, args: [str]) -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
     let index = 0
     while index < args.len() {
         let value = args[index].clone()
@@ -40,7 +40,7 @@ pub fn run(action: str, args: [str]) -> Result<str, str> needs { std.sys.Env, st
 
 test "rejects malformed shared options before connecting" {
     provide { std.sys.Host } {
-        provide { std.os.Libc, barman_blood.DaemonClientSys } {
+        provide { std.os.Libc, barman.DaemonClientSys } {
             assert run("reload", ["--unknown"]).is_err()
             assert run("plugins", ["--plist"]).is_err()
         }
@@ -49,7 +49,7 @@ test "rejects malformed shared options before connecting" {
 
 test "plugins command reports missing host without panicking" {
     provide { std.sys.Host } {
-        provide { std.os.Libc, barman_blood.DaemonClientSys } {
+        provide { std.os.Libc, barman.DaemonClientSys } {
             // HOME may point at a real runtime; either a JSON result or a
             // clean connection error is acceptable for this smoke test.
             assert plugins().is_ok() || plugins().is_err()

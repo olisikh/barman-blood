@@ -1,27 +1,27 @@
-namespace barman_blood.plugin_runtime
+namespace barman.plugin_runtime
 
 /// Validated plugin declaration (items and callback shape), with its Lua state
 /// closed. This proves declaration loading but does not yet call init/events.
 pub struct PluginDeclaration {
     pub id: str
     pub version: str
-    pub items: Vec<barman_blood.content_model.Item>
+    pub items: Vec<barman.content_model.Item>
 }
 
-fn validate_manifest_context(manifest: barman_blood.plugin_manifest.Manifest) -> Result<(), str> {
-    if !barman_blood.plugin_manifest.safe_package_id(manifest.id.clone()) {
+fn validate_manifest_context(manifest: barman.plugin_manifest.Manifest) -> Result<(), str> {
+    if !barman.plugin_manifest.safe_package_id(manifest.id.clone()) {
         return .Err("plugin `${manifest.id}` context error: unsafe package ID `${manifest.id}` cannot be used as a cache directory name")
     }
-    if !barman_blood.plugin_manifest.safe_entrypoint(manifest.entrypoint.clone()) {
+    if !barman.plugin_manifest.safe_entrypoint(manifest.entrypoint.clone()) {
         return .Err("plugin `${manifest.id}` has invalid declaration: entrypoint `${manifest.entrypoint}` must stay inside the package directory")
     }
-    if barman_blood.plugin_manifest.animation_interval_ms(manifest.clone()) is .Err(message) {
+    if barman.plugin_manifest.animation_interval_ms(manifest.clone()) is .Err(message) {
         return .Err("plugin `${manifest.id}` has invalid declaration: ${message}")
     }
     .Ok(())
 }
 
-fn lua_load_error(plugin_id: str, error: barman_blood.LuaError) -> str {
+fn lua_load_error(plugin_id: str, error: barman.LuaError) -> str {
     match error {
         .LoadFailed { message, .. } => "plugin `${plugin_id}`: syntax error: ${message}",
         .InitFailed { message, .. } => "plugin `${plugin_id}`: runtime error: ${message}",
@@ -30,15 +30,15 @@ fn lua_load_error(plugin_id: str, error: barman_blood.LuaError) -> str {
     }
 }
 
-fn lua_init_error(plugin_id: str, error: barman_blood.LuaError) -> str {
+fn lua_init_error(plugin_id: str, error: barman.LuaError) -> str {
     match error {
         .InitFailed { message, .. } | .LoadFailed { message, .. } => "plugin `${plugin_id}`: runtime error: ${message}",
         _ => "plugin `${plugin_id}` failed to initialize",
     }
 }
 
-fn check_callback_field(mut plugin: barman_blood.LuaPlugin, name: str) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
-    let value = try { barman_blood.lua_plugin_read_field(mut plugin, name)? } catch { _ => return .Err("cannot read `${name}`") }
+fn check_callback_field(mut plugin: barman.LuaPlugin, name: str) -> Result<(), str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let value = try { barman.lua_plugin_read_field(mut plugin, name)? } catch { _ => return .Err("cannot read `${name}`") }
     match value {
         .None => (),
         .Some(.Nil) => (),
@@ -48,8 +48,8 @@ fn check_callback_field(mut plugin: barman_blood.LuaPlugin, name: str) -> Result
     .Ok(())
 }
 
-fn validate_handlers(mut plugin: barman_blood.LuaPlugin, items: [barman_blood.content_model.Item]) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
-    let handlers = try { barman_blood.lua_plugin_read_field(mut plugin, "handlers")? } catch { _ => return .Err("cannot read `handlers`") }
+fn validate_handlers(mut plugin: barman.LuaPlugin, items: [barman.content_model.Item]) -> Result<(), str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let handlers = try { barman.lua_plugin_read_field(mut plugin, "handlers")? } catch { _ => return .Err("cannot read `handlers`") }
     let handlers = match handlers {
         .None => return .Ok(()),
         .Some(.Nil) => return .Ok(()),
@@ -148,38 +148,38 @@ fn cache_root() -> Result<str, str> needs { std.sys.Env } {
 // Inspection and live loading intentionally use the same setup and decoding.
 // Their callback-check ordering and lifetime policies remain at the call sites.
 linear struct Bootstrap {
-    manifest: barman_blood.plugin_manifest.Manifest
-    plugin: barman_blood.LuaPlugin
+    manifest: barman.plugin_manifest.Manifest
+    plugin: barman.LuaPlugin
     config_literal: str
     context_literal: str
 }
 
-fn open_plugin(package_dir: str, settings: Option<toml.Value>) -> Result<Bootstrap, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
-    let (resolved, manifest) = match barman_blood.plugin_manifest.load(package_dir) {
+fn open_plugin(package_dir: str, settings: Option<toml.Value>) -> Result<Bootstrap, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let (resolved, manifest) = match barman.plugin_manifest.load(package_dir) {
         .Ok(value) => value,
         .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
     }
     validate_manifest_context(manifest.clone())?
-    let merged = barman_blood.plugin_manifest.merge_settings(manifest.defaults.clone(), settings.clone())
+    let merged = barman.plugin_manifest.merge_settings(manifest.defaults.clone(), settings.clone())
     let config_literal = lua_literal(merged)?
     let root = cache_root()?
-    let _ = barman_blood.launchd_install.ensure_owned_directory(root.clone())?
+    let _ = barman.launchd_install.ensure_owned_directory(root.clone())?
     let cache_dir = std.path.join(root, manifest.id.clone())
-    let _ = barman_blood.launchd_install.ensure_owned_directory(cache_dir.clone())?
+    let _ = barman.launchd_install.ensure_owned_directory(cache_dir.clone())?
     let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=_G.__barman_monotonic}"
     let entry = std.path.join(resolved.clone(), manifest.entrypoint.clone())
     let source = std.sys.Fs.read_text(entry.clone()) catch {
-        std.sys.IoError { kind, .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: ${barman_blood.plugin_manifest.describe_io(kind)}"),
+        std.sys.IoError { kind, .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: ${barman.plugin_manifest.describe_io(kind)}"),
         std.Malformed { .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: stream did not contain valid UTF-8"),
     }
-    let plugin = try { barman_blood.lua_load_plugin_at(source, entry.clone())? } catch {
+    let plugin = try { barman.lua_load_plugin_at(source, entry.clone())? } catch {
         error => return .Err(lua_load_error(manifest.id.clone(), error)),
     }
     .Ok(Bootstrap { manifest, plugin, config_literal, context_literal })
 }
 
-fn initialize(mut plugin: barman_blood.LuaPlugin, id: str, config_literal: str, context_literal: str) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
-    let init_status = match barman_blood.lua_plugin_init(mut plugin, config_literal, context_literal) {
+fn initialize(mut plugin: barman.LuaPlugin, id: str, config_literal: str, context_literal: str) -> Result<(), str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let init_status = match barman.lua_plugin_init(mut plugin, config_literal, context_literal) {
         .Ok(status) => status,
         .Err(error) => return .Err(lua_init_error(id.clone(), error)),
     }
@@ -187,17 +187,17 @@ fn initialize(mut plugin: barman_blood.LuaPlugin, id: str, config_literal: str, 
     .Ok(())
 }
 
-fn read_items(mut plugin: barman_blood.LuaPlugin, id: str) -> Result<Vec<barman_blood.content_model.Item>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
-    let raw_items = try { barman_blood.lua_plugin_read_field(mut plugin, "items")? } catch { _ => return .Err("plugin `${id}` items are invalid") }
+fn read_items(mut plugin: barman.LuaPlugin, id: str) -> Result<Vec<barman.content_model.Item>, str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let raw_items = try { barman.lua_plugin_read_field(mut plugin, "items")? } catch { _ => return .Err("plugin `${id}` items are invalid") }
     let raw_items = match raw_items {
         .Some(value) => value,
         .None => return .Err("plugin `${id}` did not export items"),
     }
-    let converted = match barman_blood.to_toml(move raw_items) {
+    let converted = match barman.to_toml(move raw_items) {
         .Ok(value) => value,
         .Err(message) => return .Err("plugin `${id}` has invalid declaration: deserialize error: ${message}"),
     }
-    let items = match barman_blood.content_model.parse_item_declarations(converted) {
+    let items = match barman.content_model.parse_item_declarations(converted) {
         .Ok(value) => value,
         .Err(message) => return .Err("plugin `${id}` has invalid declaration: deserialize error: ${message}"),
     }
@@ -208,9 +208,9 @@ fn read_items(mut plugin: barman_blood.LuaPlugin, id: str) -> Result<Vec<barman_
 }
 
 /// Load and validate a plugin's exported item declarations and callback shape.
-pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let Bootstrap { manifest, plugin, config_literal, context_literal } = move open_plugin(package_dir, settings)?
-    defer barman_blood.lua_plugin_close(move plugin)
+    defer barman.lua_plugin_close(move plugin)
     check_callback_field(mut plugin, "init")?
     check_callback_field(mut plugin, "on_event")?
     check_callback_field(mut plugin, "shutdown")?
@@ -221,7 +221,7 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
 
 test "init receives merged settings and context and mutates items" {
     provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+        provide { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
             let temp = std.r#test.TempDir.with_prefix("barman-plugin-init")?
             defer std.r#test.TempDir.close_quiet(move temp)
             std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n[defaults]\nformat='base'\n")?
@@ -241,9 +241,9 @@ test "init receives merged settings and context and mutates items" {
 /// Live plugin Lua state retaining initialized callbacks for events.
 pub linear struct Runtime {
     pub id: str
-    pub items: Vec<barman_blood.content_model.Item>
+    pub items: Vec<barman.content_model.Item>
     pub animation_interval_ms: Option<u64>
-    priv plugin: barman_blood.LuaPlugin
+    priv plugin: barman.LuaPlugin
 }
 
 pub struct AnimationSlot {
@@ -299,35 +299,35 @@ pub linear struct PluginSet {
 }
 
 /// Load and initialize a plugin, keeping its Lua state for event callbacks.
-pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Runtime, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Runtime, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let Bootstrap { manifest, plugin, config_literal, context_literal } = move open_plugin(package_dir, settings)?
     if initialize(mut plugin, manifest.id.clone(), config_literal, context_literal) is .Err(message) {
-        barman_blood.lua_plugin_close(move plugin)
+        barman.lua_plugin_close(move plugin)
         return .Err(message.clone())
     }
     if check_callback_field(mut plugin, "on_event") is .Err(e) {
-        barman_blood.lua_plugin_close(move plugin)
+        barman.lua_plugin_close(move plugin)
         return .Err(e)
     }
     if check_callback_field(mut plugin, "shutdown") is .Err(e) {
-        barman_blood.lua_plugin_close(move plugin)
+        barman.lua_plugin_close(move plugin)
         return .Err(e)
     }
     let items = match read_items(mut plugin, manifest.id.clone()) {
         .Ok(value) => value,
         .Err(message) => {
-            barman_blood.lua_plugin_close(move plugin)
+            barman.lua_plugin_close(move plugin)
             return .Err(message.clone())
         },
     }
-    let animation_interval_ms: Option<u64> = match barman_blood.plugin_manifest.animation_interval_ms(manifest.clone()) {
+    let animation_interval_ms: Option<u64> = match barman.plugin_manifest.animation_interval_ms(manifest.clone()) {
         .Ok(value) => value,
         .Err(_) => .None,
     }
     .Ok(Runtime { id: manifest.id, items, animation_interval_ms, plugin })
 }
 
-pub fn load_plugin_set(entries: [(str, Option<toml.Value>)]) -> Result<PluginSet, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn load_plugin_set(entries: [(str, Option<toml.Value>)]) -> Result<PluginSet, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let runtimes = Vec.new_linear<Runtime>()
     let failed: Vec<str> = []
     for entry in entries {
@@ -339,7 +339,7 @@ pub fn load_plugin_set(entries: [(str, Option<toml.Value>)]) -> Result<PluginSet
     .Ok(PluginSet { runtimes, failed })
 }
 
-pub fn runtime_event(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Option<barman_blood.LuaValue>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn runtime_event(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Option<barman.LuaValue>, str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let keys: Vec<str> = []
     match item {
         .Some(id) => {
@@ -349,14 +349,14 @@ pub fn runtime_event(mut runtime: Runtime, kind: str, item: Option<str>, arg_lit
         },
         .None => keys.push("on_event"),
     }
-    match barman_blood.lua_plugin_call_event(mut runtime.plugin, keys.view_of(), arg_literal) {
+    match barman.lua_plugin_call_event(mut runtime.plugin, keys.view_of(), arg_literal) {
         .Ok(value) => .Ok(value),
         .Err(.InitFailed { message, .. }) | .Err(.LoadFailed { message, .. }) => .Err("plugin `${runtime.id}`: runtime error: ${message}"),
         .Err(_) => .Err("plugin `${runtime.id}` event failed"),
     }
 }
 
-fn validate_update(update: barman_blood.content_model.ItemUpdate, items: [barman_blood.content_model.Item]) -> Result<(), str> {
+fn validate_update(update: barman.content_model.ItemUpdate, items: [barman.content_model.Item]) -> Result<(), str> {
     let declared = false
     for item in items { if item.id == update.id { declared = true } }
     if update.id.is_empty() || !declared { return .Err("invalid event update item ID `${update.id}`") }
@@ -364,24 +364,24 @@ fn validate_update(update: barman_blood.content_model.ItemUpdate, items: [barman
         return .Err("event update `${update.id}` display must be non-empty")
     }
     if update.content is .Some(content) {
-        if barman_blood.content_model.validate_content(content) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
+        if barman.content_model.validate_content(content) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
     }
     if update.popup is .Some(popup) {
-        if barman_blood.content_model.validate_popup(popup) is .Err(e) { return .Err("event update `${update.id}` popup ${e}") }
+        if barman.content_model.validate_popup(popup) is .Err(e) { return .Err("event update `${update.id}` popup ${e}") }
     }
-    if update.foreground is .Some(color) && !barman_blood.bar_config.valid_color(color) {
+    if update.foreground is .Some(color) && !barman.bar_config.valid_color(color) {
         return .Err("event update `${update.id}` foreground must be a #RRGGBB or #RRGGBBAA color")
     }
-    if update.background is .Some(color) && !barman_blood.bar_config.valid_color(color) {
+    if update.background is .Some(color) && !barman.bar_config.valid_color(color) {
         return .Err("event update `${update.id}` background must be a #RRGGBB or #RRGGBBAA color")
     }
     if update.style is .Some(style) {
-        if barman_blood.style_model.validate_style(style) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
+        if barman.style_model.validate_style(style) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
     }
     if update.states is .Some(states) {
         for name in states.keys_view() {
             if states.get_view(name) is .Some(style) {
-                if barman_blood.style_model.validate_style(style.clone()) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
+                if barman.style_model.validate_style(style.clone()) is .Err(e) { return .Err("event update `${update.id}` ${e}") }
             }
         }
     }
@@ -401,11 +401,11 @@ fn validate_update(update: barman_blood.content_model.ItemUpdate, items: [barman
 }
 
 /// Decode and validate a callback result as typed item updates.
-pub fn runtime_event_updates(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Vec<barman_blood.content_model.ItemUpdate>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn runtime_event_updates(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Vec<barman.content_model.ItemUpdate>, str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let raw = runtime_event(mut runtime, kind, item, arg_literal)?
     let .Some(value) = raw else { return .Ok([]) }
-    let converted = barman_blood.to_toml(move value)?
-    let updates = barman_blood.content_model.parse_updates(converted)?
+    let converted = barman.to_toml(move value)?
+    let updates = barman.content_model.parse_updates(converted)?
     let seen = std.BTreeMap.new<str, bool>()
     for update in updates.clone() {
         if seen.contains(update.id) { return .Err("invalid or repeated event update item ID `${update.id}`") }
@@ -415,10 +415,10 @@ pub fn runtime_event_updates(mut runtime: Runtime, kind: str, item: Option<str>,
     .Ok(updates)
 }
 
-pub fn dispatch_event(move set: PluginSet, event: EventSpec) -> (PluginSet, Vec<(str, barman_blood.content_model.ItemUpdate)>, Vec<str>) needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn dispatch_event(move set: PluginSet, event: EventSpec) -> (PluginSet, Vec<(str, barman.content_model.ItemUpdate)>, Vec<str>) needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let PluginSet { runtimes, failed } = move set
     let remaining = Vec.new_linear<Runtime>()
-    let updates: Vec<(str, barman_blood.content_model.ItemUpdate)> = []
+    let updates: Vec<(str, barman.content_model.ItemUpdate)> = []
     let errors: Vec<str> = []
     loop {
         let popped = runtimes.pop_linear() catch { std.NotFound { .. } => break }
@@ -463,10 +463,10 @@ pub fn dispatch_event(move set: PluginSet, event: EventSpec) -> (PluginSet, Vec<
     (PluginSet { runtimes: remaining, failed }, updates, errors)
 }
 
-pub fn dispatch_animation(move set: PluginSet, now_ms: u64, move schedule: std.BTreeMap<str, AnimationSlot>) -> (PluginSet, std.BTreeMap<str, AnimationSlot>, Vec<(str, barman_blood.content_model.ItemUpdate)>, Vec<str>) needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn dispatch_animation(move set: PluginSet, now_ms: u64, move schedule: std.BTreeMap<str, AnimationSlot>) -> (PluginSet, std.BTreeMap<str, AnimationSlot>, Vec<(str, barman.content_model.ItemUpdate)>, Vec<str>) needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let PluginSet { runtimes, failed } = move set
     let remaining = Vec.new_linear<Runtime>()
-    let updates: Vec<(str, barman_blood.content_model.ItemUpdate)> = []
+    let updates: Vec<(str, barman.content_model.ItemUpdate)> = []
     let errors: Vec<str> = []
     loop {
         let popped = runtimes.pop_linear() catch { std.NotFound { .. } => break }
@@ -509,14 +509,14 @@ pub fn dispatch_animation(move set: PluginSet, now_ms: u64, move schedule: std.B
     (PluginSet { runtimes: remaining, failed }, schedule, updates, errors)
 }
 
-pub fn close_plugin_set(move set: PluginSet) needs { barman_blood.Lua54 } {
+pub fn close_plugin_set(move set: PluginSet) needs { barman.Lua54 } {
     let PluginSet { runtimes, failed: _ } = move set
     runtimes.drain_with(|move runtime| { runtime_close(move runtime) })
 }
 
-pub fn runtime_close(move runtime: Runtime) needs { barman_blood.Lua54 } {
+pub fn runtime_close(move runtime: Runtime) needs { barman.Lua54 } {
     let Runtime { id: _, items: _, animation_interval_ms: _, plugin } = move runtime
-    barman_blood.lua_plugin_close(move plugin)
+    barman.lua_plugin_close(move plugin)
 }
 
 test "event literal encodes optional fields and modifiers" {
@@ -534,7 +534,7 @@ test "event literal encodes optional fields and modifiers" {
 
 test "animation dispatch honors each plugin interval" {
     provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+        provide { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
             let temp = std.r#test.TempDir.with_prefix("barman-plugin-animation")?
             defer std.r#test.TempDir.close_quiet(move temp)
             std.sys.Fs.create_dir("${temp.path()}/one")?
@@ -563,7 +563,7 @@ test "animation dispatch honors each plugin interval" {
 
 test "plugin set routes item events and preserves runtime for follow-up" {
     provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+        provide { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
             let temp = std.r#test.TempDir.with_prefix("barman-plugin-set")?
             defer std.r#test.TempDir.close_quiet(move temp)
             std.sys.write_text("${temp.path()}/plugin.toml", "id='p'\nversion='1'\napi_version=1\n")?
@@ -587,7 +587,7 @@ test "plugin set routes item events and preserves runtime for follow-up" {
 
 test "runtime dispatches on_event and item handlers with decoded updates" {
     provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+        provide { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
             let temp = std.r#test.TempDir.with_prefix("barman-plugin-events")?
             defer std.r#test.TempDir.close_quiet(move temp)
             std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?
@@ -609,7 +609,7 @@ test "runtime dispatches on_event and item handlers with decoded updates" {
 
 test "loads a plugin declaration with items and validates handlers" {
         provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+        provide { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
         let temp = std.r#test.TempDir.with_prefix("barman-plugin-runtime")?
         defer std.r#test.TempDir.close_quiet(move temp)
         std.sys.write_text("${temp.path()}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?

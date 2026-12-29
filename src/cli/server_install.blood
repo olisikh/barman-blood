@@ -1,4 +1,4 @@
-namespace barman_blood.server_install
+namespace barman.server_install
 
 /// Install the login LaunchAgent file without loading or starting it.
 pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
@@ -23,7 +23,7 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
     let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
     let config_path = match config {
         .Some(value) => value,
-        .None => barman_blood.default_config_path()?,
+        .None => barman.default_config_path()?,
     }
     let executable = std.os.self_path() catch { _ => return .Err("resolve barman executable") }
     let logs = std.path.join(home, "Library/Logs/Barman")
@@ -31,7 +31,7 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
         .Some(value) => value,
         .None => std.path.join(home, "Library/LaunchAgents/com.barman.agent.plist"),
     }
-    let installed = barman_blood.launchd_install.install(executable, config_path, logs, destination)?
+    let installed = barman.launchd_install.install(executable, config_path, logs, destination)?
     .Ok("wrote ${installed}. Use `barman server start` to load the LaunchAgent.")
 }
 

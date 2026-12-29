@@ -1,10 +1,10 @@
-namespace barman_blood.config_view
+namespace barman.config_view
 
 pub enum Format { Toml, Json, Yaml }
 
 /// Parse view options and produce a stored view. Effective inspection still
 /// depends on plugin resolution and explicitly fails until that is ported.
-pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let path: Option<str> = .None
     let format = Format.Toml
     let format_set = false
@@ -30,23 +30,23 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
     }
     let config_path = match path {
         .Some(value) => value,
-        .None => barman_blood.default_config_path()?,
+        .None => barman.default_config_path()?,
     }
     if effective {
-        let snapshot = barman_blood.config_snapshot.snapshot_layered(config_path)?
+        let snapshot = barman.config_snapshot.snapshot_layered(config_path)?
         let user = match snapshot.user { .Some(text) => text, .None => "" }
-        let layered = barman_blood.config_layers.parse_at(user, snapshot.defaults, config_path.clone())?
-        barman_blood.core_config.validate_value(layered.value.clone())?
-        if barman_blood.config_check.has_empty_runtime(layered.value.clone())? {
+        let layered = barman.config_layers.parse_at(user, snapshot.defaults, config_path.clone())?
+        barman.core_config.validate_value(layered.value.clone())?
+        if barman.config_check.has_empty_runtime(layered.value.clone())? {
             return match format {
                 .Toml => .Ok("packages = []\nlayout = []\nconfiguration_errors = []\n"),
                 .Json => .Ok("{\n  \"packages\": [],\n  \"layout\": [],\n  \"configuration_errors\": []\n}\n"),
                 .Yaml => .Ok("packages: []\nlayout: []\nconfiguration_errors: []\n"),
             }
         }
-        let report = barman_blood.local_inspection.inspect_config_report(config_path, layered.value)?
-        let rendered = barman_blood.effective_view.render(report.clone(), format)
-        match barman_blood.local_inspection.inspection_error(report) {
+        let report = barman.local_inspection.inspect_config_report(config_path, layered.value)?
+        let rendered = barman.effective_view.render(report.clone(), format)
+        match barman.local_inspection.inspection_error(report) {
             .Some(message) => {
                 std.sys.Stdio.write_out(rendered) catch { _ => () }
                 return .Err(message)
@@ -59,8 +59,8 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
 
 /// Stored (non-effective) configuration view. Effective views require plugin
 /// inspection and remain unsupported.
-pub fn stored(path: str, format: Format) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, barman_blood.flock_service.Flock } {
-    let snapshot = barman_blood.config_snapshot.snapshot_optional(path)?
+pub fn stored(path: str, format: Format) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
+    let snapshot = barman.config_snapshot.snapshot_optional(path)?
     let text = match snapshot {
         .Some(value) => value,
         .None => return match format {
@@ -369,7 +369,7 @@ test "nested formats sort keys and encode datetime like serde" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = "${temp.path()}/config.toml"
         std.sys.write_text(path, "packages = [\"one\", \"two\"]\nactive = true\nname = \"a\\\"b\\\\c\\n\\t\"\n[bar]\nheight=30\nbackground=\"#fff\"\n[layout]\nleft=[\"a\",\"b\"]\n[plugins.clock]\narr=[1,2]\n[t]\nwhen=1979-05-27T07:32:00Z\n")?
-        provide { std.os.Libc, barman_blood.flock_service.Flock } {
+        provide { std.os.Libc, barman.flock_service.Flock } {
             match stored(path, .Json) {
                 .Ok(json) => assert json == "{\n  \"active\": true,\n  \"bar\": {\n    \"background\": \"#fff\",\n    \"height\": 30\n  },\n  \"layout\": {\n    \"left\": [\n      \"a\",\n      \"b\"\n    ]\n  },\n  \"name\": \"a\\\"b\\\\c\\n\\t\",\n  \"packages\": [\n    \"one\",\n    \"two\"\n  ],\n  \"plugins\": {\n    \"clock\": {\n      \"arr\": [\n        1,\n        2\n      ]\n    }\n  },\n  \"t\": {\n    \"when\": {\n      \"$$__toml_private_datetime\": \"1979-05-27T07:32:00Z\"\n    }\n  }\n}\n",
                 .Err(_) => assert false,
@@ -387,7 +387,7 @@ test "stored TOML preserves bytes and missing JSON is empty object" {
         let temp = std.r#test.TempDir.with_prefix("barman-view")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = "${temp.path()}/config.toml"
-        provide { std.os.Libc, barman_blood.flock_service.Flock } {
+        provide { std.os.Libc, barman.flock_service.Flock } {
             assert stored(path, .Json) == .Ok("{}\n")
             assert stored(path, .Yaml) == .Ok("{}\n")
             assert stored(path, .Toml) == .Ok("")

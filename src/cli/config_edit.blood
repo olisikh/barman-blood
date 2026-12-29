@@ -1,11 +1,11 @@
-namespace barman_blood.config_edit
+namespace barman.config_edit
 
 fn canonical_config(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
     let stat = std.os.lstat(path) catch {
         e => {
             if e.code != 2 { return .Err("inspect config ${path} failed") }
             let parent = std.path.parent(path) catch { NotFound => "." }
-            let _ = barman_blood.launchd_install.ensure_owned_directory(parent)?
+            let _ = barman.launchd_install.ensure_owned_directory(parent)?
             let resolved = std.path.resolve(parent) catch { _ => return .Err("resolve config directory `${parent}` failed") }
             let parent_stat = std.os.lstat(resolved.clone()) catch { _ => return .Err("inspect config directory `${resolved}` failed") }
             let owner = std.os.current_euid() ?? { return .Err("inspect config directory `${resolved}` failed") }
@@ -56,7 +56,7 @@ fn editor() -> str needs { std.sys.Env } {
 }
 
 pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
-    let requested = barman_blood.config_argument(args)?
+    let requested = barman.config_argument(args)?
     let path = canonical_config(requested)?
     ensure_config_file(path.clone())?
     let edit = editor()

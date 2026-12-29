@@ -1,4 +1,4 @@
-namespace barman_blood.style_model
+namespace barman.style_model
 
 @derive(std.Eq)
 pub enum FontSpec {
@@ -268,16 +268,16 @@ pub fn apply_theme(mut resolved: ResolvedStyle, theme: Theme) {
 }
 
 pub fn validate_style(style: Style) -> Result<(), str> {
-    if style.foreground is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
-    if style.background is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
+    if style.foreground is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
+    if style.background is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
     if style.icon is .Some(icon) {
-        if icon.color is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("icon.color must be a #RRGGBB or #RRGGBBAA color") }
+        if icon.color is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("icon.color must be a #RRGGBB or #RRGGBBAA color") }
         if icon.size == .Some(0) { return .Err("icon.size must be greater than 0") }
         if icon.font is .Some(font) && font_size(font) == .Some(0) { return .Err("font.size must be greater than 0") }
     }
     if style.font is .Some(font) && font_size(font) == .Some(0) { return .Err("font.size must be greater than 0") }
     if style.border is .Some(border) {
-        if !barman_blood.bar_config.valid_color(border.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
+        if !barman.bar_config.valid_color(border.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
         if border.width == 0 { return .Err("border.width must be greater than 0") }
     }
     if style.width == .Some(0) { return .Err("width must be greater than 0") }
@@ -289,14 +289,14 @@ pub fn font_size(font: FontSpec) -> Option<u32> { match font { .Name(_) => .None
 pub fn font_name(move font: FontSpec) -> Option<str> { match font { .Name(name) => .Some(name), .Detailed(details) => if details.name is .Some(name) { .Some(name) } else { details.family } } }
 
 pub fn validate_theme(theme: Theme) -> Result<(), str> {
-    if theme.icon_color is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("icon_color must be a #RRGGBB or #RRGGBBAA color") }
-    if theme.foreground is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
-    if theme.background is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
+    if theme.icon_color is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("icon_color must be a #RRGGBB or #RRGGBBAA color") }
+    if theme.foreground is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
+    if theme.background is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
     if theme.font is .Some(f) && font_size(f) == .Some(0) { return .Err("font.size must be greater than 0") }
     if theme.icon_font is .Some(f) && font_size(f) == .Some(0) { return .Err("font.size must be greater than 0") }
     if theme.icon_size == .Some(0) { return .Err("icon.size must be greater than 0") }
     if theme.border is .Some(b) {
-        if !barman_blood.bar_config.valid_color(b.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
+        if !barman.bar_config.valid_color(b.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
         if b.width == 0 { return .Err("border.width must be greater than 0") }
     }
     .Ok(())
@@ -394,8 +394,8 @@ pub fn resolve_node_style(move parent: ResolvedStyle, meta_style: Style, meta_st
 }
 
 fn validate_content_resolved(style: ResolvedContentStyle) -> Result<(), str> {
-    if !barman_blood.bar_config.valid_color(style.foreground) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
-    if style.icon_color is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("icon.color must be a #RRGGBB or #RRGGBBAA color") }
+    if !barman.bar_config.valid_color(style.foreground) { return .Err("foreground must be a #RRGGBB or #RRGGBBAA color") }
+    if style.icon_color is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("icon.color must be a #RRGGBB or #RRGGBBAA color") }
     if style.font is .Some(f) && font_size(f) == .Some(0) { return .Err("font.size must be greater than 0") }
     if style.icon_size == .Some(0) { return .Err("icon.size must be greater than 0") }
     .Ok(())
@@ -403,15 +403,15 @@ fn validate_content_resolved(style: ResolvedContentStyle) -> Result<(), str> {
 
 fn validate_resolved(style: ResolvedStyle) -> Result<(), str> {
     if validate_content_resolved(ResolvedContentStyle { font: style.font.clone(), icon_font: style.icon_font.clone(), icon_color: style.icon_color.clone(), icon_size: style.icon_size, foreground: style.foreground.clone() }) is .Err(e) { return .Err(e) }
-    if style.background is .Some(v) && !barman_blood.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
-    if style.border is .Some(b) && !barman_blood.bar_config.valid_color(b.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
+    if style.background is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
+    if style.border is .Some(b) && !barman.bar_config.valid_color(b.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
     if style.width == .Some(0) { return .Err("width must be greater than 0") }
     if style.height == .Some(0) { return .Err("height must be greater than 0") }
     .Ok(())
 }
 
 pub fn parse_theme(value: toml.Value) -> Result<Theme, str> {
-    if barman_blood.style_config.validate_theme(value.clone()) is .Err(e) { return .Err(e) }
+    if barman.style_config.validate_theme(value.clone()) is .Err(e) { return .Err(e) }
     let font = match parse_font_field(value.clone(), "font") { .Ok(v) => v, .Err(e) => return .Err(e) }
     let icon_font = match parse_font_field(value.clone(), "icon_font") { .Ok(v) => v, .Err(e) => return .Err(e) }
     .Ok(Theme { font, icon_font, icon_color: get_string(value.clone(), "icon_color"), icon_size: get_u32(value.clone(), "icon_size"), foreground: get_string(value.clone(), "foreground"), background: get_string(value.clone(), "background"), padding: parse_insets_field(value.clone(), "padding"), margin: parse_insets_field(value.clone(), "margin"), item_spacing: get_u32(value.clone(), "item_spacing"), corner_radius: get_u32(value.clone(), "corner_radius"), border: parse_border_field(value, "border") })

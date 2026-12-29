@@ -1,4 +1,4 @@
-namespace barman_blood
+namespace barman
 
 /// Bind host services, execute one invocation, and own its process output.
 pub fn main() -> u8 {
@@ -8,12 +8,12 @@ pub fn main() -> u8 {
             .Output(output) => output,
             .Execute(invocation) => {
                 let options = args.slice(invocation.options_start, args.len())
-                provide { std.os.Libc, DaemonClientSys, barman_blood.flock_service.Flock, std.sys.SystemProcess, std.Unsafe } {
+                provide { std.os.Libc, DaemonClientSys, barman.flock_service.Flock, std.sys.SystemProcess, std.Unsafe } {
                     provide { Lua54, LuaTrampolines, MonotonicSys } {
                         match invocation.command {
                             .Config(action) => run_config(action, options.view_of()),
                             .Plugin(action) => run_plugin(action, options.view_of()),
-                            .Server(action) => provide { barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena } {
+                            .Server(action) => provide { barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena } {
                                 run_server(action, options.view_of())
                             },
                         }

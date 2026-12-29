@@ -1,4 +1,4 @@
-namespace barman_blood.plugin_manifest
+namespace barman.plugin_manifest
 
 pub const API_VERSION: u32 = 1
 

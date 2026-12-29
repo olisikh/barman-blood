@@ -1,4 +1,4 @@
-namespace barman_blood.layered_error
+namespace barman.layered_error
 
 /// Format a layered-configuration diagnostic the same way serde's
 /// deny_unknown_fields / type errors are wrapped by the reference CLI.

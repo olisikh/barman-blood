@@ -1,4 +1,4 @@
-namespace barman_blood.bar_interaction
+namespace barman.bar_interaction
 
 @derive(std.Eq)
 pub struct Selection {
@@ -46,13 +46,13 @@ pub struct PlacedItem {
     pub margin_bottom: f64
     pub content_left: f64
     pub content_top_inset: f64
-    pub nodes: Vec<barman_blood.content_layout.NodePlacement>
+    pub nodes: Vec<barman.content_layout.NodePlacement>
 }
 
 pub struct Panel {
     pub id: u64
     pub kind: PanelKind
-    pub frame: barman_blood.geometry.Rect
+    pub frame: barman.geometry.Rect
     pub items: Vec<PlacedItem>
 }
 
@@ -60,7 +60,7 @@ pub struct Panel {
 pub struct OpenPopup {
     pub panel: u64
     pub item: str
-    pub trigger: barman_blood.content_model.PopupTrigger
+    pub trigger: barman.content_model.PopupTrigger
 }
 
 @derive(std.Eq)
@@ -119,7 +119,7 @@ fn option_selection_eq(left: Option<Selection>, right: Option<Selection>) -> boo
     }
 }
 
-fn rect_contains(rect: barman_blood.geometry.Rect, x: f64, y: f64) -> bool {
+fn rect_contains(rect: barman.geometry.Rect, x: f64, y: f64) -> bool {
     x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
@@ -147,7 +147,7 @@ fn hit_panel(panel: Panel, local_x: f64, local_y: f64) -> Option<Selection> {
             let content_y = box_height - (local_y - item.margin_bottom) - item.content_top_inset
             let node_id: Option<str> = .None
             let action: Option<str> = .None
-            let node = barman_blood.content_layout.hit_node(item.nodes.view_of(), content_x, content_y)
+            let node = barman.content_layout.hit_node(item.nodes.view_of(), content_x, content_y)
             if node is .Some(found) {
                 node_id = found.id.clone()
                 action = found.action.clone()
@@ -184,14 +184,14 @@ fn filter_hit(panels: [Panel], hit: Option<Selection>, kind: PanelKind) -> Optio
     .None
 }
 
-fn find_item(items: [(str, barman_blood.content_model.Item)], id: str) -> Option<barman_blood.content_model.Item> {
+fn find_item(items: [(str, barman.content_model.Item)], id: str) -> Option<barman.content_model.Item> {
     for (qualified, item) in items {
         if qualified == id { return .Some(item.clone()) }
     }
     .None
 }
 
-fn popup_trigger_of(item: barman_blood.content_model.Item) -> Option<barman_blood.content_model.PopupTrigger> {
+fn popup_trigger_of(item: barman.content_model.Item) -> Option<barman.content_model.PopupTrigger> {
     if item.popup is .Some(popup) { return .Some(popup.trigger) }
     .None
 }
@@ -262,7 +262,7 @@ fn finish_effects(move effects: Vec<Effect>, ids: Vec<str>) -> Vec<Effect> {
 
 /// Pure interaction step. Mutates the supplied state in place and returns the
 /// host effects to apply, preserving reference ordering and event payloads.
-pub fn step(mut state: State, input: Input, panels: [Panel], items: [(str, barman_blood.content_model.Item)]) -> Vec<Effect> {
+pub fn step(mut state: State, input: Input, panels: [Panel], items: [(str, barman.content_model.Item)]) -> Vec<Effect> {
     let effects: Vec<Effect> = []
     let redraw: Vec<str> = []
     match input {
@@ -463,11 +463,11 @@ pub fn step(mut state: State, input: Input, panels: [Panel], items: [(str, barma
     }
 }
 
-fn np(path: Vec<u64>, id: Option<str>, action: Option<str>, x: f64, top: f64, width: f64, height: f64) -> barman_blood.content_layout.NodePlacement {
-    barman_blood.content_layout.NodePlacement { path: path.clone(), x, top, width, height, id: id.clone(), action: action.clone() }
+fn np(path: Vec<u64>, id: Option<str>, action: Option<str>, x: f64, top: f64, width: f64, height: f64) -> barman.content_layout.NodePlacement {
+    barman.content_layout.NodePlacement { path: path.clone(), x, top, width, height, id: id.clone(), action: action.clone() }
 }
 
-fn placed(id: str, box_x: f64, content_left: f64, content_top_inset: f64, nodes: Vec<barman_blood.content_layout.NodePlacement>) -> PlacedItem {
+fn placed(id: str, box_x: f64, content_left: f64, content_top_inset: f64, nodes: Vec<barman.content_layout.NodePlacement>) -> PlacedItem {
     PlacedItem { id: id.clone(), box_x, box_width: 40.0, margin_top: 0.0, margin_bottom: 0.0, content_left, content_top_inset, nodes: nodes.clone() }
 }
 
@@ -475,7 +475,7 @@ fn bar_panel() -> Panel {
     Panel {
         id: 7,
         kind: .Bar,
-        frame: barman_blood.geometry.Rect { x: 100.0, y: 900.0, width: 400.0, height: 26.0 },
+        frame: barman.geometry.Rect { x: 100.0, y: 900.0, width: 400.0, height: 26.0 },
         items: [
             placed("clock.time", 10.0, 2.0, 1.0, [
                 np([], .Some("root"), .Some("open"), 0.0, 0.0, 36.0, 24.0),
@@ -492,7 +492,7 @@ fn popup_panel() -> Panel {
     Panel {
         id: 8,
         kind: .Popup,
-        frame: barman_blood.geometry.Rect { x: 100.0, y: 800.0, width: 100.0, height: 50.0 },
+        frame: barman.geometry.Rect { x: 100.0, y: 800.0, width: 100.0, height: 50.0 },
         items: [
             placed("clock.time", 0.0, 0.0, 0.0, [
                 np([], .Some("popup_root"), .Some("popup_root_action"), 0.0, 0.0, 100.0, 50.0),
@@ -502,44 +502,44 @@ fn popup_panel() -> Panel {
     }
 }
 
-fn base_item(id: str) -> barman_blood.content_model.Item {
-    barman_blood.content_model.Item {
+fn base_item(id: str) -> barman.content_model.Item {
+    barman.content_model.Item {
         id: id.clone(),
         position: .Right,
-        content: .Text { meta: barman_blood.content_model.empty_meta(), text: "x" },
+        content: .Text { meta: barman.content_model.empty_meta(), text: "x" },
         visible: true,
         padding: 0,
         foreground: .None,
         background: .None,
         display: .None,
-        style: barman_blood.style_model.empty_style(),
-        states: Map.new<str, barman_blood.style_model.Style>(),
+        style: barman.style_model.empty_style(),
+        states: Map.new<str, barman.style_model.Style>(),
         state: .None,
         menu: [],
         popup: .None,
     }
 }
 
-fn popup_for(trigger: barman_blood.content_model.PopupTrigger) -> barman_blood.content_model.Popup {
-    barman_blood.content_model.Popup {
+fn popup_for(trigger: barman.content_model.PopupTrigger) -> barman.content_model.Popup {
+    barman.content_model.Popup {
         trigger,
         placement: .Below,
-        content: .Text { meta: barman_blood.content_model.empty_meta(), text: "popup" },
-        style: barman_blood.style_model.empty_style(),
-        states: Map.new<str, barman_blood.style_model.Style>(),
+        content: .Text { meta: barman.content_model.empty_meta(), text: "popup" },
+        style: barman.style_model.empty_style(),
+        states: Map.new<str, barman.style_model.Style>(),
         state: .None,
     }
 }
 
-fn test_items() -> Vec<(str, barman_blood.content_model.Item)> {
+fn test_items() -> Vec<(str, barman.content_model.Item)> {
     let clock = base_item("time")
     clock.popup = .Some(popup_for(.Click))
     let music = base_item("music")
     music.popup = .Some(popup_for(.RightClick))
     let menu = base_item("item")
-    menu.menu = [barman_blood.content_model.MenuItemSpec { id: .Some("open"), title: .Some("Open"), separator: false, disabled: false, checked: false }]
+    menu.menu = [barman.content_model.MenuItemSpec { id: .Some("open"), title: .Some("Open"), separator: false, disabled: false, checked: false }]
     let plain = base_item("plain")
-    let out: Vec<(str, barman_blood.content_model.Item)> = []
+    let out: Vec<(str, barman.content_model.Item)> = []
     out.push(("clock.time", clock.clone()))
     out.push(("music", music.clone()))
     out.push(("menu.item", menu.clone()))

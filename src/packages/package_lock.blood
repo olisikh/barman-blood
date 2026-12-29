@@ -1,4 +1,4 @@
-namespace barman_blood.package_lock
+namespace barman.package_lock
 
 pub struct LockFile {
     pub version: u32
@@ -31,11 +31,11 @@ fn missing_revision_error(text: str, entry_key: str) -> str {
         if trimmed.starts_with("[packages.") && trimmed.ends_with("]") {
             let inner = trimmed[10..trimmed.len() - 1]
             if inner == entry_key {
-                return barman_blood.plugin_manifest.render_toml_error(text, line_no, 1, trimmed.len(), "missing field `revision`")
+                return barman.plugin_manifest.render_toml_error(text, line_no, 1, trimmed.len(), "missing field `revision`")
             }
         }
     }
-    match barman_blood.plugin_manifest.locate_key_any(text, entry_key) {
+    match barman.plugin_manifest.locate_key_any(text, entry_key) {
         .Some(info) => {
             let start = info.value_col - 1
             if start < info.line_text.len() && std.text.byte(info.line_text, start) == '{' {
@@ -48,30 +48,30 @@ fn missing_revision_error(text: str, entry_key: str) -> str {
                     end += 1
                 }
                 let len = if end < info.line_text.len() { end - start + 1 } else { 1 }
-                return barman_blood.plugin_manifest.render_toml_error(text, info.line, info.value_col, len, "missing field `revision`")
+                return barman.plugin_manifest.render_toml_error(text, info.line, info.value_col, len, "missing field `revision`")
             }
-            return barman_blood.plugin_manifest.render_toml_error(text, info.line, info.value_col, info.value_len, "missing field `revision`")
+            return barman.plugin_manifest.render_toml_error(text, info.line, info.value_col, info.value_len, "missing field `revision`")
         },
-        .None => barman_blood.plugin_manifest.render_toml_error(text, 1, 1, 1, "missing field `revision`"),
+        .None => barman.plugin_manifest.render_toml_error(text, 1, 1, 1, "missing field `revision`"),
     }
 }
 
 pub fn parse(text: str) -> Result<LockFile, str> {
     let root = toml.parse(text) catch {
         e => {
-            let (line, col) = barman_blood.plugin_manifest.toml_error_location(text, e.line, e.col, e.msg.clone())
-            let message = barman_blood.plugin_manifest.toml_parse_message(e.msg.clone(), text, line)
-            return .Err("parse lockfile: ${barman_blood.plugin_manifest.render_toml_error(text, line, col, 1, message)}")
+            let (line, col) = barman.plugin_manifest.toml_error_location(text, e.line, e.col, e.msg.clone())
+            let message = barman.plugin_manifest.toml_parse_message(e.msg.clone(), text, line)
+            return .Err("parse lockfile: ${barman.plugin_manifest.render_toml_error(text, line, col, 1, message)}")
         },
     }
     let .Table(_) = root else { return .Err("parse lockfile: expected a table") }
     let version_value = match root.get("version") {
         .Some(value) => value,
-        .None => return .Err("parse lockfile: ${barman_blood.plugin_manifest.missing_field_error(text, "version")}"),
+        .None => return .Err("parse lockfile: ${barman.plugin_manifest.missing_field_error(text, "version")}"),
     }
     let version = match version_value {
         .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => n.to_u32(),
-        other => return .Err("parse lockfile: ${barman_blood.plugin_manifest.invalid_u32_error(text, "version", other.clone(), "version")}"),
+        other => return .Err("parse lockfile: ${barman.plugin_manifest.invalid_u32_error(text, "version", other.clone(), "version")}"),
     }
     let packages: Vec<(str, str)> = []
     if root.get("packages") is .Some(raw_packages) {
@@ -81,7 +81,7 @@ pub fn parse(text: str) -> Result<LockFile, str> {
             let revision: Option<str> = .None
             for field in fields {
                 if field.key == "revision" {
-                    let .Str { v } = field.value.clone() else { return .Err("parse lockfile: ${barman_blood.plugin_manifest.wrong_type_error_any(text, "revision", field.value.clone(), "a string")}") }
+                    let .Str { v } = field.value.clone() else { return .Err("parse lockfile: ${barman.plugin_manifest.wrong_type_error_any(text, "revision", field.value.clone(), "a string")}") }
                     revision = .Some(v.clone())
                 }
             }

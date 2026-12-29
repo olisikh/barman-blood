@@ -33,7 +33,7 @@ nix develop
 blood check
 blood test
 blood lint
-blood build barman_blood.main -o ./barman
+blood build barman.main -o ./barman
 ```
 
 Run `./scripts/check-host-smoke ./barman` in a macOS GUI session to verify live Lua ticks, IPC status changes, reload, and signal cleanup. Run `./scripts/check-cli-parity /path/to/reference/barman ./barman` to compare stdout, stderr, and exit status against a compatible Rust build, or pass a pre-change Blood binary to check for regressions.

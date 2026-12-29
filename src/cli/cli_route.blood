@@ -1,4 +1,4 @@
-namespace barman_blood
+namespace barman
 
 /// CLI output before the entry point writes it to stdout or stderr.
 pub struct CommandResult {

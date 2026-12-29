@@ -1,4 +1,4 @@
-namespace barman_blood.plugin_install
+namespace barman.plugin_install
 
 struct InstallArgs {
     source: str
@@ -126,17 +126,17 @@ fn unique(items: [str], needle: str) -> bool {
     true
 }
 
-fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let config_path = match opts.config.clone() {
         .Some(value) => value,
-        .None => barman_blood.default_config_path()?,
+        .None => barman.default_config_path()?,
     }
-    let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
+    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
     let user_text = match snap.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
-    barman_blood.core_config.validate_value(layered.value.clone())?
+    let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
     // Parse existing package specs and reject duplicate declarations.
-    let specs: Vec<barman_blood.package_spec.PackageSpec> = []
+    let specs: Vec<barman.package_spec.PackageSpec> = []
     if layered.value.get("packages") is .Some(raw) {
         let .Array { items } = raw else { return .Err("packages must be an array") }
         for item in items {
@@ -160,12 +160,12 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
             }
         }
     }
-    let git_prepared: Option<barman_blood.git_packages.GitPrepared> = .None
+    let git_prepared: Option<barman.git_packages.GitPrepared> = .None
     let resolved = if opts.source.starts_with("github:") || opts.source.starts_with("git:") {
-        let prepared = barman_blood.git_packages.prepare_install(config_path.clone(), opts.source.clone())?
+        let prepared = barman.git_packages.prepare_install(config_path.clone(), opts.source.clone())?
         let path = prepared.plugin_path.clone()
         git_prepared = .Some(prepared)
-        match barman_blood.package_sources.classify_install_source(opts.source.clone()) {
+        match barman.package_sources.classify_install_source(opts.source.clone()) {
             .Ok(.Single(value)) => {
                 for spec in specs {
                     if spec is .Single { let .Single(existing) = spec else { continue }; if existing == value { return .Err("package `${value}` is already declared") } }
@@ -205,7 +205,7 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
         specs.push(.Single(opts.source.clone()))
         local
     }
-    let (_, manifest) = match barman_blood.plugin_manifest.load(resolved.clone()) {
+    let (_, manifest) = match barman.plugin_manifest.load(resolved.clone()) {
         .Ok(value) => value,
         .Err(_) => return .Err("cannot load plugin manifest in `${resolved}`"),
     }
@@ -229,7 +229,7 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
             for entry in entries {
                 if entry.key != manifest.id { return .Err("suggestions cannot configure plugin `${entry.key}`") }
                 if !(entry.value is .Table(_)) { return .Err("suggested plugin settings must be a table") }
-                settings = barman_blood.plugin_manifest.merge_settings(.Some(settings.clone()), .Some(entry.value.clone()))
+                settings = barman.plugin_manifest.merge_settings(.Some(settings.clone()), .Some(entry.value.clone()))
             }
         }
         if parsed.get("layout") is .Some(raw_layout) {
@@ -237,7 +237,7 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
             for entry in entries {
                 if entry.key != "left" && entry.key != "center" && entry.key != "right" { return .Err("invalid suggested layout") }
             }
-            let (left, center, right) = (barman_blood.config_layout.section(raw_layout.clone(), "left")?, barman_blood.config_layout.section(raw_layout.clone(), "center")?, barman_blood.config_layout.section(raw_layout.clone(), "right")?)
+            let (left, center, right) = (barman.config_layout.section(raw_layout.clone(), "left")?, barman.config_layout.section(raw_layout.clone(), "center")?, barman.config_layout.section(raw_layout.clone(), "right")?)
             let prefix = "${manifest.id}."
             let seen: Vec<str> = []
             for items in [left.clone(), center.clone(), right.clone()] {
@@ -255,12 +255,12 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
         for entry in entries {
             if entry.key == manifest.id {
                 if !(entry.value is .Table(_)) { return .Err("existing plugin settings must be a table") }
-                settings = barman_blood.plugin_manifest.merge_settings(.Some(settings.clone()), .Some(entry.value.clone()))
+                settings = barman.plugin_manifest.merge_settings(.Some(settings.clone()), .Some(entry.value.clone()))
             }
         }
     }
     // Validate plugin declaration after init with effective settings.
-    let declaration = barman_blood.plugin_runtime.load_declaration(resolved, .Some(settings.clone()))?
+    let declaration = barman.plugin_runtime.load_declaration(resolved, .Some(settings.clone()))?
     let owned: Vec<str> = []
     for item in declaration.items.clone() {
         owned.push("${manifest.id}.${item.id}")
@@ -279,7 +279,7 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
     } else if suggestion_layout is .Some(layout) {
         let prefix = "${manifest.id}."
         for section in ["left", "center", "right"] {
-            let items = barman_blood.config_layout.section(layout.clone(), section)?
+            let items = barman.config_layout.section(layout.clone(), section)?
             for item in items {
                 if !owned.contains(item.clone()) { return .Err("widget `${item}` does not belong to plugin `${manifest.id}`") }
                 placements.push((item.clone(), section.clone()))
@@ -319,9 +319,9 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
     let old_center: Vec<str> = []
     let old_right: Vec<str> = []
     if layered.value.get("layout") is .Some(layout) {
-        old_left = barman_blood.config_layout.section(layout.clone(), "left")?
-        old_center = barman_blood.config_layout.section(layout.clone(), "center")?
-        old_right = barman_blood.config_layout.section(layout, "right")?
+        old_left = barman.config_layout.section(layout.clone(), "left")?
+        old_center = barman.config_layout.section(layout.clone(), "center")?
+        old_right = barman.config_layout.section(layout, "right")?
     }
     let left: Vec<str> = []
     let center: Vec<str> = []
@@ -335,17 +335,17 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
     let edited = try { toml.set_value(edited, "layout.left", raw_array(left))? } catch { _ => return .Err("update layout.left failed") }
     let edited = try { toml.set_value(edited, "layout.center", raw_array(center))? } catch { _ => return .Err("update layout.center failed") }
     let edited = try { toml.set_value(edited, "layout.right", raw_array(right))? } catch { _ => return .Err("update layout.right failed") }
-    let new_layers = barman_blood.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
+    let new_layers = barman.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
     if git_prepared is .None {
-        let _ = barman_blood.local_inspection.inspect_config(config_path.clone(), new_layers.value)?
+        let _ = barman.local_inspection.inspect_config(config_path.clone(), new_layers.value)?
     }
     let mode = if snap.user is .Some(_) { let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }; 0o777 & std.sys.stat_mode(stat).to_u32() } else { 0o600 }
-    barman_blood.config_layout_edit.publish_user_text(config_path, edited, mode)?
+    barman.config_layout_edit.publish_user_text(config_path, edited, mode)?
     if git_prepared is .Some(prepared) {
         let .Some(git) = git_prepared else { return .Err("missing git preparation") }
-        barman_blood.git_packages.write_lock_file(git.lock_path, git.lock)?
+        barman.git_packages.write_lock_file(git.lock_path, git.lock)?
     }
-    if barman_blood.host_reload.reload_if_running()? {
+    if barman.host_reload.reload_if_running()? {
         return .Ok("plugin installed and active host reloaded\n")
     }
     .Ok("plugin installed; Barman is not running\n")
@@ -374,9 +374,9 @@ fn seed_table(move mut_text: str, base_path: str, settings: toml.Value, existing
 }
 
 
-pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
-    let running = barman_blood.host_reload.is_running()
+    let running = barman.host_reload.is_running()
     let result = install_command_impl(opts)
     match result {
         .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },

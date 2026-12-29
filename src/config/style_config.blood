@@ -1,4 +1,4 @@
-namespace barman_blood.style_config
+namespace barman.style_config
 
 /// Validate only TOML `theme` and `items` sections against the serde style schema.
 /// Missing sections retain serde defaults; unrelated top-level fields are ignored.
@@ -89,7 +89,7 @@ fn icon_style(value: toml.Value, path: str) -> Result<(), str> {
 }
 
 fn font(value: toml.Value, path: str) -> Result<(), str> {
-    let invalid = barman_blood.layered_error.format(path, "data did not match any variant of untagged enum FontSpec")
+    let invalid = barman.layered_error.format(path, "data did not match any variant of untagged enum FontSpec")
     if value is .Str(_) { return .Ok(()) }
     let .Table(entries) = value else { return .Err(invalid) }
     for entry in entries {
@@ -111,7 +111,7 @@ fn border(value: toml.Value, path: str) -> Result<(), str> {
     if fields(value.clone(), path, ["color", "width"]) is .Err(e) { return .Err(e) }
     if value.get("color") is .Some(v) {
         if (string(v, "${path}.color")) is .Err(e) { return .Err(e) }
-    } else { return .Err(barman_blood.layered_error.format(path, "missing field `color`")) }
+    } else { return .Err(barman.layered_error.format(path, "missing field `color`")) }
     if value.get("width") is .Some(v) { if (uint(v, "${path}.width")) is .Err(e) { return .Err(e) } }
     .Ok(())
 }
@@ -124,23 +124,23 @@ fn insets(value: toml.Value, path: str) -> Result<(), str> {
 }
 
 fn fields(value: toml.Value, path: str, allowed: [str]) -> Result<(), str> {
-    let .Table(entries) = value else { return .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(value, "a map"))) }
+    let .Table(entries) = value else { return .Err(barman.layered_error.format(path, barman.layered_error.invalid_type(value, "a map"))) }
     for entry in entries {
         if !has(allowed, entry.key) {
-            return .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.unknown_field(entry.key.clone(), allowed)))
+            return .Err(barman.layered_error.format(path, barman.layered_error.unknown_field(entry.key.clone(), allowed)))
         }
     }
     .Ok(())
 }
 
 fn string(value: toml.Value, path: str) -> Result<(), str> {
-    if value is .Str(_) { .Ok(()) } else { .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(value, "a string"))) }
+    if value is .Str(_) { .Ok(()) } else { .Err(barman.layered_error.format(path, barman.layered_error.invalid_type(value, "a string"))) }
 }
 
 fn uint(value: toml.Value, path: str) -> Result<(), str> {
     match value {
         .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => .Ok(()),
-        other => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_u32(other))),
+        other => .Err(barman.layered_error.format(path, barman.layered_error.invalid_u32(other))),
     }
 }
 
@@ -152,8 +152,8 @@ fn has(values: [str], needle: str) -> bool {
 fn enum_value(value: toml.Value, path: str, values: [str]) -> Result<(), str> {
     match value {
         .Str(s) if has(values.clone(), s) => .Ok(()),
-        .Str(s) => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.unknown_variant(s, barman_blood.layered_error.expected_list(values)))),
-        other => .Err(barman_blood.layered_error.format(path, barman_blood.layered_error.invalid_type(other, "a string"))),
+        .Str(s) => .Err(barman.layered_error.format(path, barman.layered_error.unknown_variant(s, barman.layered_error.expected_list(values)))),
+        other => .Err(barman.layered_error.format(path, barman.layered_error.invalid_type(other, "a string"))),
     }
 }
 

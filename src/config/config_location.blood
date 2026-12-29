@@ -1,4 +1,4 @@
-namespace barman_blood
+namespace barman
 
 pub fn default_config_path() -> Result<str, str> needs { std.sys.Env } {
     let .Some(home) = std.sys.Env.var("HOME") else {

@@ -1,9 +1,9 @@
-namespace barman_blood.local_inspection
+namespace barman.local_inspection
 
 pub struct PackageInfo {
     pub id: Option<str>
     pub path: str
-    pub items: Vec<barman_blood.content_model.Item>
+    pub items: Vec<barman.content_model.Item>
     pub error: Option<str>
 }
 
@@ -11,7 +11,7 @@ pub struct Inspection {
     pub packages: u64
     pub visible_items: u64
     pub plugin_ids: Vec<str>
-    pub items: Vec<(str, barman_blood.content_model.Item)>
+    pub items: Vec<(str, barman.content_model.Item)>
     pub groups: Vec<Vec<str>>
     pub package_reports: Vec<PackageInfo>
     pub package_errors: Vec<str>
@@ -36,11 +36,11 @@ fn config_strings(value: toml.Value, name: str) -> Result<Vec<str>, str> {
 }
 
 fn resolve_package_source(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    barman_blood.git_packages.resolve_package(config_path, source)
+    barman.git_packages.resolve_package(config_path, source)
 }
 
-fn parse_specs(value: toml.Value) -> Result<Vec<barman_blood.package_spec.PackageSpec>, str> {
-    let specs: Vec<barman_blood.package_spec.PackageSpec> = []
+fn parse_specs(value: toml.Value) -> Result<Vec<barman.package_spec.PackageSpec>, str> {
+    let specs: Vec<barman.package_spec.PackageSpec> = []
     let .Some(raw) = value.get("packages") else { return .Ok(specs) }
     let .Array { items } = raw else { return .Err("packages must be an array") }
     for item in items {
@@ -55,7 +55,7 @@ fn parse_specs(value: toml.Value) -> Result<Vec<barman_blood.package_spec.Packag
                     let .Str { v } = p else { return .Err("package.plugins entries must be strings") }
                     selected.push(v.clone())
                 }
-                barman_blood.package_spec.validate_collection(source, selected.view_of()) catch {
+                barman.package_spec.validate_collection(source, selected.view_of()) catch {
                     e => return .Err("invalid collection package"),
                 }
                 specs.push(.Collection { source, plugins: selected })
@@ -75,7 +75,7 @@ pub fn plugin_settings(value: toml.Value, id: str) -> Option<toml.Value> {
 
 /// Inspect effective packages and validate layout membership. Item declarations
 /// are obtained by running plugin init; inspection does not retain Lua states.
-pub fn inspect_config(config_path: str, value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn inspect_config(config_path: str, value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let report = inspect_config_report(config_path, value.clone())?
     match inspection_error(report.clone()) {
         .Some(message) => .Err(message),
@@ -100,15 +100,15 @@ pub fn inspection_error(report: Inspection) -> Option<str> {
     if combined.is_empty() { .None } else { .Some(combined) }
 }
 
-pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let specs = parse_specs(value.clone())?
-    let effective = barman_blood.package_spec.effective_packages(specs.clone())
-    let layout_items: Vec<barman_blood.LayoutItem> = []
+    let effective = barman.package_spec.effective_packages(specs.clone())
+    let layout_items: Vec<barman.LayoutItem> = []
     let item_visible = std.BTreeMap.new<str, bool>()
-    let all_items = std.BTreeMap.new<str, barman_blood.content_model.Item>()
+    let all_items = std.BTreeMap.new<str, barman.content_model.Item>()
     let seen_packages = std.BTreeMap.new<str, bool>()
     let plugin_ids: Vec<str> = []
-    let items: Vec<(str, barman_blood.content_model.Item)> = []
+    let items: Vec<(str, barman.content_model.Item)> = []
     let package_reports: Vec<PackageInfo> = []
     let failed_ids: Vec<str> = []
     let unknown_manifest_failure = false
@@ -120,7 +120,7 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
             .Err(message) => { package_errors.push(message); continue },
         }
         let manifest_path = std.path.join(resolved.clone(), "plugin.toml")
-        let (_, manifest) = match barman_blood.plugin_manifest.load(resolved.clone()) {
+        let (_, manifest) = match barman.plugin_manifest.load(resolved.clone()) {
             .Ok(pair) => pair,
             .Err(error) => {
                 let message = match error {
@@ -137,7 +137,7 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
         let settings = plugin_settings(value.clone(), manifest.id.clone())
         if seen_packages.contains(manifest.id) { return .Err("duplicate package ID `${manifest.id}` in configuration") }
         seen_packages.insert(manifest.id.clone(), true)
-        let declaration = match barman_blood.plugin_runtime.load_declaration(resolved.clone(), settings) {
+        let declaration = match barman.plugin_runtime.load_declaration(resolved.clone(), settings) {
             .Ok(value) => value,
             .Err(message) => {
                 let full = "plugin `${manifest.id}` failed: ${message}"
@@ -152,7 +152,7 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
         packages += 1
         for item in declaration.items.clone() {
             let qualified = "${declaration.id}.${item.id}"
-            layout_items.push(barman_blood.LayoutItem { plugin: declaration.id.clone(), id: item.id.clone(), visible: item.visible })
+            layout_items.push(barman.LayoutItem { plugin: declaration.id.clone(), id: item.id.clone(), visible: item.visible })
             item_visible.insert(qualified.clone(), item.visible)
             items.push((qualified.clone(), item.clone()))
             all_items.insert(qualified, item.clone())
@@ -173,19 +173,19 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
             let key = entry.key.clone()
             let matching = all_items.get_view(key)
             if matching.is_none() { item_errors.push("item configuration `${key}` does not match a configured item"); continue }
-            let config = match barman_blood.content_model.parse_item(entry.value.clone()) {
+            let config = match barman.content_model.parse_item(entry.value.clone()) {
                 .Ok(value) => value,
                 .Err(message) => { item_errors.push("item `${key}`: ${message}"); continue },
             }
             let .Some(item) = matching else { continue }
-            let node_ids = barman_blood.content_model.content_node_ids(item.content.clone())
+            let node_ids = barman.content_model.content_node_ids(item.content.clone())
             for node_id in config.nodes.keys_view() {
                 if !node_ids.contains(node_id) { item_errors.push("item `${key}` node `${node_id}` does not match a content node") }
             }
             if config.popup is .Some(popup_config) {
                 match item.popup {
                     .Some(popup) => {
-                        let popup_ids = barman_blood.content_model.content_node_ids(popup.content.clone())
+                        let popup_ids = barman.content_model.content_node_ids(popup.content.clone())
                         for node_id in popup_config.nodes.keys_view() {
                             if !popup_ids.contains(node_id) { item_errors.push("item `${key}` popup node `${node_id}` does not match a popup content node") }
                         }
@@ -250,7 +250,7 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
 
 test "loads a local plugin and counts visible layout items" {
     provide { std.sys.Host, std.os.Libc, std.Unsafe } {
-        provide { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys } {
+        provide { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
             let temp = std.r#test.TempDir.with_prefix("barman-local-inspection")?
             defer std.r#test.TempDir.close_quiet(move temp)
             let plugin = temp.join("clock")?

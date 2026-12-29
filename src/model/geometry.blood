@@ -1,4 +1,4 @@
-namespace barman_blood.geometry
+namespace barman.geometry
 
 @derive(Copy)
 pub struct GroupBounds {
@@ -77,7 +77,7 @@ pub const POPUP_GAP: f64 = 4.0
 /// on the anchor item horizontally, preferring the requested side, flipping
 /// when that side cannot fit in the visible frame, and clamping size and
 /// position to the visible frame. Mirrors reference popup placement.
-pub fn compute_popup_frame(anchor: Rect, requested_width: f64, requested_height: f64, placement: barman_blood.content_model.PopupPlacement, visible: Rect, gap: f64) -> Rect {
+pub fn compute_popup_frame(anchor: Rect, requested_width: f64, requested_height: f64, placement: barman.content_model.PopupPlacement, visible: Rect, gap: f64) -> Rect {
     let max_width = std.f64.max(visible.width, 1.0)
     let max_height = std.f64.max(visible.height, 1.0)
     let width = std.f64.min(std.f64.max(requested_width, 1.0), max_width)

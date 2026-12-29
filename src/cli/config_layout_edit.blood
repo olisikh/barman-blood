@@ -1,8 +1,8 @@
-namespace barman_blood.config_layout_edit
+namespace barman.config_layout_edit
 
 fn arrays(value: toml.Value) -> Result<(Vec<str>, Vec<str>, Vec<str>), str> {
     let .Some(layout) = value.get("layout") else { return .Ok(([], [], [])) }
-    .Ok((barman_blood.config_layout.section(layout.clone(), "left")?, barman_blood.config_layout.section(layout.clone(), "center")?, barman_blood.config_layout.section(layout, "right")?))
+    .Ok((barman.config_layout.section(layout.clone(), "left")?, barman.config_layout.section(layout.clone(), "center")?, barman.config_layout.section(layout, "right")?))
 }
 
 fn raw_array(items: [str]) -> str {
@@ -113,15 +113,15 @@ fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
     true
 }
 
-fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock } {
     let config_path = match opts.config {
         .Some(value) => value,
-        .None => barman_blood.default_config_path()?,
+        .None => barman.default_config_path()?,
     }
-    let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
+    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
     let user_text = match snap.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
-    barman_blood.core_config.validate_value(layered.value.clone())?
+    let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
     let (left, center, right) = arrays(layered.value)?
     let sections = [left, center, right]
     let .Some((source_section, source_index)) = find(sections, opts.item) else {
@@ -150,22 +150,22 @@ fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, st
     let edited = try { toml.set_value(user_text.clone(), "layout.left", raw_array(mut_left))? } catch { _ => return .Err("update layout.left failed") }
     let edited = try { toml.set_value(edited, "layout.center", raw_array(mut_center))? } catch { _ => return .Err("update layout.center failed") }
     let edited = try { toml.set_value(edited, "layout.right", raw_array(mut_right))? } catch { _ => return .Err("update layout.right failed") }
-    let _ = barman_blood.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
+    let _ = barman.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
     let mode = if snap.user is .Some(_) {
         let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }
         0o777 & std.sys.stat_mode(stat).to_u32()
     } else { 0o600 }
     publish_user_text(config_path, edited, mode)?
-    if barman_blood.host_reload.reload_if_running()? {
+    if barman.host_reload.reload_if_running()? {
         return .Ok("layout updated and active host reloaded")
     }
     .Ok("layout updated; Barman is not running")
 }
 
 
-pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock } {
+pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock } {
     let opts = parse_args(args)?
-    let running = barman_blood.host_reload.is_running()
+    let running = barman.host_reload.is_running()
     let result = move_command_impl(opts)
     match result {
         .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },

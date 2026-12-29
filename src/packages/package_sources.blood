@@ -1,4 +1,4 @@
-namespace barman_blood.package_sources
+namespace barman.package_sources
 
 pub struct Error { pub message: str, }
 
@@ -86,13 +86,13 @@ pub fn classify_install_source(value: str) -> Result<InstallSource, Error> {
             if subdir.len() == 1 {
                 let plugin_id = subdir[0].clone()
                 let valid = try {
-                    barman_blood.package_spec.validate_collection(root_source, [plugin_id.clone()])?
+                    barman.package_spec.validate_collection(root_source, [plugin_id.clone()])?
                     true
                 } catch {
-                    barman_blood.package_spec.PackageSpecError.EmptySource |
-                    barman_blood.package_spec.PackageSpecError.EmptySelection |
-                    barman_blood.package_spec.PackageSpecError.InvalidPluginId { .. } |
-                    barman_blood.package_spec.PackageSpecError.DuplicatePluginId { .. } => false,
+                    barman.package_spec.PackageSpecError.EmptySource |
+                    barman.package_spec.PackageSpecError.EmptySelection |
+                    barman.package_spec.PackageSpecError.InvalidPluginId { .. } |
+                    barman.package_spec.PackageSpecError.DuplicatePluginId { .. } => false,
                 }
                 if valid { .Ok(.Collection { source: root_source, plugin_id }) }
                 else { .Err(error("invalid Git package source: $value")) }

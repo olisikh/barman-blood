@@ -1,4 +1,4 @@
-namespace barman_blood
+namespace barman
 
 // Adapt command results to CLI output. Individual commands own their options.
 priv fn command_result(result: Result<str, str>) -> CommandResult {
@@ -9,38 +9,38 @@ priv fn line_result(result: Result<str, str>) -> CommandResult {
     match result { .Ok(message) => success("${message}\n"), .Err(message) => error(message) }
 }
 
-priv fn run_config(action: ConfigAction, options: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, DaemonClientSys, barman_blood.flock_service.Flock, Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
+priv fn run_config(action: ConfigAction, options: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, DaemonClientSys, barman.flock_service.Flock, Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
     match action {
         .Path => config_path(options),
         .Show => config_show(options),
-        .Check => command_result(barman_blood.config_check.command(options)),
-        .View => command_result(barman_blood.config_view.command(options)),
-        .Edit => command_result(barman_blood.config_edit.command(options)),
-        .LayoutShow => command_result(barman_blood.config_layout.show(options)),
-        .LayoutMove => command_result(barman_blood.config_layout_edit.move_command(options)),
-        .LayoutSelect => command_result(barman_blood.config_layout_select.select_command(options)),
+        .Check => command_result(barman.config_check.command(options)),
+        .View => command_result(barman.config_view.command(options)),
+        .Edit => command_result(barman.config_edit.command(options)),
+        .LayoutShow => command_result(barman.config_layout.show(options)),
+        .LayoutMove => command_result(barman.config_layout_edit.move_command(options)),
+        .LayoutSelect => command_result(barman.config_layout_select.select_command(options)),
     }
 }
 
-priv fn run_plugin(action: PluginAction, options: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, DaemonClientSys, barman_blood.flock_service.Flock, Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
+priv fn run_plugin(action: PluginAction, options: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, DaemonClientSys, barman.flock_service.Flock, Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
     match action {
-        .Check => command_result(barman_blood.plugin_check.command(options)),
-        .Install => command_result(barman_blood.plugin_install.install_command(options)),
-        .Remove => command_result(barman_blood.plugin_remove.remove_command(options)),
-        .Update => command_result(barman_blood.plugin_update.update_command(options)),
+        .Check => command_result(barman.plugin_check.command(options)),
+        .Install => command_result(barman.plugin_install.install_command(options)),
+        .Remove => command_result(barman.plugin_remove.remove_command(options)),
+        .Update => command_result(barman.plugin_update.update_command(options)),
     }
 }
 
-priv fn run_server(action: ServerAction, options: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.os.Libc, DaemonClientSys, barman_blood.flock_service.Flock, Lua54, LuaTrampolines, MonotonicSys, std.Unsafe, barman_blood.daemon_runtime.RuntimeSys, barman_blood.appkit_bar.ObjC, std.mem.Arena } {
+priv fn run_server(action: ServerAction, options: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.os.Libc, DaemonClientSys, barman.flock_service.Flock, Lua54, LuaTrampolines, MonotonicSys, std.Unsafe, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena } {
     match action {
-        .Start => line_result(barman_blood.server_lifecycle.start(options)),
-        .Stop => line_result(barman_blood.server_lifecycle.stop(options)),
-        .Restart => line_result(barman_blood.server_lifecycle.restart(options)),
-        .Reload => command_result(barman_blood.server_requests.run("reload", options)),
-        .Plugins => command_result(barman_blood.server_requests.run("plugins", options)),
-        .Status => command_result(barman_blood.server_status_command.command(options)),
-        .Install => line_result(barman_blood.server_install.command(options)),
-        .Run => match barman_blood.host_run.run(options) {
+        .Start => line_result(barman.server_lifecycle.start(options)),
+        .Stop => line_result(barman.server_lifecycle.stop(options)),
+        .Restart => line_result(barman.server_lifecycle.restart(options)),
+        .Reload => command_result(barman.server_requests.run("reload", options)),
+        .Plugins => command_result(barman.server_requests.run("plugins", options)),
+        .Status => command_result(barman.server_status_command.command(options)),
+        .Install => line_result(barman.server_install.command(options)),
+        .Run => match barman.host_run.run(options) {
             .Ok(_) => success(""),
             .Err(message) => error(message),
         },

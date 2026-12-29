@@ -1,4 +1,4 @@
-namespace barman_blood.plugin_remove
+namespace barman.plugin_remove
 
 struct RemoveArgs {
     id: str
@@ -68,28 +68,28 @@ fn filter_prefix(items: [str], prefix: str) -> Vec<str> {
 fn layout_arrays(value: toml.Value) -> Result<(Vec<str>, Vec<str>, Vec<str>), str> {
     let .Some(layout) = value.get("layout") else { return .Ok(([], [], [])) }
     .Ok((
-        barman_blood.config_layout.section(layout.clone(), "left")?,
-        barman_blood.config_layout.section(layout.clone(), "center")?,
-        barman_blood.config_layout.section(layout, "right")?,
+        barman.config_layout.section(layout.clone(), "left")?,
+        barman.config_layout.section(layout.clone(), "center")?,
+        barman.config_layout.section(layout, "right")?,
     ))
 }
 
-fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let config_path = match opts.config.clone() {
         .Some(value) => value,
-        .None => barman_blood.default_config_path()?,
+        .None => barman.default_config_path()?,
     }
-    let snap = barman_blood.config_snapshot.snapshot_layered(config_path.clone())?
+    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
     let user_text = match snap.user { .Some(text) => text, .None => "" }
-    let layered = barman_blood.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
-    barman_blood.core_config.validate_value(layered.value.clone())?
-    let report = barman_blood.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+    let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
+    let report = barman.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
     let index: Option<u64> = .None
     for i in 0..report.plugin_ids.len() {
         if report.plugin_ids[i] == opts.id { index = .Some(i) }
     }
     let .Some(plugin_index) = index else { return .Err("plugin `${opts.id}` is not installed") }
-    let specs: Vec<barman_blood.package_spec.PackageSpec> = []
+    let specs: Vec<barman.package_spec.PackageSpec> = []
     if layered.value.get("packages") is .Some(raw) {
         let .Array { items } = raw else { return .Err("packages must be an array") }
         for item in items {
@@ -110,10 +110,10 @@ fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env
             }
         }
     }
-    let effective = barman_blood.package_spec.effective_packages(specs.view_of())
+    let effective = barman.package_spec.effective_packages(specs.view_of())
     if plugin_index >= effective.len() { return .Err("plugin `${opts.id}` is not installed") }
     let target = effective[plugin_index].clone()
-    let new_specs: Vec<barman_blood.package_spec.PackageSpec> = []
+    let new_specs: Vec<barman.package_spec.PackageSpec> = []
     for i in 0..specs.len() {
         if i != target.spec_index { new_specs.push(specs[i].clone()); continue }
         match specs[i] {
@@ -162,17 +162,17 @@ fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env
         let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }
         0o777 & std.sys.stat_mode(stat).to_u32()
     } else { 0o600 }
-    barman_blood.config_layout_edit.publish_user_text(config_path, edited, mode)?
-    if barman_blood.host_reload.reload_if_running()? {
+    barman.config_layout_edit.publish_user_text(config_path, edited, mode)?
+    if barman.host_reload.reload_if_running()? {
         return .Ok("plugin removed and active host reloaded\n")
     }
     .Ok("plugin removed; Barman is not running\n")
 }
 
 
-pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman_blood.DaemonClientSys, barman_blood.flock_service.Flock, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
-    let running = barman_blood.host_reload.is_running()
+    let running = barman.host_reload.is_running()
     let result = remove_command_impl(opts)
     match result {
         .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },

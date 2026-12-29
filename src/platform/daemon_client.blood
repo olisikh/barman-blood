@@ -1,4 +1,4 @@
-namespace barman_blood
+namespace barman
 
 const CLIENT_MAX_FRAME: u64 = 4096
 const DEFAULT_TIMEOUT_NS: u64 = 60000000000
@@ -30,7 +30,7 @@ pub fn request_at_deadline(path: str, command: str, management_json: Option<str>
 
 /// Exchange exactly one request and read response frames until a final response arrives.
 pub fn request_on_stream(fd: i32, command: str, management_json: Option<str>, on_progress: fn(str) -> (), deadline_ns: u64) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
-    let framed = match barman_blood.encode_request(command, management_json) {
+    let framed = match barman.encode_request(command, management_json) {
         .Ok(bytes) => bytes,
         .Err(message) => { return .Err(message) },
     }
