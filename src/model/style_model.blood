@@ -437,7 +437,7 @@ fn validate_content_resolved(style: ResolvedContentStyle) -> Result<(), str> {
     .Ok(())
 }
 
-fn validate_resolved(style: ResolvedStyle) -> Result<(), str> {
+pub fn validate_resolved(style: ResolvedStyle) -> Result<(), str> {
     if validate_content_resolved(ResolvedContentStyle { font: style.font.clone(), icon_font: style.icon_font.clone(), icon_color: style.icon_color.clone(), icon_size: style.icon_size, foreground: style.foreground.clone() }) is .Err(e) { return .Err(e) }
     if style.background is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
     if style.border_color is .None && style.border_width is .Some(w) && w > 0 { return .Err("border.color is required when border.width is positive") }

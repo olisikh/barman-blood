@@ -55,6 +55,14 @@ pub struct InteractionSpec {
     pub pressed_path: Option<Vec<u64>>
 }
 
+pub struct PopupInteraction {
+    pub owner_hovered: bool
+    pub owner_pressed: bool
+    pub hovered: bool
+    pub pressed: bool
+    pub hovered_path: Option<Vec<u64>>
+    pub pressed_path: Option<Vec<u64>>
+}
 pub struct StyleContext {
     pub sheet: barman.style_sheet.Sheet
     pub theme: barman.style_model.Theme
@@ -294,97 +302,19 @@ fn icon_px(style: barman.style_model.ResolvedStyle) -> f64 {
 }
 
 fn resolve_item_style_with(move foreground: str, item: barman.content_model.Item, hovered: bool, pressed: bool, theme: barman.style_model.Theme, user: Option<barman.style_model.ItemConfig>) -> barman.style_model.ResolvedStyle {
-    let resolved = barman.style_model.initial(foreground)
-    if item.foreground is .Some(value) { resolved.foreground = value.clone() }
-    if item.background is .Some(value) { resolved.background = .Some(value.clone()) }
-    if item.padding > 0 {
-        resolved.padding_left = item.padding
-        resolved.padding_right = item.padding
-        resolved.padding_top = item.padding
-        resolved.padding_bottom = item.padding
-    }
-    barman.style_model.apply_theme(mut resolved, theme)
-    barman.style_model.apply_style(mut resolved, item.style.clone())
-    if hovered {
-        if item.states.lookup("hover") is .Some(state_style) {
-            barman.style_model.apply_style(mut resolved, state_style)
-        }
-    }
-    if pressed {
-        if item.states.lookup("pressed") is .Some(state_style) {
-            barman.style_model.apply_style(mut resolved, state_style)
-        }
-    }
-    if item.state is .Some(name) {
-        if item.states.lookup(name) is .Some(state_style) {
-            barman.style_model.apply_style(mut resolved, state_style)
-        }
-    }
-    if user is .Some(config) {
-        barman.style_model.apply_style(mut resolved, config.style.clone())
-        if hovered {
-            if config.states.lookup("hover") is .Some(state_config) {
-                barman.style_model.apply_style(mut resolved, state_config.style.clone())
-            }
-        }
-        if pressed {
-            if config.states.lookup("pressed") is .Some(state_config) {
-                barman.style_model.apply_style(mut resolved, state_config.style.clone())
-            }
-        }
-        if item.state is .Some(name) {
-            if config.states.lookup(name) is .Some(state_config) {
-                barman.style_model.apply_style(mut resolved, state_config.style.clone())
-            }
-        }
-    }
-    resolved
+    let states = barman.style_targets.active(hovered, pressed, item.state)
+    barman.widget_style.item(foreground, item, theme, user, states.view_of())
 }
-
 fn resolve_item_style(move foreground: str, item: barman.content_model.Item, hovered: bool, pressed: bool) -> barman.style_model.ResolvedStyle {
     resolve_item_style_with(foreground, item, hovered, pressed, barman.style_model.empty_theme(), .None)
 }
 
 fn resolve_node_style_with_config(parent: barman.style_model.ResolvedStyle, meta: barman.content_model.NodeMeta, hovered: bool, pressed: bool, config: Option<barman.style_model.NodeConfig>) -> barman.style_model.ResolvedStyle {
-    let fallback = parent.clone()
-    let active: Vec<str> = []
-    if hovered { active.push("hover") }
-    if pressed { active.push("pressed") }
-    match barman.style_model.resolve_node_style(move parent.clone(), meta.style, meta.states, meta.state, config, active.view_of()) {
-        .Ok(resolved) => resolved,
-        .Err(_) => barman.style_model.inherited_resolved(move fallback),
-    }
+    let states = barman.style_targets.active(hovered, pressed, meta.state)
+    barman.widget_style.node(parent, meta, config, states.view_of())
 }
-
 fn resolve_node_style_for(parent: barman.style_model.ResolvedStyle, meta: barman.content_model.NodeMeta, hovered: bool, pressed: bool) -> barman.style_model.ResolvedStyle {
     resolve_node_style_with_config(parent, meta, hovered, pressed, .None)
-}
-
-fn resolve_popup_resolved(foreground: str, popup: barman.content_model.Popup, hovered_root: bool, pressed_root: bool, style_context: StyleContext, item_id: str) -> barman.style_model.ResolvedStyle {
-    let active: Vec<str> = []
-    if hovered_root { active.push("hover") }
-    if pressed_root { active.push("pressed") }
-    let states = Map.new<str, barman.style_model.StateConfig>()
-    for key in popup.states.keys_view() {
-        if popup.states.get_view(key) is .Some(style) {
-            states.insert(key.clone(), barman.style_model.state(style.to_owned()))
-        }
-    }
-    let user_popup: Option<barman.style_model.PopupConfig> = match find_user_item_config(style_context.clone(), item_id) {
-        .Some(config) => config.popup,
-        .None => .None,
-    }
-    let resolved = barman.style_model.resolve_popup_style(
-        foreground.clone(),
-        style_context.theme.clone(),
-        .Some((popup.style.clone(), states, popup.state.clone())),
-        user_popup,
-        active.view_of(),
-    )
-    match resolved {
-        .Ok(style) => style,
-        .Err(_) => barman.style_model.initial(foreground.clone()),
-    }
 }
 
 /// Locate a nested content node path by its `id`, using the same indices as
@@ -982,34 +912,24 @@ pub fn interaction_panels(panels: [PanelView], popup: Option<PanelView>) -> Vec<
     out
 }
 
-priv fn build_popup_panel(window: u64, owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: InteractionSpec, style_context: StyleContext, old_leaves: [LeafView], old_backgrounds: [NodeBackground], old_root: u64, old_clip: u64, mut images: barman.image_cache.Cache) -> PanelView needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+priv fn build_popup_panel(window: u64, owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: PopupInteraction, style_context: StyleContext, old_leaves: [LeafView], old_backgrounds: [NodeBackground], old_root: u64, old_clip: u64, mut images: barman.image_cache.Cache) -> PanelView needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
     let .Some(popup) = item.popup.clone() else { fail .InitializationFailed }
     let .Some(anchor_item) = find_placed(owner_panel.items.view_of(), item_id) else { fail .InitializationFailed }
-    let hovered_root = option_str_matches(interaction.hovered_item, item_id)
-    let pressed_root = option_str_matches(interaction.pressed_item, item_id)
     let section: Option<u64> = .None
     for i in 0..owner_panel.groups.len() {
         if contains_str(owner_panel.groups[i].view_of(), item_id) { section = .Some(i); break }
     }
-    let states = barman.style_targets.active(hovered_root, pressed_root, item.state)
+    let states = barman.style_targets.active(interaction.owner_hovered, interaction.owner_pressed, item.state)
     let owner = barman.style_targets.item(item_id, item, section, states)
-    let popup_target = barman.style_targets.popup(owner, popup, hovered_root, pressed_root)
+    let popup_target = barman.style_targets.popup(owner, popup, interaction.hovered, interaction.pressed)
     let item_chain: Vec<barman.style_selector.MatchTarget> = [owner.clone()]
     let chain: Vec<barman.style_selector.MatchTarget> = [owner, popup_target]
-    let base = resolve_popup_resolved(foreground.clone(), popup.clone(), hovered_root, pressed_root, style_context.clone(), item_id.clone())
-    if !barman.style_sheet.is_empty(style_context.sheet) {
-        let user = find_user_item_config(style_context, item_id)
-        let item_base = resolve_item_style_with(foreground.clone(), item, hovered_root, pressed_root, style_context.theme, user)
-        let resolved = barman.style_sheet.resolve_or_base(style_context.sheet, item_chain.view_of(), item_base)
-        // Box properties stay on their own target; only typography inherits.
-        if popup.style.font.is_none() && base.font == style_context.theme.font { base.font = resolved.font.clone() }
-        if popup.style.foreground.is_none() && base.foreground == (style_context.theme.foreground ?? foreground) { base.foreground = resolved.foreground.clone() }
-        if popup.style.icon.is_none() {
-            base.icon_font = resolved.icon_font.clone()
-            base.icon_color = resolved.icon_color.clone()
-            base.icon_size = resolved.icon_size.clone()
-        }
-    }
+    let user = find_user_item_config(style_context, item_id)
+    let item_base = resolve_item_style_with(foreground.clone(), item, interaction.owner_hovered, interaction.owner_pressed, style_context.theme, user)
+    let parent = barman.style_sheet.resolve_or_base(style_context.sheet, item_chain.view_of(), item_base)
+    let popup_config = match user { .Some(config) => config.popup.clone(), .None => Option<barman.style_model.PopupConfig>.None }
+    let popup_states = barman.style_targets.active(interaction.hovered, interaction.pressed, popup.state)
+    let base = barman.widget_style.popup(parent, popup, style_context.theme, popup_config, popup_states.view_of())
     let style = barman.style_sheet.resolve_or_base(style_context.sheet, chain.view_of(), base)
     let user_popup_nodes: Map<str, barman.style_model.NodeConfig> = match find_user_item_config(style_context, item_id) {
         .Some(config) => match config.popup {
@@ -1101,7 +1021,7 @@ priv fn build_popup_panel(window: u64, owner_panel: PanelView, item_id: str, ite
 }
 
 /// Open a popup panel anchored to an item's box on the owning bar panel.
-pub fn render_popup_panel(owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: InteractionSpec, style_context: StyleContext, mut images: barman.image_cache.Cache) -> Result<PanelView, barman.appkit_bar.AppKitError> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+pub fn render_popup_panel(owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: PopupInteraction, style_context: StyleContext, mut images: barman.image_cache.Cache) -> Result<PanelView, barman.appkit_bar.AppKitError> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let initial = barman.appkit_bar.Rect {
         origin: barman.appkit_bar.Point { x: owner_panel.frame.x, y: owner_panel.frame.y },
         size: barman.appkit_bar.Size { width: 1.0, height: 1.0 },
@@ -1125,7 +1045,7 @@ pub fn render_popup_panel(owner_panel: PanelView, item_id: str, item: barman.con
 
 /// Refresh an open popup in place (keeping the same window handle) so hover
 /// and pressed popup node styles flow through without flicker.
-pub fn refresh_popup_panel(old: PanelView, owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: InteractionSpec, style_context: StyleContext, mut images: barman.image_cache.Cache) -> Result<PanelView, barman.appkit_bar.AppKitError> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+pub fn refresh_popup_panel(old: PanelView, owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: PopupInteraction, style_context: StyleContext, mut images: barman.image_cache.Cache) -> Result<PanelView, barman.appkit_bar.AppKitError> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let old_leaves = if old.items.len() > 0 { old.items[0].leaves.clone() } else { Vec.new<LeafView>() }
     let old_backgrounds = if old.items.len() > 0 { old.items[0].backgrounds.clone() } else { Vec.new<NodeBackground>() }
     let old_root = if old.items.len() > 0 { old.items[0].rect_handle } else { 0u64 }

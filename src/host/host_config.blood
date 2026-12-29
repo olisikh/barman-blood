@@ -30,7 +30,7 @@ pub fn prepare(config_path: str, user: str, defaults: Option<str>, lock: Option<
 pub fn adopt(layered: barman.config_layers.Layered, report: barman.local_inspection.Inspection, strict: bool) -> Result<PreparedConfig, str> {
     let sheet = compile_sheet(layered)?
     let checked = report.clone()
-    let styles = barman.style_inspection.inspect(report, sheet)
+    let styles = barman.style_inspection.inspect(report, sheet, layered.value)
     for error in styles.errors { checked.configuration_errors.push(error.clone()) }
     assemble(layered, checked, sheet, strict)
 }

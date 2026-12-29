@@ -35,7 +35,7 @@ fn event_screen_point(event: barman.appkit_bar.NativeEvent) -> (f64, f64) needs 
     }
 }
 
-fn popup_interaction(session: SessionState, item_id: str) -> barman.bar_render.InteractionSpec {
+fn popup_interaction(session: SessionState, item_id: str, owner: u64) -> barman.bar_render.PopupInteraction {
     let hovered_root = session.popup_inside
     let pressed_root = false
     let hovered_path: Option<Vec<u64>> = .None
@@ -64,9 +64,11 @@ fn popup_interaction(session: SessionState, item_id: str) -> barman.bar_render.I
             }
         }
     }
-    let hovered_item: Option<str> = if hovered_root { .Some(item_id.clone()) } else { .None }
-    let pressed_item: Option<str> = if pressed_root { .Some(item_id.clone()) } else { .None }
-    barman.bar_render.InteractionSpec { hovered_item, pressed_item, hovered_path, pressed_path }
+    barman.bar_render.PopupInteraction {
+        owner_hovered: session.state.hovered is .Some(found) && found.panel == owner && found.item == item_id,
+        owner_pressed: session.state.pressed is .Some(found) && found.panel == owner && found.item == item_id,
+        hovered: hovered_root, pressed: pressed_root, hovered_path, pressed_path,
+    }
 }
 
 fn handle_input(mut session: SessionState, move plugins: barman.live_plugins.Set, input: barman.bar_interaction.Input) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
@@ -136,7 +138,7 @@ fn sync_popup(mut session: SessionState) -> Result<(), str> needs { std.sys.Fs, 
     }
     let .Some(owner) = find_panel(session.panels.view_of(), open.panel) else { return .Ok(()) }
     let .Some(item_value) = item else { return .Ok(()) }
-    let interaction = popup_interaction(session, open.item)
+    let interaction = popup_interaction(session, open.item, owner.window)
     if session.popup is .Some(old) {
         let old_panel = old.clone()
         match barman.bar_render.refresh_popup_panel(old_panel, owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone(), mut session.images) {

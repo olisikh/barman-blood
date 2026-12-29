@@ -354,6 +354,22 @@ foreground = '#111111'
 TOML
 check config check --config "$work/selector-popup-conflict.toml"
 check config view --config "$work/selector-popup-conflict.toml" --effective --json
+cat > "$work/selector-border-unresolved.toml" <<'TOML'
+packages = ['./selector-plugin']
+[layout]
+left = ['styled.status']
+[style.'item#status']
+border = { width = 2 }
+TOML
+check config check --config "$work/selector-border-unresolved.toml"
+check config view --config "$work/selector-border-unresolved.toml" --effective --json
+cp "$work/selector-border-unresolved.toml" "$work/selector-border-resolved.toml"
+cat >> "$work/selector-border-resolved.toml" <<'TOML'
+[style.'item.control']
+border = { color = '#884422' }
+TOML
+check config check --config "$work/selector-border-resolved.toml"
+check config view --config "$work/selector-border-resolved.toml" --effective --json
 if [ "$mismatches" -ne 0 ]; then
   printf '%s CLI comparison(s) diverged\n' "$mismatches" >&2
   exit 1

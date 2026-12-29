@@ -159,9 +159,9 @@ pub fn is_empty(sheet: Sheet) -> bool { sheet.defaults.is_empty() && sheet.user.
 
 /// Apply the rule layers to a resolved plugin/legacy style for the current target.
 pub fn resolve(sheet: Sheet, chain: [barman.style_selector.MatchTarget], base: barman.style_model.ResolvedStyle) -> Result<barman.style_model.ResolvedStyle, str> {
-    if chain.is_empty() || is_empty(sheet) { return .Ok(base.clone()) }
     let next = base.clone()
-    apply(sheet, chain, barman.style_targets.describe(chain[chain.len() - 1]), mut next)?
+    if chain.len() > 0 && !is_empty(sheet) { apply(sheet, chain, barman.style_targets.describe(chain[chain.len() - 1]), mut next)? }
+    barman.style_model.validate_resolved(next)?
     .Ok(next)
 }
 
