@@ -38,6 +38,10 @@ Relative package sources resolve from the config file's directory. Layout positi
 
 Run [`scripts/check-host-smoke ./barman`](../scripts/check-host-smoke) to exercise the example through the live host, including tick dispatch and reload.
 
+## Choose a display
+
+Items render on every selected bar unless they set `display`. Use the exact macOS display name, or `id:<CoreGraphics UUID or display number>` to distinguish displays with the same name. UUIDs are case-insensitive. A nonmatching selector hides the item. On an update, omit `display` to leave the selector alone, pass a string to replace it, or use `display = false` to clear it. The Lua context advertises this behavior as `display_scope_version = 2`.
+
 ## Style widgets with selectors
 
 Add semantic classes to an item, content node, or popup in Lua: `classes = { "workspace", "active" }`. Classes affect styling only. In `config.toml` or its sibling `default.toml`, define rules against item IDs, plugin IDs, classes, states, and content ancestry:

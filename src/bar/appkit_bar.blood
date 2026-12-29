@@ -77,6 +77,8 @@ extern service ObjC {
     fn image_height(image: u64) -> u64 = "CGImageGetHeight"
     fn image_stride(image: u64) -> u64 = "CGImageGetBytesPerRow"
     fn cf_release(handle: u64) = "CFRelease"
+    fn display_uuid(number: u32) -> u64 = "CGDisplayCreateUUIDFromDisplayID"
+    fn uuid_string(allocator: u64, uuid: u64) -> u64 = "CFUUIDCreateString"
     fn send_void_two_id(receiver: u64, selector: u64, first: u64, second: u64) = "objc_msgSend"
     fn send_image_init(receiver: u64, selector: u64, image: u64, move size: Size) -> u64 = "objc_msgSend"
     fn main_thread() -> i32 = "pthread_main_np"
@@ -232,11 +234,33 @@ pub fn set_window_transparent(window: u64) needs { ObjC } {
     ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), clear)
 }
 
+pub struct ScreenIdentity {
+    pub name: str
+    pub number: Option<u32>
+    pub uuid: Option<str>
+}
 pub struct ScreenInfo {
     pub frame: Rect
     pub visible: Rect
-    pub name: str
-    pub number: u64
+    pub identity: ScreenIdentity
+    pub scale: f64
+}
+
+pub fn rect_equal(a: Rect, b: Rect) -> bool {
+    a.origin.x == b.origin.x && a.origin.y == b.origin.y && a.size.width == b.size.width && a.size.height == b.size.height
+}
+
+/// The visible bounds are for popups. A change to them alone need not replace
+/// the bar windows or clear their interaction state.
+pub fn screen_layout_changed(old: [ScreenInfo], next: [ScreenInfo]) -> bool {
+    if old.len() != next.len() { return true }
+    for i in 0..old.len() {
+        let a = old[i]
+        let b = next[i]
+        if !rect_equal(a.frame, b.frame) || a.scale != b.scale || a.identity.name != b.identity.name ||
+            a.identity.number != b.identity.number || a.identity.uuid != b.identity.uuid { return true }
+    }
+    false
 }
 
 fn ns_string_text(value: u64) -> str needs { ObjC, std.Unsafe } {
@@ -254,33 +278,50 @@ fn ns_string_text(value: u64) -> str needs { ObjC, std.Unsafe } {
     out.into_str_lossy()
 }
 
-fn screen_number(screen: u64) -> u64 needs { ObjC } {
+fn screen_number(screen: u64) -> Option<u32> needs { ObjC } {
     let description = ObjC.send_id(screen, ObjC.selector(c"deviceDescription"))
-    if description == 0 { return 0 }
+    if description == 0 { return .None }
     let ns_string_class = ObjC.get_class(c"NSString")
     let key = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c"NSScreenNumber")
-    if key == 0 { return 0 }
+    if key == 0 { return .None }
     let value = ObjC.send_id_arg(description, ObjC.selector(c"objectForKey:"), key)
-    if value == 0 { return 0 }
-    ObjC.send_unsigned(value, ObjC.selector(c"unsignedIntValue"))
+    if value == 0 { return .None }
+    .Some(ObjC.send_unsigned(value, ObjC.selector(c"unsignedIntValue")).to_u32())
 }
 
-/// Return sorted screen frame metadata for all displays or the active display.
+fn screen_uuid(number: u32) -> Option<str> needs { ObjC, std.Unsafe } {
+    let uuid = ObjC.display_uuid(number)
+    if uuid == 0 { return .None }
+    defer ObjC.cf_release(uuid)
+    let text = ObjC.uuid_string(0, uuid)
+    if text == 0 { return .None }
+    defer ObjC.cf_release(text)
+    // CFString is toll-free bridged to NSString; ns_string_text copies the
+    // UTF-8 bytes before the retained CFString is released.
+    let value = ns_string_text(text)
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+fn screen_info(screen: u64) -> ScreenInfo needs { ObjC, std.Unsafe } {
+    let number = screen_number(screen)
+    let uuid = match number { .Some(id) => screen_uuid(id), .None => Option<str>.None }
+    let scale = ObjC.send_f64(screen, ObjC.selector(c"backingScaleFactor"))
+    ScreenInfo {
+        frame: send_rect_abi(screen, ObjC.selector(c"frame")),
+        visible: send_rect_abi(screen, ObjC.selector(c"visibleFrame")),
+        identity: ScreenIdentity { name: ns_string_text(ObjC.send_id(screen, ObjC.selector(c"localizedName"))), number, uuid },
+        scale: if scale > 0.0 { scale } else { 1.0 },
+    }
+}
+
+/// Return sorted screen metadata for all displays or the active display.
 pub fn screen_infos(displays_all: bool) -> Vec<ScreenInfo> needs { ObjC, std.Unsafe } {
     let out: Vec<ScreenInfo> = []
     let screen_class = ObjC.get_class(c"NSScreen")
     if screen_class == 0 { return out }
     if !displays_all {
         let main = ObjC.send_id(screen_class, ObjC.selector(c"mainScreen"))
-        if main != 0 {
-            out.push(ScreenInfo {
-                frame: send_rect_abi(main, ObjC.selector(c"frame")),
-                visible: send_rect_abi(main, ObjC.selector(c"visibleFrame")),
-                name: ns_string_text(ObjC.send_id(main, ObjC.selector(c"localizedName"))),
-                number: screen_number(main),
-            })
-            return out
-        }
+        if main != 0 { return [screen_info(main)] }
     }
     let screens = ObjC.send_id(screen_class, ObjC.selector(c"screens"))
     if screens != 0 {
@@ -288,12 +329,7 @@ pub fn screen_infos(displays_all: bool) -> Vec<ScreenInfo> needs { ObjC, std.Uns
         for i in 0..count {
             let screen = ObjC.send_id_index(screens, ObjC.selector(c"objectAtIndex:"), i)
             if screen != 0 {
-                out.push(ScreenInfo {
-                    frame: send_rect_abi(screen, ObjC.selector(c"frame")),
-                    visible: send_rect_abi(screen, ObjC.selector(c"visibleFrame")),
-                    name: ns_string_text(ObjC.send_id(screen, ObjC.selector(c"localizedName"))),
-                    number: screen_number(screen),
-                })
+                out.push(screen_info(screen))
             }
         }
     }
@@ -308,8 +344,8 @@ pub fn screen_infos(displays_all: bool) -> Vec<ScreenInfo> needs { ObjC, std.Uns
                 (l.origin.x == r.origin.x && l.origin.y > r.origin.y) ||
                 (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width > r.size.width) ||
                 (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height > r.size.height) ||
-                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height == r.size.height && left.name > right.name) ||
-                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height == r.size.height && left.name == right.name && left.number > right.number)
+                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height == r.size.height && left.identity.name > right.identity.name) ||
+                (l.origin.x == r.origin.x && l.origin.y == r.origin.y && l.size.width == r.size.width && l.size.height == r.size.height && left.identity.name == right.identity.name && (left.identity.number ?? 0) > (right.identity.number ?? 0))
             if !swap { break }
             let temp = out[j - 1].clone()
             out[j - 1] = out[j].clone()
@@ -963,4 +999,25 @@ test "raster fit geometry matches Rust physical-pixel golden cases" {
     assert fit_rect(20.0, 10.0, 30.0, 30.0, .ScaleDown, 2.0) == (30.0, 15.0, 0.0, 7.5)
     assert fit_rect(80.0, 40.0, 31.0, 31.0, .Cover, 2.0) == (62.0, 31.0, -15.5, 0.0)
     assert fit_rect(80.0, 40.0, 31.0, 31.0, .Contain, 2.0) == (31.0, 15.5, 0.0, 7.75)
+}
+
+test "display bounds alone differ from a change of topology, identity, or scale" {
+    let frame = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 } }
+    let main = ScreenInfo { frame, visible: frame, identity: ScreenIdentity { name: "Display", number: .Some(1), uuid: .Some("old") }, scale: 2.0 }
+    let dock = main.clone()
+    dock.visible.size.height = 860.0
+    assert !screen_layout_changed([main.clone()], [dock.clone()])
+    assert !rect_equal(main.visible, dock.visible)
+    let scaled = main.clone()
+    scaled.scale = 1.0
+    assert screen_layout_changed([main.clone()], [scaled])
+    let reconnected = main.clone()
+    reconnected.identity.uuid = .Some("new")
+    assert screen_layout_changed([main.clone()], [reconnected])
+    let moved = main.clone()
+    moved.frame.origin.x = -1440.0
+    assert screen_layout_changed([main.clone()], [moved.clone()])
+    assert screen_layout_changed([moved.clone(), main.clone()], [main.clone()])
+    assert screen_layout_changed([main.clone()], [])
+    assert screen_layout_changed([main.clone()], [moved.clone(), main.clone()])
 }

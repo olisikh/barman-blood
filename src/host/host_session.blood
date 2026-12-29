@@ -247,12 +247,12 @@ fn pump_state(mut session: SessionState, move plugins: barman.live_plugins.Set) 
         .Ok(_) => (),
         .Err(message) => return (current, .Err(message.clone())),
     }
+    refresh_screens(mut session, now)
     match sync_popup(mut session) {
         .Ok(_) => (),
         .Err(message) => return (current, .Err(message.clone())),
     }
     sync_menu(mut session)
-    refresh_screens(mut session, now)
     barman.appkit_bar.prune_image_demand(mut session.images)
     for message in barman.image_cache.take_diagnostics(mut session.images) {
         std.sys.Stdio.eprintln("barman: ${message}")
@@ -265,47 +265,44 @@ fn pump_state(mut session: SessionState, move plugins: barman.live_plugins.Set) 
 }
 
 fn refresh_screens(mut session: SessionState, now: u64) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, std.sys.Stdio } {
-    if now >= session.next_screen_check {
-        session.next_screen_check = now + SCREEN_CHECK_NS
-        let displays_all = match session.bar.displays { .All => true, .Active => false }
-        let infos = barman.appkit_bar.screen_infos(displays_all)
-        let changed = infos.len() != session.panels.len()
-        if !changed {
-            let i: u64 = 0
-            while i < infos.len() {
-                let info = infos[i].clone()
-                let panel = session.panels[i].clone()
-                if info.frame.origin.x != panel.screen_frame.x || info.frame.origin.y != panel.screen_frame.y ||
-                   info.frame.size.width != panel.screen_frame.width || info.frame.size.height != panel.screen_frame.height ||
-                   info.visible.origin.x != panel.visible.x || info.visible.origin.y != panel.visible.y ||
-                   info.visible.size.width != panel.visible.width || info.visible.size.height != panel.visible.height ||
-                   info.name != panel.screen_name || info.number != panel.screen_number {
-                    changed = true
-                    break
-                }
-                i += 1
+    if now < session.next_screen_check { return }
+    session.next_screen_check = now + SCREEN_CHECK_NS
+    let displays_all = session.bar.displays is .All
+    let infos = barman.appkit_bar.screen_infos(displays_all)
+    let previous: Vec<barman.appkit_bar.ScreenInfo> = []
+    for panel in session.panels { previous.push(panel.screen.clone()) }
+    if !barman.appkit_bar.screen_layout_changed(previous.view_of(), infos.view_of()) {
+        for i in 0..infos.len() {
+            if barman.appkit_bar.rect_equal(previous[i].visible, infos[i].visible) { continue }
+            let panel = session.panels[i].clone()
+            panel.screen.visible = infos[i].visible
+            session.panels[i] = panel.clone()
+            if session.state.popup is .Some(open) && open.panel == panel.window {
+                session.state.pressed_popup = .None
+                session.popup_dirty = true
             }
         }
-        if changed {
-            if session.menu is .Some(menu_panel) { barman.bar_render.close_menu_panel(menu_panel) }
-            session.menu = .None
-            if session.popup is .Some(popup_panel) { barman.bar_render.close_panel(popup_panel) }
-            session.popup = .None
-            session.state = barman.bar_interaction.new_state()
-            let spec = barman.bar_render.interaction_from_selection(session.state, session.items.view_of())
-            match barman.bar_render.render_panels_for_groups(session.groups.view_of(), session.items.view_of(), displays_all, session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec, session.style_context.clone(), mut session.images) {
-                .Ok(next_panels) => {
-                    for old_panel in session.panels { barman.bar_render.close_panel(old_panel) }
-                    session.panels = next_panels
-                },
-                .Err(_) => {
-                    std.sys.Stdio.eprintln("barman: screen update error: cannot render bar panels")
-                },
-            }
-        }
+        return
+    }
+    if session.menu is .Some(menu_panel) { barman.bar_render.close_menu_panel(menu_panel) }
+    session.menu = .None
+    session.menu_pressed = false
+    session.menu_pressed_id = .None
+    if session.popup is .Some(popup_panel) { barman.bar_render.close_panel(popup_panel) }
+    session.popup = .None
+    session.popup_dirty = false
+    session.popup_inside = false
+    session.hover_popup_deadline = .None
+    session.state = barman.bar_interaction.new_state()
+    let spec = barman.bar_render.interaction_from_selection(session.state, session.items.view_of())
+    match barman.bar_render.render_panels_for_screens(session.groups.view_of(), session.items.view_of(), infos.view_of(), session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec, session.style_context.clone(), mut session.images) {
+        .Ok(next_panels) => {
+            for old_panel in session.panels { barman.bar_render.close_panel(old_panel) }
+            session.panels = next_panels
+        },
+        .Err(_) => std.sys.Stdio.eprintln("barman: screen update error: cannot render bar panels"),
     }
 }
-
 /// Close Lua before releasing transient and bar windows.
 pub fn close(move session: Session) needs { std.sys.Process, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe, barman.appkit_bar.ObjC } {
     let Session { state, plugins } = move session

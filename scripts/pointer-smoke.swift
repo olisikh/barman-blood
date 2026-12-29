@@ -8,7 +8,7 @@ func fail(_ message: String, _ code: Int32 = 1) -> Never {
     exit(code)
 }
 func preflight() {
-    guard NSScreen.screens.count == 1 else { fail("requires exactly one active display", 77) }
+    guard !NSScreen.screens.isEmpty else { fail("SKIP: no active display", 77) }
     guard CGPreflightPostEventAccess() else {
         fail("SKIP: event-posting permission unavailable; no permission requested and no events sent", 77)
     }
@@ -56,17 +56,22 @@ func click(_ pid: pid_t, _ window: Window, _ point: CGPoint) {
 func events(_ path: String) -> String { (try? String(contentsOfFile: path, encoding: .utf8)) ?? "" }
 
 let args = CommandLine.arguments
-if args.count == 2 && args[1] == "preflight" { preflight(); print("ok: one display and event-posting permission"); exit(0) }
+if args.count == 2 && args[1] == "preflight" { preflight(); print("ok: active display and event-posting permission"); exit(0) }
 guard args.count == 4, args[1] == "run", let pid = Int32(args[2]), pid > 1 else { fail("invalid arguments", 2) }
 preflight()
 let path = args[3]
-var bar: Window?
-waitUntil("fixture bar window") {
+var bars: [Window] = []
+waitUntil("fixture bar windows") {
     let found = windows(pid).filter { $0.bounds.width > 200 && $0.bounds.height < 100 }
-    if found.count == 1 { bar = found[0]; return true }
+    if found.count >= NSScreen.screens.count {
+        bars = found.sorted { $0.id < $1.id }
+        return true
+    }
     return false
 }
-let owner = bar!
+let barIDs = Set(bars.map(\.id))
+let owner = bars[0]
+func transientWindows() -> [Window] { windows(pid).filter { !barIDs.contains($0.id) } }
 let point = CGPoint(x: owner.bounds.minX + 30, y: owner.bounds.midY)
 click(pid, owner, point)
 waitUntil("bar node click callback") {
@@ -75,18 +80,18 @@ waitUntil("bar node click callback") {
 }
 waitUntil("popup opens") {
     requirePointerOutside(pid)
-    return windows(pid).contains { $0.id != owner.id }
+    return !transientWindows().isEmpty
 }
 // A second click on the same item toggles the popup shut.
 click(pid, owner, point)
-waitUntil("popup closes on owner click") { windows(pid).allSatisfy { $0.id == owner.id } }
+waitUntil("popup closes on owner click") { transientWindows().isEmpty }
 mouse(pid, .rightMouseDown, .right, point, owner)
 mouse(pid, .rightMouseUp, .right, point, owner)
 waitUntil("menu opens") {
     requirePointerOutside(pid)
-    return windows(pid).contains { $0.id != owner.id }
+    return !transientWindows().isEmpty
 }
 guard let escape = CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true) else { fail("cannot create Escape event") }
 escape.postToPid(pid)
-waitUntil("menu closes on Escape") { windows(pid).allSatisfy { $0.id == owner.id } }
+waitUntil("menu closes on Escape") { transientWindows().isEmpty }
 print("ok: callback target/action, popup toggle and menu Escape via PID-targeted synthetic events")
