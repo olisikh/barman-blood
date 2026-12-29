@@ -47,6 +47,17 @@ fn popup_interaction(session: SessionState, item_id: str, owner: u64) -> barman.
     }
 }
 
+fn plugin_pointer_event(spec: barman.bar_interaction.EventSpec) -> barman.plugin_runtime.EventSpec {
+    barman.plugin_runtime.EventSpec {
+        kind: spec.kind.clone(), item: clone_opt_str(spec.item), target: clone_opt_str(spec.target),
+        action: clone_opt_str(spec.action), button: spec.button, modifiers: spec.modifiers.clone(),
+    }
+}
+fn send_pointer_events(move plugins: barman.live_plugins.Set, events: [barman.bar_interaction.EventSpec]) -> barman.live_plugins.Set {
+    let current = plugins
+    for event in events { current = barman.live_plugins.dispatch(move current, plugin_pointer_event(event)) }
+    current
+}
 fn handle_input(mut session: SessionState, move plugins: barman.live_plugins.Set, input: barman.bar_interaction.Input) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let current = plugins
     let outcome: Result<(), str> = .Ok(())
@@ -55,15 +66,7 @@ fn handle_input(mut session: SessionState, move plugins: barman.live_plugins.Set
     for effect in effects {
         match effect {
             .Dispatch(spec) => {
-                let plugin_event = barman.plugin_runtime.EventSpec {
-                    kind: spec.kind.clone(),
-                    item: clone_opt_str(spec.item),
-                    target: clone_opt_str(spec.target),
-                    action: clone_opt_str(spec.action),
-                    button: spec.button,
-                    modifiers: spec.modifiers.clone(),
-                }
-                let (next, result) = dispatch_spec(mut session, move current, plugin_event)
+                let (next, result) = dispatch_spec(mut session, move current, plugin_pointer_event(spec))
                 current = next
                 match result {
                     .Ok(_) => (),

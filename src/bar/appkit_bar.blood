@@ -39,6 +39,14 @@ extern service ObjC {
     @c_symbol("barman_unconstrained_bar_rect")
     fn constrain_rect_address() -> std.ffi.CFn<fn(u64, u64, move Rect, u64) -> Rect>;
     fn add_method(class: u64, selector: u64, implementation: std.ffi.CFn<fn(u64, u64, move Rect, u64) -> Rect>, encoding: u64) -> i8 = "class_addMethod"
+    @c_symbol("barman_popup_accepts_first_mouse")
+    fn accepts_first_mouse_address() -> std.ffi.CFn<fn(u64, u64, u64) -> i8>;
+    fn add_first_mouse_method(class: u64, selector: u64, implementation: std.ffi.CFn<fn(u64, u64, u64) -> i8>, encoding: u64) -> i8 = "class_addMethod"
+    @c_symbol("barman_popup_hit_test")
+    fn popup_hit_test_address() -> std.ffi.CFn<fn(u64, u64, move Point) -> u64>;
+    fn add_hit_test_method(class: u64, selector: u64, implementation: std.ffi.CFn<fn(u64, u64, move Point) -> u64>, encoding: u64) -> i8 = "class_addMethod"
+    fn bool_with_id(receiver: u64, selector: u64, value: u64) -> i8 = "objc_msgSend"
+    fn id_with_point(receiver: u64, selector: u64, move point: Point) -> u64 = "objc_msgSend"
     fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
     fn send_id(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
     fn send_size(receiver: u64, selector: u64) -> Size = "objc_msgSend"
@@ -74,6 +82,9 @@ extern service ObjC {
     fn send_f64_id(receiver: u64, selector: u64, value: f64) -> u64 = "objc_msgSend"
     fn send_font(receiver: u64, selector: u64, name: u64, size: f64) -> u64 = "objc_msgSend"
     fn send_color(receiver: u64, selector: u64, red: f64, green: f64, blue: f64, alpha: f64) -> u64 = "objc_msgSend"
+    fn make_mouse_event(class: u64, selector: u64, kind: u64, move location: Point, flags: u64, timestamp: f64, window: i64, context: u64, event_number: i64, click_count: i64, pressure: f32) -> u64 = "objc_msgSend"
+    fn make_key_event(class: u64, selector: u64, kind: u64, move location: Point, flags: u64, timestamp: f64, window: i64, context: u64, characters: u64, unmodified: u64, repeating: i8, key_code: u16) -> u64 = "objc_msgSend"
+    fn post_local_event(app: u64, selector: u64, event: u64, at_start: i8) = "objc_msgSend"
     fn send_next_event(receiver: u64, selector: u64, mask: u64, date: u64, mode: u64, dequeue: i8) -> u64 = "objc_msgSend"
     fn send_symbol(receiver: u64, selector: u64, name: u64, description: u64) -> u64 = "objc_msgSend"
     fn send_id_arg(receiver: u64, selector: u64, value: u64) -> u64 = "objc_msgSend"
@@ -801,6 +812,29 @@ pub fn next_event() -> Option<NativeEvent> needs { ObjC, std.Unsafe } {
     .Some(NativeEvent { handle: event, kind, window, x: location.x, y: location.y, modifiers })
 }
 
+/// Native integration-test input. NSApplication's local queue never posts to
+/// WindowServer or changes global pointer location or pressed-button state.
+pub fn queue_local_mouse_event(window: u64, kind: u64, location: Point) -> bool needs { ObjC } {
+    let app = ObjC.send_id(ObjC.get_class(c"NSApplication"), ObjC.selector(c"sharedApplication"))
+    let number = ObjC.send_unsigned(window, ObjC.selector(c"windowNumber")).to_i64()
+    if app == 0 || number <= 0 { return false }
+    let event = ObjC.make_mouse_event(ObjC.get_class(c"NSEvent"), ObjC.selector(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"), kind, move location, 0, 0.0, number, 0, 0, 1, 0.0)
+    if event == 0 { return false }
+    ObjC.post_local_event(app, ObjC.selector(c"postEvent:atStart:"), event, 1)
+    true
+}
+
+pub fn queue_local_escape(window: u64) -> bool needs { ObjC } {
+    let app = ObjC.send_id(ObjC.get_class(c"NSApplication"), ObjC.selector(c"sharedApplication"))
+    let number = ObjC.send_unsigned(window, ObjC.selector(c"windowNumber")).to_i64()
+    if app == 0 || number <= 0 { return false }
+    let empty = ObjC.send_cstr_id(ObjC.get_class(c"NSString"), ObjC.selector(c"stringWithUTF8String:"), c"")
+    let event = ObjC.make_key_event(ObjC.get_class(c"NSEvent"), ObjC.selector(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"), 10, Point { x: 0.0, y: 0.0 }, 0, 0.0, number, 0, empty, empty, 0, 53)
+    if event == 0 { return false }
+    ObjC.post_local_event(app, ObjC.selector(c"postEvent:atStart:"), event, 1)
+    true
+}
+
 pub fn send_event(handle: u64) needs { ObjC } {
     if handle == 0 { return }
     let app_class = ObjC.get_class(c"NSApplication")
@@ -845,6 +879,41 @@ pub fn set_label_text(view: u64, text: str, foreground: str) needs { ObjC, std.m
     ObjC.send_void_id(view, ObjC.selector(c"setTextColor:"), ns_color(foreground))
 }
 
+// Host hit testing owns pointer routing. Returning the root avoids native
+// child views swallowing a popup's first click while another app is active.
+@c_fn("barman_popup_accepts_first_mouse")
+pub fn popup_accepts_first_mouse(receiver: u64, method: u64, event: u64) -> i8 {
+    let _ = (receiver, method, event)
+    1
+}
+
+@c_fn("barman_popup_hit_test")
+pub fn popup_hit_test(receiver: u64, method: u64, move point: Point) -> u64 {
+    let _ = (method, point)
+    receiver
+}
+
+fn popup_content_class() -> u64 needs { ObjC } {
+    let existing = ObjC.get_class(c"BarmanBloodPopupContent")
+    if existing != 0 { return existing }
+    let base = ObjC.get_class(c"NSView")
+    if base == 0 { return 0 }
+    let first = ObjC.selector(c"acceptsFirstMouse:")
+    let hit = ObjC.selector(c"hitTest:")
+    let first_method = ObjC.instance_method(base, first)
+    let hit_method = ObjC.instance_method(base, hit)
+    if first_method == 0 || hit_method == 0 { return 0 }
+    let subclass = ObjC.alloc_class(base, c"BarmanBloodPopupContent", 0)
+    if subclass == 0 { return 0 }
+    if ObjC.add_first_mouse_method(subclass, first, ObjC.accepts_first_mouse_address(), ObjC.method_encoding(first_method)) == 0 ||
+       ObjC.add_hit_test_method(subclass, hit, ObjC.popup_hit_test_address(), ObjC.method_encoding(hit_method)) == 0 {
+        ObjC.dispose_class(subclass)
+        return 0
+    }
+    ObjC.register_class(subclass)
+    subclass
+}
+
 /// Open a borderless popup panel at an arbitrary screen frame.
 pub fn open_popup(frame: Rect, background: str) -> u64 needs { ObjC, std.Unsafe } fails { AppKitError } {
     require_main_thread(ObjC.main_thread() != 0)?
@@ -853,12 +922,23 @@ pub fn open_popup(frame: Rect, background: str) -> u64 needs { ObjC, std.Unsafe 
     let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
     require_handle(app, .MissingApplication)?
     ObjC.send_void_i64(app, ObjC.selector(c"setActivationPolicy:"), 1)
-    let panel_class = ObjC.get_class(c"NSPanel")
+    let view_class = popup_content_class()
+    require_handle(view_class, .InitializationFailed)?
+    let panel_class = bar_panel_class()
     require_handle(panel_class, .MissingPanelClass)?
     let allocated = ObjC.send_id(panel_class, ObjC.selector(c"alloc"))
     require_handle(allocated, .AllocationFailed)?
+    let size = frame.size
     let window = ObjC.send_alloc_window(allocated, ObjC.selector(c"initWithContentRect:styleMask:backing:defer:"), move frame, 128, 2, false)
     require_handle(window, .InitializationFailed)?
+    let view = ObjC.send_id(view_class, ObjC.selector(c"alloc"))
+    let root = ObjC.send_alloc_view(view, ObjC.selector(c"initWithFrame:"), Rect { origin: Point { x: 0.0, y: 0.0 }, size })
+    if root == 0 {
+        ObjC.send_close(window, ObjC.selector(c"release"))
+        fail .InitializationFailed
+    }
+    ObjC.send_void_id(window, ObjC.selector(c"setContentView:"), root)
+    ObjC.send_close(root, ObjC.selector(c"release"))
     ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 4)
     ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
     ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
@@ -1026,6 +1106,23 @@ test "native bar panels stay unlisted until explicitly shown" {
             assert ObjC.read_bool(panel, ObjC.selector(c"isOpaque")) == 0
             show_window(panel)
             assert ObjC.read_bool(panel, ObjC.selector(c"isVisible")) != 0
+        }
+    }
+}
+
+
+test "native popup root accepts first mouse and owns all child hits" {
+    provide { std.Unsafe } {
+        provide { ObjC } {
+            let screens = screen_infos(true)
+            if screens.is_empty() { return }
+            let frame = Rect { origin: screens[0].visible.origin, size: Size { width: 80.0, height: 24.0 } }
+            let panel = open_popup(frame, "#1e1e1e")?
+            defer { close(panel) catch { _ => () } }
+            let root = ObjC.send_id(panel, ObjC.selector(c"contentView"))
+            assert root != 0
+            assert ObjC.bool_with_id(root, ObjC.selector(c"acceptsFirstMouse:"), 0) != 0
+            assert ObjC.id_with_point(root, ObjC.selector(c"hitTest:"), Point { x: 3.0, y: 7.0 }) == root
         }
     }
 }

@@ -240,15 +240,19 @@ fn popup_hover_selection(panels: [Panel], hit: Option<Selection>, popup_open: bo
     .None
 }
 
-fn dispatch_selection(selection: Selection, kind: str, button: Option<u32>, modifiers: Vec<str>) -> Effect {
-    Effect.Dispatch(EventSpec {
+pub fn selection_event(selection: Selection, kind: str, button: Option<u32>, modifiers: Vec<str>) -> EventSpec {
+    EventSpec {
         kind: kind.clone(),
         item: .Some(selection.item.clone()),
         target: clone_opt_str(selection.node_id),
         action: clone_opt_str(selection.action),
         button,
         modifiers: modifiers.clone(),
-    })
+    }
+}
+
+fn dispatch_selection(selection: Selection, kind: str, button: Option<u32>, modifiers: Vec<str>) -> Effect {
+    Effect.Dispatch(selection_event(selection, kind, button, modifiers))
 }
 
 fn push_redraw_id(mut ids: Vec<str>, id: str) {

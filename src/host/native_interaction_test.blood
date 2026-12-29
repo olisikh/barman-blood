@@ -1,0 +1,118 @@
+namespace barman.host_session
+
+test "native event queue opens a popup and topology reconciliation preserves only valid windows" {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } {
+        provide { std.sys.SystemProcess, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena } {
+            let executable = std.sys.Env.var("BARMAN_TEST_HOST_BINARY")
+            let screens = barman.appkit_bar.screen_infos(true)
+            if screens.is_empty() {
+                // A requested live verification must not pass by skipping.
+                assert executable.is_none()
+                return
+            }
+            let raw = toml.parse("id='item'\ncontent={type='text', text='Native pointer fixture', action='open', id='bar-node'}\nmenu=[{id='action', title='Select'}]\npopup={trigger='click', content={type='text', text='Popup fixture', action='select', id='popup-node'}}\n") ?? .Bool(false)
+            let .Ok(item) = barman.content_model.parse_item_declaration(raw) else { assert false; return }
+            let report = barman.local_inspection.Inspection {
+                packages: 1, visible_items: 1, plugin_ids: ["fixture"], items: [("fixture.item", item)],
+                groups: [["fixture.item"], [], []], package_reports: [], package_errors: [], layout_error: .None, configuration_errors: [],
+            }
+            let prepared = barman.host_config.PreparedConfig {
+                sheet: barman.style_sheet.empty(), report, bar: barman.bar_config.defaults(),
+                theme: barman.style_model.empty_theme(), item_configs: [], entries: [],
+            }
+            let temp = std.r#test.TempDir.with_prefix("barman-native-pointer")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = temp.join("package")?
+            let events = temp.join("events")?
+            // Nix's isolated unit runner need not have access to a packaged
+            // executable. The integration gate supplies an absolute path.
+            let started = if executable is .Some(path) {
+                std.sys.Fs.create_dir(root.clone())?
+                std.sys.write_text("${root}/plugin.toml", "id='fixture'\nversion='1'\napi_version=1\n")?
+                std.sys.write_text("${root}/init.lua", "local function record(e) local f=assert(io.open([[${events}]],'a')); f:write(e.type,'|',e.item or '','|',e.target or '','|',e.action or '','\\n'); f:close() end; return {items={{id='item',content={type='text',text='test'}}}, handlers={item={click=record, hover_enter=record, hover_leave=record}}}")?
+                barman.live_plugins.load_from(path, [barman.live_plugins.Spec { id: "fixture", path: root.clone(), settings: .None, item_ids: ["item"] }])
+            } else { barman.live_plugins.load([]) }
+            let .Ok(peers) = move started else { assert false; return }
+            let result = assemble_session("native fixture", prepared, true, move peers)
+            let .Ok(session) = move result else { assert false; return }
+            show(session)
+            let Session { state, plugins } = move session
+            defer close(move Session { state, plugins })
+            let bar = state.panels[0].clone()
+            let placed = bar.items[0].clone()
+            let local = barman.appkit_bar.Point { x: placed.box_x + placed.box_width / 2.0, y: bar.frame.height / 2.0 }
+            // Go through the real AppKit queue and native event translation.
+            assert barman.appkit_bar.queue_local_mouse_event(bar.window, 1, local)
+            let (next, pointer) = drain_native_events(mut state, move plugins)
+            plugins = next
+            assert pointer.is_ok() && state.state.pressed.is_some()
+            assert barman.appkit_bar.queue_local_mouse_event(bar.window, 2, local)
+            let (next, pointer) = drain_native_events(mut state, move plugins)
+            plugins = next
+            assert pointer.is_ok()
+            assert state.state.popup is .Some(open) && open.panel == bar.window
+            assert sync_popup(mut state).is_ok()
+            let .Some(popup) = state.popup.clone() else { assert false; return }
+            assert popup.window != 0 && popup.window != bar.window
+            // Run the same hover/pressed sampling used by the pump with
+            // explicit coordinates instead of moving the system pointer.
+            let within = barman.appkit_bar.Point { x: popup.frame.x + popup.frame.width / 2.0, y: popup.frame.y + popup.frame.height / 2.0 }
+            let outside = barman.appkit_bar.Point { x: -100000.0, y: -100000.0 }
+            let (next, hovered) = apply_pointer_sample(mut state, move plugins, within, 0, 100)
+            plugins = next
+            assert hovered.is_ok() && state.popup_inside
+            assert state.state.hovered_popup is .Some(hit) && hit.action == .Some("select")
+            let (next, left) = apply_pointer_sample(mut state, move plugins, outside, 0, 200)
+            plugins = next
+            assert left.is_ok() && !state.popup_inside && state.state.hovered_popup.is_none()
+            let (next, hovered) = apply_pointer_sample(mut state, move plugins, within, 0, 300)
+            plugins = next
+            assert hovered.is_ok() && state.state.hovered_popup.is_some()
+            // A work-area-only change keeps the same bar and popup. A changed
+            // topology closes transient windows and drops obsolete hit state.
+            let bounds = screens.clone()
+            bounds[0].visible.size.height = bounds[0].visible.size.height - 1.0
+            assert reconcile_screens(mut state, bounds.view_of()).is_empty()
+            assert state.panels[0].window == bar.window && state.popup_dirty
+            assert sync_popup(mut state).is_ok()
+            assert state.popup is .Some(updated) && updated.window == popup.window
+            let reset = reconcile_screens(mut state, [])
+            assert reset.len() == 1 && reset[0].kind == "hover_leave" && reset[0].action == .Some("select")
+            plugins = send_pointer_events(move plugins, reset.view_of())
+            assert state.panels.is_empty() && state.popup.is_none() && state.state.popup.is_none()
+            assert state.state.hovered.is_none() && state.state.pressed.is_none()
+            assert reconcile_screens(mut state, screens.view_of()).is_empty()
+            assert state.panels.len() == screens.len()
+            assert state.panels[0].items.len() == 1
+            let replacement = state.panels[0].window
+            assert barman.appkit_bar.queue_local_mouse_event(replacement, 3, local)
+            let (next, context_menu) = drain_native_events(mut state, move plugins)
+            plugins = next
+            assert context_menu.is_ok() && state.state.menu.is_some()
+            sync_menu(mut state)
+            let .Some(menu) = state.menu.clone() else { assert false; return }
+            assert barman.appkit_bar.queue_local_escape(menu.window)
+            let (next, escape) = drain_native_events(mut state, move plugins)
+            plugins = next
+            assert escape.is_ok() && state.state.menu.is_none()
+            sync_menu(mut state)
+            assert state.menu.is_none()
+            if executable.is_some() {
+                let complete = false
+                for _ in 0..400 {
+                    let (next, applied) = collect_plugin_updates(mut state, move plugins)
+                    plugins = next
+                    assert applied.is_ok()
+                    let log = std.sys.Fs.read_text(events) catch { _ => "" }
+                    if log.contains("click|item|bar-node|open\n") &&
+                        log.contains("hover_enter|item|popup-node|select\nhover_leave|item|popup-node|select\nhover_enter|item|popup-node|select\nhover_leave|item|popup-node|select\n") {
+                        complete = true
+                        break
+                    }
+                    std.time.sleep(std.time.Duration { ns: 10_000_000 })
+                }
+                assert complete
+            }
+        }
+    }
+}

@@ -28,6 +28,12 @@ pub struct Spec { pub id: str, pub path: str, pub settings: Option<toml.Value>, 
 
 pub fn load(specs: [Spec]) -> Result<Set, str> needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
     let executable = std.os.self_path() catch { _ => return .Err("cannot resolve the plugin worker executable") }
+    load_from(executable, specs)
+}
+
+/// Start peers from a fixed executable. Production passes its self path;
+/// native tests can pass the actual packaged binary rather than their runner.
+pub fn load_from(executable: str, specs: [Spec]) -> Result<Set, str> needs { std.sys.Process, std.sys.Clock } {
     let peers = Vec.new_linear<Peer>()
     let failed: Vec<str> = []
     for spec in specs {
