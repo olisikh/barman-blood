@@ -1,0 +1,3 @@
+packages = ["./pointer"]
+[layout]
+left = ["pointer.widget"]
