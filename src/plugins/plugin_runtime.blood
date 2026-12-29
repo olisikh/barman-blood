@@ -89,7 +89,7 @@ fn lua_quote(text: str) -> str {
         else if b == '\n' { out.push_str("\\n") }
         else if b == '\r' { out.push_str("\\r") }
         else if b == '\t' { out.push_str("\\t") }
-        else if b < 0x20 { out.push_str("\\") ; out.push_hex(b.to_u64(), 3, .Lower) }
+        else if b < 0x20 { out.push_str("\\x"); out.push_hex(b.to_u64(), 2, .Lower) }
         else { out.push_byte(b) }
     }
     out.push_byte('"')
@@ -200,6 +200,14 @@ fn read_items(mut plugin: barman.LuaPlugin, id: str) -> Result<Vec<barman.conten
     let items = match barman.content_model.parse_item_declarations(converted) {
         .Ok(value) => value,
         .Err(message) => return .Err("plugin `${id}` has invalid declaration: deserialize error: ${message}"),
+    }
+    for item in items {
+        if item.display is .Some(selector) && selector.trim().is_empty() {
+            return .Err("plugin `${id}` has invalid declaration: item `${item.id}` display must be non-empty")
+        }
+        if menu_error(item.menu.view_of(), true) is .Some(message) {
+            return .Err("plugin `${id}` has invalid declaration: item `${item.id}` ${message}")
+        }
     }
     if validate_handlers(mut plugin, items.view_of()) is .Err(message) {
         return .Err("plugin `${id}` has invalid declaration: ${message}")
@@ -385,19 +393,25 @@ fn validate_update(update: barman.content_model.ItemUpdate, items: [barman.conte
             }
         }
     }
-    if update.menu is .Some(menu) {
-        for entry in menu {
-            if entry.separator && (entry.id is .Some(_) || entry.title is .Some(_)) {
-                return .Err("event update `${update.id}` separator must not have id or title")
-            }
-            if !entry.separator {
-                let missing_id = match entry.id { .Some(id) => id.is_empty(), .None => true }
-                let missing_title = match entry.title { .Some(title) => title.is_empty(), .None => true }
-                if missing_id || missing_title { return .Err("event update `${update.id}` menu entries need id and title") }
-            }
-        }
+    if update.menu is .Some(menu) && menu_error(menu.view_of(), false) is .Some(message) {
+        return .Err("event update `${update.id}` ${message}")
     }
     .Ok(())
+}
+
+fn menu_error(menu: [barman.content_model.MenuItemSpec], declaration: bool) -> Option<str> {
+    for entry in menu {
+        if entry.separator {
+            if entry.id.is_some() || entry.title.is_some() {
+                return .Some(if declaration { "separator must not have an id or title" } else { "separator must not have id or title" })
+            }
+        } else {
+            let missing_id = (entry.id ?? "").is_empty()
+            let missing_title = (entry.title ?? "").is_empty()
+            if missing_id || missing_title { return .Some("menu entries need id and title") }
+        }
+    }
+    .None
 }
 
 /// Decode and validate a callback result, retaining its checked TOML representation.

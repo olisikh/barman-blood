@@ -370,6 +370,46 @@ border = { color = '#884422' }
 TOML
 check config check --config "$work/selector-border-resolved.toml"
 check config view --config "$work/selector-border-resolved.toml" --effective --json
+# Lua's empty tables must decode according to the receiving field, and
+# settings preserve exact string bytes when materialized in a Lua state.
+mkdir -p "$work/empty-map-plugin"
+printf "id='empty-map'\nversion='1'\napi_version=1\n" > "$work/empty-map-plugin/plugin.toml"
+cat > "$work/empty-map-plugin/init.lua" <<'LUA'
+return {
+  init = function(settings)
+    local value = settings.control
+    assert(#value == 4 and string.byte(value, 1) == 27 and string.byte(value, 2) == 52
+      and string.byte(value, 3) == 31 and string.byte(value, 4) == 102)
+  end,
+  items = {{
+    id='time', style={}, states={}, menu={}, classes={},
+    content={type='row', children={{type='text', text='ready', style={}, states={}}}},
+    popup={style={}, states={}, content={type='text', text='popup'}},
+  }},
+}
+LUA
+cat > "$work/empty-maps.toml" <<'TOML'
+packages = ['./empty-map-plugin']
+[plugins.empty-map]
+control = "\u001b4\u001ff"
+[layout]
+left = ['empty-map.time']
+TOML
+check config check --config "$work/empty-maps.toml"
+check config view --config "$work/empty-maps.toml" --effective --json
+for name in display menu separator; do
+  mkdir -p "$work/lua-$name"
+  printf "id='strict'\nversion='1'\napi_version=1\n" > "$work/lua-$name/plugin.toml"
+  case "$name" in
+    display) field="display=' '" ;;
+    menu) field="menu={{title='Open'}}" ;;
+    separator) field="menu={{separator=true,id='invalid'}}" ;;
+  esac
+  printf "return {items={{id='time',content={type='text',text='ready'},%s}}}\n" "$field" > "$work/lua-$name/init.lua"
+  printf "packages=['./lua-%s']\n[layout]\nleft=['strict.time']\n" "$name" > "$work/lua-$name.toml"
+  check config check --config "$work/lua-$name.toml"
+  check config view --config "$work/lua-$name.toml" --effective --json
+done
 if [ "$mismatches" -ne 0 ]; then
   printf '%s CLI comparison(s) diverged\n' "$mismatches" >&2
   exit 1
