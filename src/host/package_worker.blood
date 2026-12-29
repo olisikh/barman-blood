@@ -97,14 +97,15 @@ pub fn prepare_payload(args: [str], reload: bool, startup: bool) -> str needs { 
     "\n${FRAME}${std.json.encode(reply)}\n"
 }
 
-fn prepare_reload(path: str, startup: bool) -> Result<barman.package_management.Candidate, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+fn prepare_reload(path: str, startup: bool) -> Result<barman.package_management.Candidate, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let snap = barman.config_snapshot.snapshot_layered(path)?
     let paths = match barman.package_sources.paths_for_config(path) { .Ok(paths) => paths, .Err(e) => return .Err(e.message) }
     let lock = barman.config_snapshot.read_optional(paths.lock)?
     let prepared = if startup {
         let layered = barman.config_layers.parse_at(snap.user ?? "", snap.defaults, path)?
         barman.core_config.validate_value(layered.value.clone())?
-        let inspection = barman.local_inspection.inspect_config_report(path, layered.value.clone())?
+        let probes = barman.startup_probes.collect(path, layered.value)?
+        let inspection = barman.local_inspection.inspect_startup(path, layered.value.clone(), probes)?
         barman.host_config.adopt(layered, inspection, false)?
     } else { barman.host_config.prepare(path, snap.user ?? "", snap.defaults, .None)? }
     .Ok(barman.package_management.Candidate {

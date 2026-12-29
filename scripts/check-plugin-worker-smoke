@@ -114,4 +114,33 @@ kill -TERM "$pid"
 wait "$pid"
 pid=
 [[ -f $work/shutdown ]]
-echo 'ok: native-blocked Lua plugin did not stall IPC or sibling ticks; worker state persisted, shutdown ran, and failed startup did not publish'
+# Independently time out one declaration probe and retain the other widget.
+mkdir "$work/blocked-init"
+printf "id='blocked-init'\nversion='1'\napi_version=1\n" >"$work/blocked-init/plugin.toml"
+cat > "$work/blocked-init/init.lua" <<'LUA'
+return { items={{id='item', content={type='text', text='slow init'}}},
+  init=function() os.execute('/bin/sleep 12') end,
+}
+LUA
+cat > "$work/initial.toml" <<'TOML'
+packages=['./blocked-init','./fast']
+[layout]
+left=['blocked-init.item','fast.item']
+TOML
+"$binary" server run --config "$work/initial.toml" >"$work/host.log" 2>&1 &
+pid=$!
+for ((i=0; i<160; i++)); do
+  if [[ -S $HOME/.config/barman/run/barman.sock ]]; then
+    "$binary" server plugins >"$work/initial.reply" 2>/dev/null || true
+    if grep -q '"failed"' "$work/initial.reply" && grep -q '"running"' "$work/initial.reply"; then break; fi
+  fi
+  sleep .1
+done
+grep -q '"blocked-init"' "$work/initial.reply"
+grep -q '"failed"' "$work/initial.reply"
+grep -q '"fast"' "$work/initial.reply"
+grep -q '"running"' "$work/initial.reply"
+kill -TERM "$pid"
+wait "$pid"
+pid=
+echo 'ok: native-blocked Lua plugin did not stall IPC or sibling ticks; worker state persisted, shutdown ran, failed startup did not publish, and a timed-out declaration kept healthy widgets'

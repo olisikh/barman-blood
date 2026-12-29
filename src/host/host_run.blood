@@ -261,7 +261,7 @@ fn stage_worker_reply(path: str, reply: Result<barman.package_worker.Reply, str>
     .Ok((replacement, publication))
 }
 
-const STARTUP_INSPECTION_TIMEOUT_NS: u64 = 10_000_000_000
+const STARTUP_INSPECTION_TIMEOUT_NS: u64 = 45_000_000_000
 
 /// Serve the starting snapshot while a helper inspects configuration. A
 /// plugin stuck in native init can no longer prevent status or stop responses.

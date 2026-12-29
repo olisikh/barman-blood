@@ -216,3 +216,72 @@ test "inline TOML escapes control characters and preserves floats" {
     let parsed = toml.parse("value = ${number}")?
     assert parsed.get("value") is .Some(.Float { .. })
 }
+
+pub const DECLARATION_VERB: str = "__barman_declare_worker"
+const DECLARATION_FRAME: str = "barman-declare-v1:"
+
+@derive(std.Json)
+struct DeclarationReply { id: str, version: str, items: Vec<str>, error: Option<str> }
+
+pub fn declaration_args(path: str, settings: Option<toml.Value>) -> Result<Vec<str>, str> {
+    let cmd = args(path, settings)?
+    cmd[0] = DECLARATION_VERB
+    .Ok(cmd)
+}
+
+/// One-shot declaration probe. A startup supervisor can bound each plugin's
+/// init independently and still include declarations from healthy siblings.
+pub fn declaration_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let result: Result<barman.plugin_runtime.PluginDeclaration, str> = if args.len() != 1 || args[0].len() > MAX_FRAME {
+        .Err("invalid declaration worker arguments")
+    } else { read_declaration(args[0]) }
+    let reply: DeclarationReply = match result {
+        .Ok(declaration) => {
+            let items: Vec<str> = []
+            for item in declaration.items { items.push(barman.effective_view.declaration_wire(item)) }
+            DeclarationReply { id: declaration.id.clone(), version: declaration.version.clone(), items, error: .None }
+        },
+        .Err(e) => DeclarationReply { id: "", version: "", items: [], error: .Some(e.clone()) },
+    }
+    let frame = "\n${DECLARATION_FRAME}${std.json.encode(reply)}\n"
+    if frame.len() > MAX_FRAME { return 1 }
+    std.sys.Stdio.write_out(frame) catch { _ => return 1 }
+    0
+}
+
+fn read_declaration(text: str) -> Result<barman.plugin_runtime.PluginDeclaration, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let launch = std.json.decode<Launch>(text) catch { _ => return .Err("invalid declaration worker request") }
+    let settings: Option<toml.Value> = match launch.settings {
+        .None => .None,
+        .Some(text) => {
+            let parsed = toml.parse(text) catch { _ => return .Err("invalid declaration worker settings") }
+            let .Some(value) = parsed.get("value") else { return .Err("missing declaration worker settings") }
+            .Some(value)
+        },
+    }
+    barman.plugin_runtime.load_declaration(launch.path, settings)
+}
+
+pub fn decode_declaration(data: std.bytes.Bytes, expected: str) -> Result<barman.plugin_runtime.PluginDeclaration, str> {
+    let reply: Option<DeclarationReply> = .None
+    let offset = 0u64
+    while offset < data.len() {
+        let .Some((line, cursor)) = barman.worker_next_line(data, offset)? else { break }
+        offset = cursor
+        if line.starts_with(DECLARATION_FRAME) {
+            if reply.is_some() { return .Err("declaration worker returned duplicate responses") }
+            let value = std.json.decode<DeclarationReply>(line[DECLARATION_FRAME.len()..]) catch { _ => return .Err("invalid declaration worker response") }
+            reply = .Some(value)
+        }
+    }
+    let .Some(result) = reply else { return .Err("declaration worker returned no response") }
+    if result.error is .Some(message) { return .Err(message.clone()) }
+    if result.id != expected { return .Err("unexpected plugin declaration ID") }
+    let items: Vec<barman.content_model.Item> = []
+    for encoded in result.items {
+        let parsed = toml.parse(encoded) catch { _ => return .Err("invalid worker item declaration") }
+        let .Some(value) = parsed.get("item") else { return .Err("missing worker item declaration") }
+        items.push(barman.content_model.parse_item_declaration(value)?)
+    }
+    .Ok(barman.plugin_runtime.PluginDeclaration { id: result.id, version: result.version, items })
+}

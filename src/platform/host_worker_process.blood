@@ -16,20 +16,26 @@ pub enum WorkerRead { Pending, Data, Eof }
 /// Start a process in its own group. The total accepted stdout is limited to
 /// `limit` bytes. `poll` may transiently read one stdlib chunk beyond this limit.
 pub fn worker_start(executable: str, args: Vec<str>, limit: u64) -> Result<HostWorkerProcess, str> needs { std.sys.Process } {
-    worker_start_impl(executable, args, limit, false)
+    worker_start_impl(executable, args, limit, false, true)
 }
 
 /// Start a persistent helper with a nonblocking stdin pipe as well as stdout.
 pub fn worker_duplex_start(executable: str, args: Vec<str>, limit: u64) -> Result<HostWorkerProcess, str> needs { std.sys.Process } {
-    worker_start_impl(executable, args, limit, true)
+    worker_start_impl(executable, args, limit, true, true)
 }
 
-fn worker_start_impl(executable: str, args: Vec<str>, limit: u64, duplex: bool) -> Result<HostWorkerProcess, str> needs { std.sys.Process } {
+/// Keep startup probes in the preparation supervisor's process group, so
+/// cancelling that supervisor also terminates all unfinished probes.
+pub fn worker_probe_start(executable: str, args: Vec<str>, limit: u64) -> Result<HostWorkerProcess, str> needs { std.sys.Process } {
+    worker_start_impl(executable, args, limit, false, false)
+}
+
+fn worker_start_impl(executable: str, args: Vec<str>, limit: u64, duplex: bool, own_group: bool) -> Result<HostWorkerProcess, str> needs { std.sys.Process } {
     if executable.len == 0 || executable.byte(0) != 47 { return .Err("worker executable must be absolute") }
     let cmd = std.sys.command(executable)
     for arg in args { std.sys.arg(mut cmd, arg) }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: if duplex { .Pipe } else { .Null }, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        stdin: if duplex { .Pipe } else { .Null }, stdout: .Capture, stderr: .Null, own_group, reset_sigpipe: true,
     }) catch { e => { return .Err("worker spawn failed: ${e}") } }
     .Ok(HostWorkerProcess { child, received: 0, limit })
 }

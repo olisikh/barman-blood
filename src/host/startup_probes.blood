@@ -1,0 +1,94 @@
+namespace barman.startup_probes
+
+const CONCURRENCY: u64 = 16
+const PROBE_TIMEOUT_NS: u64 = 10_000_000_000
+const BATCH_TIMEOUT_NS: u64 = 38_000_000_000
+
+linear struct Job {
+    process: barman.HostWorkerProcess
+    path: str
+    id: str
+    data: std.bytes.Bytes
+    deadline: u64
+}
+
+/// The startup supervisor resolves healthy and failed declarations separately.
+/// No probe owns the live host or a publication. One blocked native init only
+/// consumes one of the bounded lanes until its deadline.
+pub fn collect(path: str, value: toml.Value) -> Result<Vec<barman.local_inspection.Probe>, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let specs = barman.local_inspection.startup_specs(path, value)?
+    let executable = std.os.self_path() catch { _ => return .Err("cannot resolve the declaration worker executable") }
+    let probes: Vec<barman.local_inspection.Probe> = []
+    let active = Vec.new_linear<Job>()
+    let index = 0u64
+    let batch_deadline = std.sys.Clock.now() + BATCH_TIMEOUT_NS
+    while index < specs.len() || !active.is_empty() {
+        let now = std.sys.Clock.now()
+        let next = Vec.new_linear<Job>()
+        for job in move active {
+            let progress = step(move job, now, mut probes)
+            match move progress { .Some(job) => next.push_linear(move job), .None => () }
+        }
+        active = next
+        while index < specs.len() && active.len() < CONCURRENCY {
+            let spec = specs[index].clone()
+            index += 1
+            if now >= batch_deadline {
+                probes.push(barman.local_inspection.Probe { path: spec.path.clone(), declaration: .Err("startup inspection batch deadline exceeded") })
+                continue
+            }
+            let args = match barman.plugin_worker.declaration_args(spec.path, spec.settings) {
+                .Ok(args) => args,
+                .Err(error) => { probes.push(barman.local_inspection.Probe { path: spec.path.clone(), declaration: .Err(error.clone()) }); continue },
+            }
+            let started = barman.worker_probe_start(executable, args, barman.plugin_worker.MAX_FRAME)
+            match move started {
+                .Ok(process) => active.push_linear(move Job { process, path: spec.path.clone(), id: spec.id.clone(), data: std.bytes.Bytes.new(), deadline: std.num.min(batch_deadline, now + PROBE_TIMEOUT_NS) }),
+                .Err(error) => probes.push(barman.local_inspection.Probe { path: spec.path.clone(), declaration: .Err(error.clone()) }),
+            }
+        }
+        if !active.is_empty() { std.time.sleep(std.time.Duration { ns: 5_000_000 }) }
+    }
+    for job in move active {
+        let Job { process, path: _, id: _, data: _, deadline: _ } = move job
+        barman.worker_cancel(move process)
+    }
+    .Ok(probes)
+}
+
+fn step(move job: Job, now: u64, mut probes: Vec<barman.local_inspection.Probe>) -> Option<Job> needs { std.sys.Process } {
+    let Job { process, path, id, data, deadline } = move job
+    if now >= deadline {
+        barman.worker_cancel(move process)
+        probes.push(barman.local_inspection.Probe { path, declaration: .Err("plugin declaration startup timed out") })
+        return .None
+    }
+    let read = match barman.worker_poll(mut process, mut data) {
+        .Ok(read) => read,
+        .Err(error) => {
+            barman.worker_cancel(move process)
+            probes.push(barman.local_inspection.Probe { path, declaration: .Err(error.clone()) })
+            return .None
+        },
+    }
+    if read is .Eof {
+        match barman.worker_try_wait(mut process) {
+            .Ok(.Some(_)) => {
+                let result = match barman.worker_finish(move process) {
+                    .Ok(.Code { code }) if code == 0 => barman.plugin_worker.decode_declaration(data, id),
+                    .Ok(_) => Result<barman.plugin_runtime.PluginDeclaration, str>.Err("plugin declaration worker exited unsuccessfully"),
+                    .Err(error) => Result<barman.plugin_runtime.PluginDeclaration, str>.Err(error.clone()),
+                }
+                probes.push(barman.local_inspection.Probe { path, declaration: result })
+                return .None
+            },
+            .Err(error) => {
+                barman.worker_cancel(move process)
+                probes.push(barman.local_inspection.Probe { path, declaration: .Err(error.clone()) })
+                return .None
+            },
+            .Ok(.None) => (),
+        }
+    }
+    .Some(Job { process, path, id, data, deadline })
+}

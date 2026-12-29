@@ -101,6 +101,37 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
 }
 
 pub fn inspect_config_with(config_path: str, move value: toml.Value, lock: Option<barman.package_lock.LockFile>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    inspect_resolved(config_path, move value, lock, .None)
+}
+
+pub struct Probe { pub path: str, pub declaration: Result<barman.plugin_runtime.PluginDeclaration, str> }
+
+/// Resolve paths first; missing files and bad manifests are still reported by
+/// ordinary inspection. Never call Lua on this orchestration path.
+pub fn startup_specs(path: str, value: toml.Value) -> Result<Vec<barman.live_plugins.Spec>, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let specs = parse_specs(value)?
+    let out: Vec<barman.live_plugins.Spec> = []
+    let seen = std.BTreeMap.new<str, bool>()
+    for spec in barman.package_spec.effective_packages(specs) {
+        let .Ok(resolved) = barman.git_packages.resolve_package(path, spec.source) else { continue }
+        if seen.contains(resolved) { continue }
+        let .Ok((_, manifest)) = barman.plugin_manifest.load(resolved) else { continue }
+        seen.insert(resolved.clone(), true)
+        out.push(barman.live_plugins.Spec { id: manifest.id.clone(), path: resolved, settings: plugin_settings(value, manifest.id) })
+    }
+    .Ok(out)
+}
+
+pub fn inspect_startup(config_path: str, move value: toml.Value, probes: Vec<Probe>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    inspect_resolved(config_path, move value, .None, .Some(probes.clone()))
+}
+
+fn find_probe(probes: [Probe], path: str) -> Result<barman.plugin_runtime.PluginDeclaration, str> {
+    for probe in probes { if probe.path == path { return probe.declaration.clone() } }
+    .Err("missing startup declaration result")
+}
+
+fn inspect_resolved(config_path: str, move value: toml.Value, lock: Option<barman.package_lock.LockFile>, probes: Option<Vec<Probe>>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let specs = parse_specs(value.clone())?
     let effective = barman.package_spec.effective_packages(specs.clone())
     let layout_items: Vec<barman.LayoutItem> = []
@@ -137,7 +168,11 @@ pub fn inspect_config_with(config_path: str, move value: toml.Value, lock: Optio
         let settings = plugin_settings(value.clone(), manifest.id.clone())
         if seen_packages.contains(manifest.id) { return .Err("duplicate package ID `${manifest.id}` in configuration") }
         seen_packages.insert(manifest.id.clone(), true)
-        let declaration = match barman.plugin_runtime.load_declaration(resolved.clone(), settings) {
+        let result = match probes {
+            .Some(prepared) => find_probe(prepared.view_of(), resolved),
+            .None => barman.plugin_runtime.load_declaration(resolved.clone(), settings),
+        }
+        let declaration = match result {
             .Ok(value) => value,
             .Err(message) => {
                 let full = "plugin `${manifest.id}` failed: ${message}"
