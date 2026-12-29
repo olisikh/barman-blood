@@ -103,7 +103,7 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
     let effective = barman.package_spec.effective_packages(specs.view_of())
     if id is .Some(id) {
         barman.package_progress.emit(mut progress, "Preparing plugin update...\n")
-        let report = barman.local_inspection.inspect_config(config_path.clone(), layered.value)?
+        let report = barman.local_inspection.inspect_config(config_path.clone(), layered)?
         let plugin_index: Option<u64> = .None
         for i in 0..report.plugin_ids.len() {
             if report.plugin_ids[i] == id { plugin_index = .Some(i) }
@@ -160,7 +160,7 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
             }
         }
         barman.package_progress.emit(mut progress, "Preparing plugin update...\n")
-        let before_report = barman.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+        let before_report = barman.local_inspection.inspect_config(config_path.clone(), layered)?
         let old_revs = original_lock.clone()
         let staged = original_lock.clone()
         for i in 0..repos.len() {

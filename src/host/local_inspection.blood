@@ -71,8 +71,8 @@ pub fn plugin_settings(value: toml.Value, id: str) -> Option<toml.Value> {
 
 /// Inspect effective packages and validate layout membership. Item declarations
 /// are obtained by running plugin init; inspection does not retain Lua states.
-pub fn inspect_config(config_path: str, value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
-    let report = inspect_config_report(config_path, value.clone())?
+pub fn inspect_config(config_path: str, layered: barman.config_layers.Layered) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let report = inspect_config_report(config_path, layered, .None)?
     match inspection_error(report.clone()) {
         .Some(message) => .Err(message),
         .None => .Ok(report),
@@ -96,12 +96,8 @@ pub fn inspection_error(report: Inspection) -> Option<str> {
     if combined.is_empty() { .None } else { .Some(combined) }
 }
 
-pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
-    inspect_config_with(config_path, move value, .None)
-}
-
-pub fn inspect_config_with(config_path: str, move value: toml.Value, lock: Option<barman.package_lock.LockFile>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
-    inspect_resolved(config_path, move value, lock, .None)
+pub fn inspect_config_report(config_path: str, layered: barman.config_layers.Layered, lock: Option<barman.package_lock.LockFile>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    inspect_resolved(config_path, layered, lock, .None)
 }
 
 pub struct Probe { pub path: str, pub declaration: Result<barman.plugin_runtime.PluginDeclaration, str> }
@@ -162,8 +158,8 @@ pub fn startup_specs(path: str, value: toml.Value) -> Result<Vec<StartupSpec>, s
     }
     .Ok(out)
 }
-pub fn inspect_startup(config_path: str, move value: toml.Value, probes: Vec<Probe>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
-    inspect_resolved(config_path, move value, .None, .Some(probes.clone()))
+pub fn inspect_startup(config_path: str, layered: barman.config_layers.Layered, probes: Vec<Probe>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    inspect_resolved(config_path, layered, .None, .Some(probes.clone()))
 }
 
 fn find_probe(probes: [Probe], path: str) -> Result<barman.plugin_runtime.PluginDeclaration, str> {
@@ -171,7 +167,8 @@ fn find_probe(probes: [Probe], path: str) -> Result<barman.plugin_runtime.Plugin
     .Err("missing startup declaration result")
 }
 
-fn inspect_resolved(config_path: str, move value: toml.Value, lock: Option<barman.package_lock.LockFile>, probes: Option<Vec<Probe>>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+fn inspect_resolved(config_path: str, layered: barman.config_layers.Layered, lock: Option<barman.package_lock.LockFile>, probes: Option<Vec<Probe>>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let value = layered.value.clone()
     let item_visible = std.BTreeMap.new<str, bool>()
     let all_items = std.BTreeMap.new<str, barman.content_model.Item>()
     let seen_packages = std.BTreeMap.new<str, bool>()
@@ -236,21 +233,28 @@ fn inspect_resolved(config_path: str, move value: toml.Value, lock: Option<barma
             all_items.insert(qualified, item.clone())
         }
     }
+    let item_errors: Vec<str> = []
     if !unknown_manifest_failure && value.get("plugins") is .Some(raw_plugins) {
         let .Table(entries) = raw_plugins else { return .Err("plugins must be a TOML table") }
+        let unknown = std.BTreeMap.new<str, bool>()
         for entry in entries {
-            if !seen_packages.contains(entry.key) {
-                return .Err("settings supplied for package `${entry.key}` which is not listed in `packages`")
+            if !seen_packages.contains(entry.key) && !layered.default_only_plugins.contains(entry.key.clone()) {
+                unknown.insert(entry.key.clone(), true)
             }
         }
+        for (id, _) in unknown.entries_cloned() {
+            item_errors.push("settings supplied for package `${id}` which is not listed in `packages`")
+        }
     }
-    let item_errors: Vec<str> = []
     if value.get("items") is .Some(raw_items) {
         let .Table(item_entries) = raw_items else { return .Err("items must be a TOML table") }
         for entry in item_entries {
             let key = entry.key.clone()
             let matching = all_items.get_view(key)
-            if matching.is_none() { item_errors.push("item configuration `${key}` does not match a configured item"); continue }
+            if matching.is_none() {
+                if !layered.default_only_items.contains(key.clone()) { item_errors.push("item configuration `${key}` does not match a configured item") }
+                continue
+            }
             let config = match barman.content_model.parse_item(entry.value.clone()) {
                 .Ok(value) => value,
                 .Err(message) => { item_errors.push("item `${key}`: ${message}"); continue },
@@ -343,8 +347,7 @@ test "loads a local plugin and counts visible layout items" {
             std.sys.write_text("${plugin}/plugin.toml", "id='clock'\nversion='1'\napi_version=1\n")?
             std.sys.write_text("${plugin}/init.lua", "return {items={{id='time', content={type='text', text='12:00'}}, {id='hidden', visible=false, content={type='text', text='x'}}}}")?
             let config_path = temp.join("config.toml")?
-            let raw_config = try { toml.parse("packages = [\"${plugin}\"]\n[layout]\nleft = [\"clock.time\"]\nright = [\"clock.hidden\"]\n")? } catch { _ => { assert false; return } }
-            let config = raw_config
+            let .Ok(config) = barman.config_layers.parse("packages = [\"${plugin}\"]\n[layout]\nleft = [\"clock.time\"]\nright = [\"clock.hidden\"]\n", .None) else { assert false; return }
             match inspect_config(config_path, config) {
                 .Ok(report) => {
                     assert report.packages == 1

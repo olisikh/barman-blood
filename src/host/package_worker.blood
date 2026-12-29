@@ -105,7 +105,7 @@ fn prepare_reload(path: str, startup: bool) -> Result<barman.package_management.
         let layered = barman.config_layers.parse_at(snap.user ?? "", snap.defaults, path)?
         barman.core_config.validate_value(layered.value.clone())?
         let probes = barman.startup_probes.collect(path, layered.value)?
-        let inspection = barman.local_inspection.inspect_startup(path, layered.value.clone(), probes)?
+        let inspection = barman.local_inspection.inspect_startup(path, layered, probes)?
         barman.host_config.adopt(layered, inspection, false)?
     } else { barman.host_config.prepare(path, snap.user ?? "", snap.defaults, .None)? }
     .Ok(barman.package_management.Candidate {

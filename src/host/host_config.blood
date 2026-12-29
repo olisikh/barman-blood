@@ -21,7 +21,7 @@ pub fn load(config_path: str) -> Result<PreparedConfig, str> needs { std.sys.Env
 pub fn prepare(config_path: str, user: str, defaults: Option<str>, lock: Option<barman.package_lock.LockFile>) -> Result<PreparedConfig, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let layered = barman.config_layers.parse_at(user, defaults, config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
-    let report = barman.local_inspection.inspect_config_with(config_path.clone(), layered.value.clone(), lock)?
+    let report = barman.local_inspection.inspect_config_report(config_path.clone(), layered, lock)?
     adopt(layered, report, true)
 }
 

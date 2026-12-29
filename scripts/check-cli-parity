@@ -441,6 +441,16 @@ for name in ambiguous duplicate wrong-selection longest-owner; do
   check config check --config "$work/identity/$name.toml"
   check config view --config "$work/identity/$name.toml" --effective --json
 done
+# Default-only settings may target widgets not installed on this machine;
+# explicit user settings for an absent package still fail inspection.
+mkdir -p "$work/inactive-default"
+printf '[plugins.inactive]\ncolor="#ffffff"\n' > "$work/inactive-default/default.toml"
+printf '[bar]\nheight=25\n' > "$work/inactive-default/config.toml"
+check config check --config "$work/inactive-default/config.toml"
+check config view --config "$work/inactive-default/config.toml" --effective --json
+printf '[plugins.inactive]\nwidth=2\n' > "$work/inactive-default/user.toml"
+check config check --config "$work/inactive-default/user.toml"
+check config view --config "$work/inactive-default/user.toml" --effective --json
 if [ "$mismatches" -ne 0 ]; then
   printf '%s CLI comparison(s) diverged\n' "$mismatches" >&2
   exit 1

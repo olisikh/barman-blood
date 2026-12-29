@@ -36,6 +36,6 @@ blood lint
 blood build barman.main -o ./barman
 ```
 
-In a macOS GUI session, run `./scripts/check-host-smoke ./barman`, `./scripts/check-management-smoke ./barman`, and `./scripts/check-image-smoke ./barman`, and `./scripts/check-plugin-worker-smoke ./barman`. They use isolated homes to exercise the live host, publication, and image handling. Run `./scripts/check-cli-parity /path/to/reference/barman ./barman` to compare stdout, stderr, and exit status against Rust, or pass a pre-change Blood binary to check for regressions. `blood lint` can still report warnings for unused helpers and style advice.
+In a macOS GUI session, run `./scripts/check-host-smoke ./barman`, `./scripts/check-management-smoke ./barman`, `./scripts/check-image-smoke ./barman`, and `./scripts/check-plugin-worker-smoke ./barman`. They use isolated homes to exercise the live host, publication, and image handling. Run `./scripts/check-cli-parity /path/to/reference/barman ./barman` to compare stdout, stderr, and exit status against Rust, or pass a pre-change Blood binary to check for regressions. `blood lint` can still report warnings for unused helpers and style advice.
 
 The upstream Blood compiler release archive, TOML package source, and nixpkgs input are pinned. A first local Blood package fetch may require network access; the Nix build stages the pinned TOML source and builds offline. Server lifecycle commands use `/bin/launchctl` and honor a `BARMAN_LAUNCHCTL` executable override for testing or custom launch environments.

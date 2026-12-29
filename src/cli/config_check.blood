@@ -46,7 +46,7 @@ pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs,
     let user = match snapshot.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user, snapshot.defaults, raw.clone())?
     barman.core_config.validate_value(layered.value.clone())?
-    let report = barman.local_inspection.inspect_config_report(raw, layered.value.clone())?
+    let report = barman.local_inspection.inspect_config_report(raw, layered, .None)?
     let styles = barman.style_inspection.for_layers(report, layered)
     barman.style_inspection.print_warnings(styles)
     for error in styles.errors { report.configuration_errors.push(error.clone()) }
