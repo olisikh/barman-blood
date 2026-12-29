@@ -13,7 +13,7 @@ Barman is a macOS bar for custom widgets, such as a clock or a tiling-manager co
 - **Host/UI:** Unix-socket IPC host, AppKit bar panels across displays with screen identity/configuration monitoring, styled text/glyph/SF Symbol/image content, image fit modes, custom font names/weights, item backgrounds/borders/corner radius, hit testing, hover/pressed states, popups, context menus, selective panel/item refresh, signal cleanup, and display selectors.
 - **Nix:** native arm64 and Intel macOS builds, pinned Blood compiler and Lua 5.4, staged offline TOML source, signed app bundle, and nix-darwin module.
 
-Known parity gaps include host-owned package management (the CLI writes locally and requests reload), image resource/cache limits and diagnostics, and node-level backgrounds outside item boxes. Unit tests cover popup and menu hit-testing; the live smoke does not simulate physical clicks or display changes. `blood lint` can still report warnings for unused helpers and style advice.
+The running host owns package and layout publication. Bar and popup nodes render resolved backgrounds and borders. File images use bounded ImageIO decoding, a per-session cache, and nonfatal diagnostics. See [Rust parity work](docs/rust-parity.md) for what differs: the newer Rust style schema, worker scheduling and progress delivery, rounded descendant clipping, and unverified physical clicks and display changes.
 
 ## Build and test
 
@@ -36,6 +36,6 @@ blood lint
 blood build barman.main -o ./barman
 ```
 
-Run `./scripts/check-host-smoke ./barman` in a macOS GUI session to verify live Lua ticks, IPC status changes, reload, and signal cleanup. Run `./scripts/check-cli-parity /path/to/reference/barman ./barman` to compare stdout, stderr, and exit status against a compatible Rust build, or pass a pre-change Blood binary to check for regressions.
+In a macOS GUI session, run `./scripts/check-host-smoke ./barman`, `./scripts/check-management-smoke ./barman`, and `./scripts/check-image-smoke ./barman`. They use isolated homes to exercise the live host, publication, and image handling. Run `./scripts/check-cli-parity /path/to/reference/barman ./barman` to compare stdout, stderr, and exit status against Rust, or pass a pre-change Blood binary to check for regressions. `blood lint` can still report warnings for unused helpers and style advice.
 
 The upstream Blood compiler release archive, TOML package source, and nixpkgs input are pinned. A first local Blood package fetch may require network access; the Nix build stages the pinned TOML source and builds offline. Server lifecycle commands use `/bin/launchctl` and honor a `BARMAN_LAUNCHCTL` executable override for testing or custom launch environments.
