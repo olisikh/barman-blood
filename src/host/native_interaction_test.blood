@@ -10,7 +10,7 @@ test "native event queue opens a popup and topology reconciliation preserves onl
                 assert executable.is_none()
                 return
             }
-            let raw = toml.parse("id='item'\ncontent={type='text', text='Native pointer fixture', action='open', id='bar-node'}\nmenu=[{id='action', title='Select'}]\npopup={trigger='click', content={type='text', text='Popup fixture', action='select', id='popup-node'}}\n") ?? .Bool(false)
+            let raw = toml.parse("id='item'\ncontent={type='text', text='Native pointer fixture', action='open', id='bar-node'}\nmenu=[{id='disabled', title='Disabled', disabled=true}, {separator=true}, {id='action', title='Select'}]\npopup={trigger='click', content={type='text', text='Popup fixture', action='select', id='popup-node'}}\n") ?? .Bool(false)
             let .Ok(item) = barman.content_model.parse_item_declaration(raw) else { assert false; return }
             let report = barman.local_inspection.Inspection {
                 packages: 1, visible_items: 1, plugin_ids: ["fixture"], items: [("fixture.item", item)],
@@ -29,7 +29,7 @@ test "native event queue opens a popup and topology reconciliation preserves onl
             let started = if executable is .Some(path) {
                 std.sys.Fs.create_dir(root.clone())?
                 std.sys.write_text("${root}/plugin.toml", "id='fixture'\nversion='1'\napi_version=1\n")?
-                std.sys.write_text("${root}/init.lua", "local function record(e) local f=assert(io.open([[${events}]],'a')); f:write(e.type,'|',e.item or '','|',e.target or '','|',e.action or '','\\n'); f:close() end; return {items={{id='item',content={type='text',text='test'}}}, handlers={item={click=record, hover_enter=record, hover_leave=record}}}")?
+                std.sys.write_text("${root}/init.lua", "local function record(e) local f=assert(io.open([[${events}]],'a')); f:write(e.type,'|',e.item or '','|',e.target or '','|',e.action or '','\\n'); f:close() end; return {items={{id='item',content={type='text',text='test'}}}, handlers={item={click=record, hover_enter=record, hover_leave=record, menu_action=record}}}")?
                 barman.live_plugins.load_from(path, [barman.live_plugins.Spec { id: "fixture", path: root.clone(), settings: .None, item_ids: ["item"] }])
             } else { barman.live_plugins.load([]) }
             let .Ok(peers) = move started else { assert false; return }
@@ -91,12 +91,35 @@ test "native event queue opens a popup and topology reconciliation preserves onl
             assert context_menu.is_ok() && state.state.menu.is_some()
             sync_menu(mut state)
             let .Some(menu) = state.menu.clone() else { assert false; return }
-            assert barman.appkit_bar.queue_local_escape(menu.window)
+            assert barman.appkit_bar.queue_local_key_event(menu.window, 53)
             let (next, escape) = drain_native_events(mut state, move plugins)
             plugins = next
             assert escape.is_ok() && state.state.menu.is_none()
             sync_menu(mut state)
             assert state.menu.is_none()
+            assert barman.appkit_bar.queue_local_mouse_event(replacement, 3, local)
+            let (next, context_menu) = drain_native_events(mut state, move plugins)
+            plugins = next
+            assert context_menu.is_ok()
+            sync_menu(mut state)
+            let .Some(menu) = state.menu.clone() else { assert false; return }
+            let row = menu.entries[2]
+            let over_row = barman.appkit_bar.Point { x: menu.frame.x + 12.0, y: menu.frame.y + menu.frame.height - row.top - row.height / 2.0 }
+            let (next, moved) = apply_pointer_sample(mut state, move plugins, over_row, 0, 399)
+            plugins = next
+            assert moved.is_ok() && state.menu_selection == .Some(2)
+            let (next, sample) = apply_pointer_sample(mut state, move plugins, outside, 0, 400)
+            plugins = next
+            assert sample.is_ok() && state.state.menu.is_some() && state.menu_selection.is_none()
+            assert barman.appkit_bar.queue_local_key_event(menu.window, 125)
+            let (next, down) = drain_native_events(mut state, move plugins)
+            plugins = next
+            assert down.is_ok() && state.menu_selection == .Some(2)
+            assert barman.appkit_bar.queue_local_key_event(menu.window, 36)
+            let (next, enter) = drain_native_events(mut state, move plugins)
+            plugins = next
+            assert enter.is_ok() && state.state.menu.is_none()
+            sync_menu(mut state)
             if executable.is_some() {
                 let complete = false
                 for _ in 0..400 {
@@ -104,7 +127,7 @@ test "native event queue opens a popup and topology reconciliation preserves onl
                     plugins = next
                     assert applied.is_ok()
                     let log = std.sys.Fs.read_text(events) catch { _ => "" }
-                    if log.contains("click|item|bar-node|open\n") &&
+                    if log.contains("click|item|bar-node|open\n") && log.contains("menu_action|item||action\n") &&
                         log.contains("hover_enter|item|popup-node|select\nhover_leave|item|popup-node|select\nhover_enter|item|popup-node|select\nhover_leave|item|popup-node|select\n") {
                         complete = true
                         break

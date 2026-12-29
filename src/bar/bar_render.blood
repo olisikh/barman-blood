@@ -1022,16 +1022,18 @@ pub fn menu_contains(menu: MenuPanelView, x: f64, y: f64) -> bool {
 /// Hit test a menu entry in screen coordinates. Disabled and separator entries
 /// are returned so the host can swallow the click; callers check `disabled`.
 pub fn menu_hit(menu: MenuPanelView, x: f64, y: f64) -> Option<MenuEntryView> {
+    if menu_hit_index(menu, x, y) is .Some(i) { .Some(menu.entries[i].clone()) } else { .None }
+}
+
+pub fn menu_hit_index(menu: MenuPanelView, x: f64, y: f64) -> Option<u64> {
     if !menu_contains(menu, x, y) { return .None }
     let local_top = menu.frame.height - (y - menu.frame.y)
-    for entry in menu.entries {
-        if local_top >= entry.top && local_top < entry.top + entry.height {
-            return .Some(entry.clone())
-        }
+    for i in 0..menu.entries.len() {
+        let entry = menu.entries[i]
+        if local_top >= entry.top && local_top < entry.top + entry.height { return .Some(i) }
     }
     .None
 }
-
 priv fn add_menu_entries(window: u64, menu: [barman.content_model.MenuItemSpec], layout: [MenuLayoutEntry], frame: barman.geometry.Rect, foreground: str) -> Vec<MenuEntryView> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
     let entries: Vec<MenuEntryView> = []
     let index: u64 = 0
@@ -1044,12 +1046,30 @@ priv fn add_menu_entries(window: u64, menu: [barman.content_model.MenuItemSpec],
         } else {
             let text = if spec.checked { "✓ ${title}" } else { title.clone() }
             let y = frame.height - layout_entry.top - layout_entry.height + 4.0
-            let view = barman.appkit_bar.add_label(window, text, foreground.clone(), 13.0, 12.0, y)?
+            let view = barman.appkit_bar.add_label(window, text, if spec.disabled { "#888888" } else { foreground.clone() }, 13.0, 12.0, y)?
             entries.push(MenuEntryView { id: spec.id.clone(), title: title, separator: false, disabled: spec.disabled, checked: spec.checked, top: layout_entry.top, height: layout_entry.height, leaf: view })
         }
         index += 1
     }
     entries
+}
+
+pub fn menu_next(menu: MenuPanelView, selected: Option<u64>, forward: bool) -> Option<u64> {
+    let count = menu.entries.len()
+    if count == 0 { return .None }
+    let index = selected ?? (if forward { count - 1 } else { 0 })
+    for _ in 0..count {
+        index = if forward { (index + 1) % count } else { (index + count - 1) % count }
+        let entry = menu.entries[index]
+        if !entry.disabled && !entry.separator && entry.id.is_some() { return .Some(index) }
+    }
+    .None
+}
+
+pub fn show_menu_selection(menu: MenuPanelView, old: Option<u64>, next: Option<u64>) needs { barman.appkit_bar.ObjC } {
+    if old == next { return }
+    if old is .Some(i) && i < menu.entries.len() { barman.appkit_bar.set_menu_label(menu.entries[i].leaf, menu.foreground, false) }
+    if next is .Some(i) && i < menu.entries.len() { barman.appkit_bar.set_menu_label(menu.entries[i].leaf, menu.foreground, true) }
 }
 
 /// Render a context/dropdown menu as a Blood-managed popup panel anchored to
@@ -1064,7 +1084,7 @@ pub fn render_menu_panel(owner_panel: PanelView, item_id: str, menu: [barman.con
         height: anchor_item.box_height,
     }
     let frame = barman.geometry.compute_popup_frame(anchor, width, height, .Below, geometry_rect(owner_panel.screen.visible), barman.geometry.POPUP_GAP)
-    let opened = try { barman.appkit_bar.open_popup(appkit_rect(frame), background.clone())? }
+    let opened = try { barman.appkit_bar.open_menu(appkit_rect(frame), background.clone())? }
     let window = match opened {
         .Ok(value) => value,
         .Err(error) => return .Err(error),

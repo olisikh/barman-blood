@@ -32,6 +32,8 @@ struct SessionState {
     hover_popup_deadline: Option<u64>
     menu_pressed: bool
     menu_pressed_id: Option<str>
+    menu_selection: Option<u64>
+    menu_pointer: Option<barman.appkit_bar.Point>
     snapshot_dirty: bool
 }
 
@@ -237,6 +239,12 @@ fn pump_state(mut session: SessionState, move plugins: barman.live_plugins.Set) 
 
 fn apply_pointer_sample(mut session: SessionState, move plugins: barman.live_plugins.Set, point: barman.appkit_bar.Point, buttons: u64, now: u64) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let current = plugins
+    // A context menu tracks pointer input independently of the bar. Moving
+    // from its owner into a menu must not dismiss it via a bar hover redraw.
+    if session.state.menu.is_some() {
+        track_menu_pointer(mut session, point)
+        return (current, .Ok(()))
+    }
     let input = barman.bar_interaction.Input.PointerMove { x: point.x, y: point.y, modifiers: Vec.new<str>() }
     let (next, handled) = handle_input(mut session, move current, input)
     current = next
@@ -263,9 +271,10 @@ fn drain_native_events(mut session: SessionState, move plugins: barman.live_plug
     while event_count < MAX_EVENTS_PER_PUMP {
         match barman.appkit_bar.next_event() {
             .Some(event) => {
+                let menu_key = session.state.menu.is_some() && event.kind == 10
                 let (next, handled) = handle_native_event(mut session, move current, event)
                 current = next
-                barman.appkit_bar.send_event(event.handle)
+                if !menu_key { barman.appkit_bar.send_event(event.handle) }
                 match handled {
                     .Ok(_) => (),
                     .Err(message) => return (current, .Err(message.clone())),
@@ -306,6 +315,8 @@ fn reconcile_screens(mut session: SessionState, infos: [barman.appkit_bar.Screen
     session.menu = .None
     session.menu_pressed = false
     session.menu_pressed_id = .None
+    session.menu_selection = .None
+    session.menu_pointer = .None
     if session.popup is .Some(popup_panel) { barman.bar_render.close_panel(popup_panel) }
     session.popup = .None
     session.popup_dirty = false
@@ -395,6 +406,8 @@ fn assemble_session(config_path: str, prepared: barman.host_config.PreparedConfi
         hover_popup_deadline: .None,
         menu_pressed: false,
         menu_pressed_id: .None,
+        menu_selection: .None,
+        menu_pointer: .None,
         snapshot_dirty: false,
     }
     .Ok(Session { state, plugins: plugin_set })

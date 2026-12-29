@@ -147,6 +147,8 @@ fn sync_menu(mut session: SessionState) needs { std.sys.Fs, std.os.Libc, barman.
     session.menu = .None
     session.menu_pressed = false
     session.menu_pressed_id = .None
+    session.menu_selection = .None
+    session.menu_pointer = .None
     if desired is .Some(menu_open) {
         let item: Option<barman.content_model.Item> = .None
         if find_item(session.items.view_of(), menu_open.item) is .Some(found) {
@@ -159,12 +161,28 @@ fn sync_menu(mut session: SessionState) needs { std.sys.Fs, std.os.Libc, barman.
         let .Some(owner) = find_panel(session.panels.view_of(), menu_open.panel) else { session.state.menu = .None; return }
         let .Some(item_value) = item else { session.state.menu = .None; return }
         match barman.bar_render.render_menu_panel(owner, menu_open.item.clone(), item_value.menu.view_of(), session.bar.foreground.clone(), session.bar.background.clone()) {
-            .Ok(panel) => { session.menu = .Some(panel) },
+            .Ok(panel) => {
+                session.menu = .Some(panel)
+                session.menu_pointer = .Some(barman.appkit_bar.mouse_location())
+            },
             .Err(_) => { session.state.menu = .None },
         }
     }
 }
 
+fn track_menu_pointer(mut session: SessionState, point: barman.appkit_bar.Point) needs { barman.appkit_bar.ObjC } {
+    if session.menu_pointer is .Some(old) && old.x == point.x && old.y == point.y { return }
+    session.menu_pointer = .Some(point)
+    if session.menu is .Some(panel) {
+        let selected: Option<u64> = .None
+        if barman.bar_render.menu_hit_index(panel, point.x, point.y) is .Some(i) {
+            let entry = panel.entries[i]
+            if !entry.disabled && !entry.separator && entry.id.is_some() { selected = .Some(i) }
+        }
+        barman.bar_render.show_menu_selection(panel, session.menu_selection, selected)
+        session.menu_selection = selected
+    }
+}
 fn update_popup_presence(mut session: SessionState, mouse_x: f64, mouse_y: f64, now: u64) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC } {
     let inside = false
     if session.popup is .Some(panel) { inside = geo_contains(panel.frame, mouse_x, mouse_y) }
@@ -270,8 +288,19 @@ fn handle_native_event(mut session: SessionState, move plugins: barman.live_plug
         let (x, y) = event_screen_point(event)
         input = .Some(barman.bar_interaction.Input.RightClick { x, y, modifiers })
     } else if event.kind == 10 {
-        if barman.appkit_bar.event_key_code(event.handle) == NS_ESCAPE_KEY_CODE {
+        let key = barman.appkit_bar.event_key_code(event.handle)
+        if key == NS_ESCAPE_KEY_CODE {
             input = .Some(barman.bar_interaction.Input.Key { key: "escape".clone(), modifiers: Vec.new<str>() })
+        } else if session.state.menu.is_some() && session.menu is .Some(panel) {
+            if key == 125 || key == 126 {
+                let selected = barman.bar_render.menu_next(panel, session.menu_selection, key == 125)
+                barman.bar_render.show_menu_selection(panel, session.menu_selection, selected)
+                session.menu_selection = selected
+            } else if (key == 36 || key == 76 || key == 49) && session.menu_selection is .Some(index) {
+                if index < panel.entries.len() && panel.entries[index].id is .Some(id) {
+                    input = .Some(barman.bar_interaction.Input.MenuSelect { panel: panel.owner_panel, item: panel.owner_item.clone(), action: id.clone(), modifiers })
+                }
+            }
         }
     }
     if input is .Some(value) {

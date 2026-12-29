@@ -38,6 +38,8 @@ Relative package sources resolve from the config file's directory. Layout positi
 
 Run [`scripts/check-host-smoke ./barman`](../scripts/check-host-smoke) to exercise the example through the live host, including tick dispatch and reload.
 
+Right-click a widget with a `menu` to open its actions. Use the pointer or arrow keys to select an enabled entry, Return to activate it, and Escape to dismiss the menu. Separators and disabled entries cannot be selected.
+
 ## Choose a display
 
 Items render on every selected bar unless they set `display`. Use the exact macOS display name, or `id:<CoreGraphics UUID or display number>` to distinguish displays with the same name. UUIDs are case-insensitive. A nonmatching selector hides the item. On an update, omit `display` to leave the selector alone, pass a string to replace it, or use `display = false` to clear it. The Lua context advertises this behavior as `display_scope_version = 2`.
