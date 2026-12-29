@@ -1,8 +1,15 @@
 namespace barman
 
+@derive(Copy)
+priv enum TableShape { Infer, Object, StateMap, ObjectList }
+
 /// Convert a detached Lua snapshot into the TOML value model used by plugin
 /// declaration decoders. Function markers are rejected rather than discarded.
 pub fn to_toml(move snapshot: LuaValue) -> Result<toml.Value, str> {
+    convert_value(move snapshot, .ObjectList)
+}
+
+priv fn convert_value(move snapshot: LuaValue, shape: TableShape) -> Result<toml.Value, str> {
     match snapshot {
         .Nil => .Err("unexpected nil in plugin data"),
         .Bool { value } => .Ok(toml.Value.Bool { v: value }),
@@ -13,18 +20,22 @@ pub fn to_toml(move snapshot: LuaValue) -> Result<toml.Value, str> {
         },
         .String { value } => .Ok(toml.Value.Str { v: value }),
         .Function => .Err("unexpected function in plugin data"),
-        .Table { entries } => convert_table(move entries),
+        .Table { entries } => convert_table(move entries, shape),
     }
 }
 
-priv fn convert_table(move source: Vec<LuaEntry>) -> Result<toml.Value, str> {
+/// Lua uses one table type for maps and lists; only empty tables need a
+/// schema hint. In particular, keep empty `items`, `menu`, and updates as
+/// lists, and decode empty `style` and `states` as objects, not TOML arrays.
+priv fn convert_table(move source: Vec<LuaEntry>, shape: TableShape) -> Result<toml.Value, str> {
+    if source.is_empty() && (shape is .Object || shape is .StateMap) { return .Ok(toml.Value.Table { entries: [] }) }
     if is_sequence(source) {
         let entries = source
         entries.sort_by { (a, b) -> std.Ordering => compare_integer_keys(a.key, b.key) }
         let items = Vec.new<toml.Value>()
         for entry in move entries {
             let .Integer { value: _ } = entry.key else { return .Err("internal array key mismatch") }
-            let converted = to_toml(move entry.value)?
+            let converted = convert_value(move entry.value, if shape is .ObjectList { .Object } else { .Infer })?
             items.push(move converted)
         }
         return .Ok(toml.Value.Array { items })
@@ -36,7 +47,15 @@ priv fn convert_table(move source: Vec<LuaEntry>) -> Result<toml.Value, str> {
         for existing in converted.view_of() {
             if existing.key == key { return .Err("duplicate stringified table key: $key") }
         }
-        let value = to_toml(move entry.value)?
+        let expected: TableShape = if shape is .StateMap { .Object } else {
+            match key {
+                "style" | "popup" | "content" | "font" | "icon" | "border" | "padding" | "margin" => .Object,
+                "states" => .StateMap,
+                "menu" | "children" => .ObjectList,
+                _ => .Infer,
+            }
+        }
+        let value = convert_value(move entry.value, expected)?
         converted.push(toml.Entry { key, value })
     }
     let sorted = converted

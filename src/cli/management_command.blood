@@ -14,14 +14,14 @@ pub fn submit(path: Option<str>, operation: barman.management_wire.Operation, ve
     let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
     let dir = std.path.join(home, ".config/barman/run")
     let slot = barman.try_acquire_at(dir.clone()) catch { e => return .Err("cannot acquire host slot: ${e}") }
-    let progress: Vec<str> = []
     let suffix = if newline { "\n" } else { "" }
     match move slot {
         .Some(slot) => {
             defer { let _ = barman.release(move slot) catch { _ => () } }
             let updating = operation is .Update(_) || operation is .UpdateAll
+            let progress = barman.package_progress.buffered()
             let staged = barman.package_management.prepare(path, operation, verbose, mut progress)
-            print_progress(progress.view_of())
+            print_progress(progress.lines.view_of())
             let candidate = staged?
             if updating { print_progress(["Publishing updated plugin state...\n"]) }
             barman.transaction_recovery.publish(candidate.publication)?
@@ -30,9 +30,7 @@ pub fn submit(path: Option<str>, operation: barman.management_wire.Operation, ve
         .None => (),
     }
     let payload = barman.management_wire.encode(barman.management_wire.Request { config_path: path, operation: operation.clone(), verbose })
-    let result = barman.request_management_collect(std.path.join(dir, "barman.sock"), payload, mut progress)
-    print_progress(progress.view_of())
-    let _ = result?
+    let _ = barman.request_management_print(std.path.join(dir, "barman.sock"), payload)?
     .Ok("${message} and active host reloaded${suffix}")
 }
 

@@ -1,0 +1,323 @@
+/// Rust-compatible style selectors. Ancestry is ordered root first, target last.
+namespace barman.style_selector
+
+@derive(Copy, std.Eq)
+pub enum TargetKind { Item, Popup, Row, Column, Icon, Text, Image }
+@derive(Copy, std.Eq)
+pub enum Section { Left, Center, Right }
+@derive(std.Eq)
+pub struct MatchTarget {
+    pub plugin: str
+    pub item: str
+    pub id: Option<str>
+    pub kind: TargetKind
+    pub classes: Vec<str>
+    pub states: Vec<str>
+    pub action: Option<str>
+    pub section: Option<Section>
+}
+@derive(Copy, std.Eq)
+pub struct Specificity { pub ids: u32, pub classes: u32, pub types: u32 }
+@derive(Copy, std.Eq)
+pub enum Combinator { Descendant, Child }
+@derive(std.Eq)
+pub enum Attribute { Plugin(str), Item(str), Id(str), State(str), Action(Option<str>), Section(Section) }
+@derive(std.Eq)
+pub struct Compound { pub kind: Option<TargetKind>, pub ids: Vec<str>, pub classes: Vec<str>, pub attributes: Vec<Attribute> }
+@derive(std.Eq)
+pub struct Selector {
+    pub source: str
+    pub normalized: str
+    pub compounds: Vec<Compound>
+    pub combinators: Vec<Combinator>
+    pub weight: Specificity
+}
+
+pub fn canonical(selector: Selector) -> str { selector.normalized.clone() }
+pub fn specificity(selector: Selector) -> Specificity { selector.weight }
+/// Lexicographic specificity comparison; state rank and rule order are separate.
+pub fn compare_specificity(a: Specificity, b: Specificity) -> i32 {
+    if a.ids != b.ids { return if a.ids < b.ids { -1 } else { 1 } }
+    if a.classes != b.classes { return if a.classes < b.classes { -1 } else { 1 } }
+    if a.types != b.types { return if a.types < b.types { -1 } else { 1 } }
+    0
+}
+pub fn kind_from_name(name: str) -> Option<TargetKind> {
+    match name { "item" => .Some(.Item), "popup" => .Some(.Popup), "row" => .Some(.Row), "column" => .Some(.Column), "icon" => .Some(.Icon), "text" => .Some(.Text), "image" => .Some(.Image), _ => .None }
+}
+fn kind_name(kind: TargetKind) -> str { match kind { .Item => "item", .Popup => "popup", .Row => "row", .Column => "column", .Icon => "icon", .Text => "text", .Image => "image" } }
+fn section_name(section: Section) -> str { match section { .Left => "left", .Center => "center", .Right => "right" } }
+fn ident_byte(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 }
+fn alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+// Rust char::is_whitespace (Unicode White_Space), encoded as UTF-8 byte strings.
+fn ws_len(input: str, offset: u64) -> u64 {
+    if offset >= input.len() { return 0 }
+    let b = input.byte(offset)
+    if b == 32 || (b >= 9 && b <= 13) { return 1 }
+    let rest = input[offset..input.len()]
+    for s in ["\u{85}", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}"] { if rest.starts_with(s) { return s.len() } }
+    0
+}
+struct Parser { input: str, offset: u64 }
+fn err(p: Parser, at: u64, message: str) -> str {
+    let column = 1u64
+    for _ in p.input[0..at].chars() { column = column + 1 }
+    "${message} at column ${column} in selector `${p.input}`"
+}
+fn skip(mut p: Parser) -> bool {
+    let start = p.offset
+    while p.offset < p.input.len() { let n = ws_len(p.input, p.offset); if n == 0 { break }; p.offset = p.offset + n }
+    p.offset != start
+}
+fn peek(p: Parser, byte: u8) -> bool { p.offset < p.input.len() && p.input.byte(p.offset) == byte }
+fn identifier(mut p: Parser) -> str {
+    let start = p.offset
+    while p.offset < p.input.len() && ident_byte(p.input.byte(p.offset)) { p.offset = p.offset + 1 }
+    p.input[start..p.offset].clone()
+}
+fn attribute(mut p: Parser) -> Result<Attribute, str> {
+    let start = p.offset
+    p.offset = p.offset + 1
+    skip(mut p)
+    let name = identifier(mut p)
+    if name.is_empty() { return .Err(err(p, start, "missing attribute name")) }
+    if name != "plugin" && name != "item" && name != "id" && name != "state" && name != "action" && name != "section" { return .Err(err(p, start, "unknown attribute `${name}`")) }
+    skip(mut p)
+    let value: Option<str> = .None
+    if peek(p, 61) {
+        p.offset = p.offset + 1
+        skip(mut p)
+        if p.offset == p.input.len() || peek(p, 93) { return .Err(err(p, p.offset, "missing value for attribute `${name}`")) }
+        value = .Some(attribute_value(mut p)?)
+    }
+    skip(mut p)
+    if !peek(p, 93) { return .Err(err(p, p.offset, "expected `]`")) }
+    p.offset = p.offset + 1
+    if value is .None {
+        if name == "action" { return .Ok(.Action(.None)) }
+        return .Err(err(p, start, "attribute `${name}` requires a value"))
+    }
+    let .Some(v) = value else { return .Err("missing attribute") }
+    if name == "plugin" { return .Ok(.Plugin(v)) }
+    if name == "item" { return .Ok(.Item(v)) }
+    if name == "id" { return .Ok(.Id(v)) }
+    if name == "state" { return .Ok(.State(v)) }
+    if name == "action" { return .Ok(.Action(.Some(v))) }
+    let section: Section = if v == "left" { .Left } else if v == "center" { .Center } else if v == "right" { .Right } else { return .Err(err(p, start, "invalid section `${v}`; expected left, center or right")) }
+    .Ok(.Section(section))
+}
+fn next_char_end(input: str, start: u64) -> u64 {
+    let end = start + 1
+    while end < input.len() && !input.is_char_boundary(end) { end = end + 1 }
+    end
+}
+fn attribute_value(mut p: Parser) -> Result<str, str> {
+    if peek(p, 34) || peek(p, 39) {
+        let quote = p.input.byte(p.offset)
+        p.offset = p.offset + 1
+        let out = ""
+        while p.offset < p.input.len() {
+            let start = p.offset
+            p.offset = next_char_end(p.input, start)
+            if p.input.byte(start) == quote { return .Ok(out) }
+            if p.input.byte(start) == 92 {
+                if p.offset == p.input.len() { return .Err(err(p, p.offset, "unterminated escape")) }
+                let escaped = p.offset
+                p.offset = next_char_end(p.input, escaped)
+                out.push(p.input[escaped..p.offset])
+            } else { out.push(p.input[start..p.offset]) }
+        }
+        return .Err(err(p, p.offset, "unterminated string"))
+    }
+    let start = p.offset
+    while p.offset < p.input.len() && !peek(p, 93) && ws_len(p.input, p.offset) == 0 { p.offset = next_char_end(p.input, p.offset) }
+    let value = p.input[start..p.offset]
+    if value.is_empty() { return .Err(err(p, start, "missing attribute value")) }
+    for i in 0..value.len() { if !ident_byte(value.byte(i)) && value.byte(i) != 46 { return .Err(err(p, start, "invalid unquoted attribute value `${value}`; quote strings containing punctuation or whitespace")) } }
+    .Ok(value.clone())
+}
+fn compound(mut p: Parser) -> Result<Compound, str> {
+    let out = Compound { kind: .None, ids: [], classes: [], attributes: [] }
+    if p.offset < p.input.len() && alpha(p.input.byte(p.offset)) {
+        let start = p.offset
+        let name = identifier(mut p)
+        let .Some(kind) = kind_from_name(name) else { return .Err(err(p, start, "unknown target type `${name}`; expected item, popup, row, column, icon, text or image")) }
+        out.kind = .Some(kind)
+    }
+    while p.offset < p.input.len() {
+        if peek(p, 35) || peek(p, 46) {
+            let start = p.offset
+            let is_id = peek(p, 35)
+            p.offset = p.offset + 1
+            let name = identifier(mut p)
+            if name.is_empty() { return .Err(err(p, start, if is_id { "missing ID after `#`" } else { "missing class after `.`" })) }
+            if is_id { out.ids.push(name) } else { out.classes.push(name) }
+        } else if peek(p, 91) { out.attributes.push(attribute(mut p)?) }
+        else if peek(p, 62) || ws_len(p.input, p.offset) > 0 { break }
+        else { let end = next_char_end(p.input, p.offset); let c = p.input[p.offset..end]; return .Err(err(p, p.offset, "unexpected character `${c}`")) }
+    }
+    if out.kind.is_none() && out.ids.is_empty() && out.classes.is_empty() && out.attributes.is_empty() { return .Err(err(p, p.offset, "expected a selector component")) }
+    .Ok(out)
+}
+fn attribute_text(value: str) -> str {
+    let plain = !value.is_empty()
+    for i in 0..value.len() { if !ident_byte(value.byte(i)) { plain = false } }
+    if plain { return value.clone() }
+    let out = "\""
+    let i = 0u64
+    while i < value.len() {
+        let end = next_char_end(value, i)
+        if value.byte(i) == 92 || value.byte(i) == 34 { out.push("\\") }
+        out.push(value[i..end]); i = end
+    }
+    out.push("\"")
+    out
+}
+fn normalize_compound(c: Compound) -> str {
+    let out = ""
+    if c.kind is .Some(kind) { out.push(kind_name(kind)) }
+    for id in c.ids { out.push("#"); out.push(id) }
+    for class in c.classes { out.push("."); out.push(class) }
+    for a in c.attributes {
+        out.push("[")
+        match a {
+            .Plugin(v) => { out.push("plugin="); out.push(attribute_text(v)) },
+            .Item(v) => { out.push("item="); out.push(attribute_text(v)) },
+            .Id(v) => { out.push("id="); out.push(attribute_text(v)) },
+            .State(v) => { out.push("state="); out.push(attribute_text(v)) },
+            .Action(v) => { out.push("action"); if v is .Some(s) { out.push("="); out.push(attribute_text(s)) } },
+            .Section(v) => { out.push("section="); out.push(section_name(v)) },
+        }
+        out.push("]")
+    }
+    out
+}
+pub fn parse(text: str) -> Result<Selector, str> {
+    let p = Parser { input: text.clone(), offset: 0 }
+    let compounds: Vec<Compound> = []
+    let combinators: Vec<Combinator> = []
+    skip(mut p)
+    if p.offset == p.input.len() { return .Err(err(p, 0, "selector must not be empty")) }
+    loop {
+        compounds.push(compound(mut p)?)
+        let space = skip(mut p)
+        if p.offset == p.input.len() { break }
+        if peek(p, 62) {
+            p.offset = p.offset + 1; skip(mut p)
+            if p.offset == p.input.len() { return .Err(err(p, p.offset, "selector ends with `>`")) }
+            combinators.push(.Child)
+        } else if space { combinators.push(.Descendant) }
+        else { let end = next_char_end(p.input, p.offset); let c = p.input[p.offset..end]; return .Err(err(p, p.offset, "unexpected character `${c}`")) }
+    }
+    let normalized = ""
+    let weight = Specificity { ids: 0, classes: 0, types: 0 }
+    for i in 0..compounds.len() {
+        let c = compounds[i]
+        if i > 0 { normalized.push(if combinators[i - 1] == .Child { " > " } else { " " }) }
+        normalized.push(normalize_compound(c))
+        weight.ids = weight.ids + c.ids.len().to_u32()
+        weight.classes = weight.classes + c.classes.len().to_u32()
+        if c.kind.is_some() { weight.types = weight.types + 1 }
+        for a in c.attributes { if a is .Id(_) { weight.ids = weight.ids + 1 } else { weight.classes = weight.classes + 1 } }
+    }
+    .Ok(Selector { source: text.clone(), normalized, compounds, combinators, weight })
+}
+pub fn state_rank(selector: Selector) -> u8 {
+    let rank = 0u8
+    for c in selector.compounds { for a in c.attributes { if a is .State(s) { let r = if s == "hover" { 1u8 } else if s == "pressed" { 2u8 } else { 3u8 }; if r > rank { rank = r } } } }
+    rank
+}
+pub fn explicitly_targets_plugin(selector: Selector, plugin: str) -> bool {
+    for c in selector.compounds { for a in c.attributes { if a is .Plugin(v) && v == plugin { return true } } }
+    false
+}
+fn compound_matches(c: Compound, target: MatchTarget, potential: bool) -> bool {
+    if c.kind is .Some(kind) && target.kind != kind { return false }
+    for id in c.ids { if target.id != .Some(id.clone()) { return false } }
+    for class in c.classes { if !target.classes.contains(class) { return false } }
+    for a in c.attributes {
+        let ok = match a {
+            .Plugin(v) => target.plugin == v,
+            .Item(v) => target.item == v,
+            .Id(v) => target.id == .Some(v.clone()),
+            .State(v) => potential || target.states.contains(v),
+            .Action(v) => if v is .Some(s) { target.action == .Some(s.clone()) } else { target.action.is_some() },
+            .Section(v) => target.section == .Some(v),
+        }
+        if !ok { return false }
+    }
+    true
+}
+fn matches_at(selector: Selector, chain: [MatchTarget], si: u64, ci: u64, potential: bool) -> bool {
+    if !compound_matches(selector.compounds[si], chain[ci], potential) { return false }
+    if si == 0 { return true }
+    if ci == 0 { return false }
+    if selector.combinators[si - 1] == .Child { return matches_at(selector, chain, si - 1, ci - 1, potential) }
+    let index = ci
+    while index > 0 { index = index - 1; if matches_at(selector, chain, si - 1, index, potential) { return true } }
+    false
+}
+pub fn matches(selector: Selector, ancestry: [MatchTarget]) -> bool {
+    if selector.compounds.is_empty() || ancestry.len() == 0 { return false }
+    matches_at(selector, ancestry, selector.compounds.len() - 1, ancestry.len() - 1, false)
+}
+pub fn matches_potential(selector: Selector, ancestry: [MatchTarget]) -> bool {
+    if selector.compounds.is_empty() || ancestry.len() == 0 { return false }
+    matches_at(selector, ancestry, selector.compounds.len() - 1, ancestry.len() - 1, true)
+}
+
+test "selector Rust grammar canonicalization and specificity" {
+    let s = parse("item[plugin=spotify]#play > row   .control[state=hover]").ok() ?? { assert false; return }
+    assert s.source == "item[plugin=spotify]#play > row   .control[state=hover]"
+    assert canonical(s) == "item#play[plugin=spotify] > row .control[state=hover]"
+    assert specificity(s) == Specificity { ids: 1, classes: 3, types: 2 }
+    assert state_rank(s) == 1
+    assert explicitly_targets_plugin(s, "spotify")
+    let s = parse("text[id='hello world'][plugin=front.app]").ok() ?? { assert false; return }
+    assert canonical(s) == "text[id=\"hello world\"][plugin=\"front.app\"]"
+    assert specificity(s) == Specificity { ids: 1, classes: 1, types: 1 }
+    assert canonical(parse("item\u{a0}icon").ok() ?? { assert false; return }) == "item icon"
+    assert compare_specificity(Specificity { ids: 1, classes: 0, types: 0 }, Specificity { ids: 0, classes: 999, types: 999 }) == 1
+}
+test "selector rejects Rust invalid forms and reports character column" {
+    for source in ["", " ", "button", "item#", "item[unknown=x]", "item[state]", "item[section=top]", "item >", "> item", "item,", "item[action='unterminated]", "item[plugin==spotify]", "item[state=hover,icon]"] { assert parse(source).is_err() }
+    let .Err(error) = parse("item\u{a0}button") else { assert false; return }
+    assert error.contains("column 6")
+    let .Err(error) = parse("item[plugin==spotify]") else { assert false; return }
+    assert error.contains("column 13")
+}
+test "selector matching ancestry potential and state rank" {
+    let item = MatchTarget { plugin: "spotify", item: "icon", id: .Some("icon"), kind: .Item, classes: ["control"], states: ["error"], action: .Some("play_pause"), section: .Some(.Right) }
+    let row = MatchTarget { kind: .Row, id: .Some("controls"), ..item.clone() }
+    let icon = MatchTarget { kind: .Icon, id: .Some("play"), ..item.clone() }
+    let chain = [item.clone(), row, icon.clone()]
+    for source in ["icon", "#play", ".control", "[plugin=spotify]", "[item=icon]", "[state=error]", "[action]", "[action=play_pause]", "[section=right]", "item > row > icon", "item row icon", "item > row .control[state=error]"] { assert matches(parse(source).ok() ?? { assert false; return }, chain) }
+    assert !matches(parse("row > icon").ok() ?? { assert false; return }, [item.clone(), icon.clone()])
+    assert !matches(parse("item[plugin=clock] icon").ok() ?? { assert false; return }, chain)
+    let s = parse("item[state=pressed] icon[state=hover]").ok() ?? { assert false; return }
+    assert !matches(s, chain)
+    assert matches_potential(s, chain)
+    assert state_rank(s) == 2
+    assert state_rank(parse("[state=error]").ok() ?? { assert false; return }) == 3
+}
+
+test "selector descendant matching backtracks and potential preserves non-state filters" {
+    let target = MatchTarget { plugin: "spotify", item: "icon", id: .None, kind: .Item, classes: [], states: [], action: .None, section: .None }
+    let root = MatchTarget { kind: .Item, ..target.clone() }
+    let row1 = MatchTarget { kind: .Row, ..target.clone() }
+    let inner = MatchTarget { kind: .Column, ..target.clone() }
+    let row2 = MatchTarget { kind: .Row, ..target.clone() }
+    let icon = MatchTarget { kind: .Icon, ..target.clone() }
+    let chain = [root, row1, inner, row2, icon]
+    let s = parse("item > row icon") .ok() ?? { assert false; return }
+    assert matches(s, chain)
+    let s = parse("row[state=hover] > icon[action]") .ok() ?? { assert false; return }
+    assert !matches_potential(s, chain)
+    assert !matches(s, [])
+}
+test "selector quoted escapes canonicalize and round trip" {
+    let s = parse("[plugin='hello \\\"world\\\" \\\\ name'][action='']") .ok() ?? { assert false; return }
+    assert canonical(s) == "[plugin=\"hello \\\"world\\\" \\\\ name\"][action=\"\"]"
+    let again = parse(canonical(s)) .ok() ?? { assert false; return }
+    assert canonical(again) == canonical(s)
+}

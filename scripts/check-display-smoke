@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Inspect only the test host's bar windows in the current display topology.
+set -euo pipefail
+if [[ $# != 1 || ! -x $1 || $(uname -s) != Darwin ]]; then
+  echo "usage (in a macOS GUI session): $0 PATH_TO_BARMAN" >&2
+  exit 2
+fi
+binary=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+work=$(mktemp -d /tmp/barman-display.XXXXXX)
+pid=
+cleanup() {
+  local status=$?
+  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  if [[ $status != 0 && -f $work/host.log ]]; then cat "$work/host.log" >&2; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+swiftc "$repo/scripts/display-smoke.swift" -o "$work/driver"
+"$work/driver" preflight
+export HOME="$work/h" XDG_CACHE_HOME="$work/cache"
+mkdir -p "$HOME" "$XDG_CACHE_HOME"
+socket="$HOME/.config/barman/run/barman.sock"
+config="$work/config.toml"
+printf '[bar]\nheight=37\ndisplays="all"\n' > "$config"
+"$binary" server run --config "$config" > "$work/host.log" 2>&1 &
+pid=$!
+for ((i = 0; i < 80; ++i)); do
+  [[ -S $socket ]] && break
+  kill -0 "$pid"
+  sleep .05
+done
+[[ -S $socket ]]
+"$work/driver" "$pid" all
+for mode in active all; do
+  printf '[bar]\nheight=37\ndisplays="%s"\n' "$mode" > "$config"
+  "$binary" server reload >/dev/null
+  "$work/driver" "$pid" "$mode"
+done
+printf '\000\000\000\036{"version":1,"command":"stop"}' | /usr/bin/nc -w 3 -U "$socket" > "$work/stop.reply"
+grep -aq '"ok":true' "$work/stop.reply"
+wait "$pid"
+pid=

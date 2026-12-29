@@ -1,0 +1,55 @@
+namespace barman.style_targets
+
+pub fn active(hovered: bool, pressed: bool, semantic: Option<str>) -> Vec<str> {
+    let states: Vec<str> = []
+    if hovered { states.push("hover") }
+    if pressed { states.push("pressed") }
+    if semantic is .Some(name) && !states.contains(name.clone()) { states.push(name.clone()) }
+    states
+}
+
+/// The target ID is local to the package. Obtain the package portion from the
+/// qualified identity, not from its first dot (IDs themselves may contain dots).
+pub fn item(qualified: str, item: barman.content_model.Item, group: Option<u64>, states: Vec<str>) -> barman.style_selector.MatchTarget {
+    let suffix = ".${item.id}"
+    let plugin = if qualified.ends_with(suffix.clone()) { qualified[0..qualified.len() - suffix.len()].clone() } else { "".clone() }
+    let section: Option<barman.style_selector.Section> = match group {
+        .Some(0) => .Some(.Left), .Some(1) => .Some(.Center), .Some(2) => .Some(.Right), _ => .None,
+    }
+    barman.style_selector.MatchTarget { plugin, item: item.id.clone(), id: .Some(item.id.clone()), kind: .Item, classes: item.classes.clone(), states: states.clone(), action: .None, section }
+}
+
+pub fn popup(owner: barman.style_selector.MatchTarget, popup: barman.content_model.Popup, hovered: bool, pressed: bool) -> barman.style_selector.MatchTarget {
+    barman.style_selector.MatchTarget { plugin: owner.plugin.clone(), item: owner.item.clone(), id: .None, kind: .Popup, classes: popup.classes.clone(), states: active(hovered, pressed, popup.state), action: .None, section: .None }
+}
+
+pub fn content_meta(content: barman.content_model.Content) -> (barman.style_selector.TargetKind, barman.content_model.NodeMeta) {
+    match content {
+        .Row { meta, .. } => (.Row, meta.clone()),
+        .Column { meta, .. } => (.Column, meta.clone()),
+        .Text { meta, .. } => (.Text, meta.clone()),
+        .Icon { meta, .. } => (.Icon, meta.clone()),
+        .Image { meta, .. } => (.Image, meta.clone()),
+    }
+}
+
+pub fn node(owner: barman.style_selector.MatchTarget, kind: barman.style_selector.TargetKind, meta: barman.content_model.NodeMeta, hovered: bool, pressed: bool) -> barman.style_selector.MatchTarget {
+    barman.style_selector.MatchTarget { plugin: owner.plugin.clone(), item: owner.item.clone(), id: meta.id.clone(), kind, classes: meta.classes.clone(), states: active(hovered, pressed, meta.state), action: meta.action.clone(), section: .None }
+}
+
+pub fn describe(target: barman.style_selector.MatchTarget) -> str {
+    let owner = if target.plugin.is_empty() { target.item.clone() } else { "${target.plugin}.${target.item}" }
+    match target.kind {
+        .Item => "item `${owner}`",
+        .Popup => "popup of item `${owner}`",
+        _ => {
+            let scope = match target.id {
+                .Some(id) => "`${id}`",
+                .None => match target.kind {
+                    .Row => "kind `row`", .Column => "kind `column`", .Text => "kind `text`", .Icon => "kind `icon`", _ => "kind `image`",
+                },
+            }
+            "item `${owner}` node ${scope}"
+        },
+    }
+}

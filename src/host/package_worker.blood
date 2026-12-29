@@ -1,0 +1,191 @@
+namespace barman.package_worker
+
+// A worker returns data only, never a prepared Lua runtime or executable code.
+// The parent must validate the path and re-prepare this publication before use.
+@derive(std.Json)
+struct WirePublication {
+    path: str,
+    user_before: Option<str>,
+    defaults_before: Option<str>,
+    lock_before: Option<str>,
+    user_after: Option<str>,
+    lock_after: Option<str>,
+}
+
+/// Encode the proposed changes and the snapshots on which they were based.
+pub fn encode_publication(publication: barman.transaction_recovery.Publication) -> str {
+    std.json.encode(WirePublication {
+        path: publication.path.clone(), user_before: publication.user_before.clone(),
+        defaults_before: publication.defaults_before.clone(), lock_before: publication.lock_before.clone(),
+        user_after: publication.user_after.clone(), lock_after: publication.lock_after.clone(),
+    })
+}
+
+/// Decode a single untrusted worker result. Reject unknown, duplicate, or absent
+/// fields rather than letting a malformed response turn into a partial change.
+pub fn decode_publication(text: str) -> Result<barman.transaction_recovery.Publication, str> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Err("invalid worker publication") }
+    let root = doc.root()
+    if !root.is_object() { return .Err("invalid worker publication") }
+    let allowed = ["path", "user_before", "defaults_before", "lock_before", "user_after", "lock_after"]
+    let seen: Vec<str> = []
+    let fields = root.fields()
+    loop {
+        let .Some(field) = fields.next(root) else { break }
+        let name = field.key_str()
+        let found = false
+        for candidate in allowed { if candidate == name { found = true } }
+        if !found { return .Err("invalid worker publication") }
+        for previous in seen { if previous == name { return .Err("invalid worker publication") } }
+        seen.push(name)
+    }
+    if seen.len() != 6 { return .Err("invalid worker publication") }
+    let wire = std.json.decode<WirePublication>(text) catch { std.json.Bad { .. } => return .Err("invalid worker publication") }
+    .Ok(barman.transaction_recovery.Publication {
+        path: wire.path, user_before: wire.user_before, defaults_before: wire.defaults_before,
+        lock_before: wire.lock_before, user_after: wire.user_after, lock_after: wire.lock_after,
+    })
+}
+
+test "worker publication round trips and rejects malformed fields" {
+    let publication = barman.transaction_recovery.Publication {
+        path: "/tmp/config", user_before: .Some("old\n"), defaults_before: .None,
+        lock_before: .Some("pins"), user_after: .Some("new\n"), lock_after: .None,
+    }
+    let encoded = encode_publication(publication)
+    let .Ok(decoded) = decode_publication(encoded) else { assert false; return }
+    assert decoded.path == "/tmp/config" && decoded.user_before == .Some("old\n")
+    assert decoded.defaults_before is .None && decoded.lock_before == .Some("pins")
+    assert decoded.user_after == .Some("new\n") && decoded.lock_after is .None
+    assert decode_publication("{}").is_err()
+    assert decode_publication("{\"path\":\"a\",\"path\":\"b\",\"user_before\":null,\"defaults_before\":null,\"lock_before\":null,\"user_after\":null,\"lock_after\":null}").is_err()
+    assert decode_publication("{\"path\":\"a\",\"user_before\":null,\"defaults_before\":null,\"lock_before\":null,\"user_after\":null,\"lock_after\":null,\"extra\":true}").is_err()
+}
+
+pub const VERB: str = "__barman_prepare_candidate"
+pub const RELOAD_VERB: str = "__barman_prepare_reload"
+pub const STARTUP_VERB: str = "__barman_prepare_startup"
+pub const FRAME: str = "barman-worker-v1:"
+pub const MAX_OUTPUT: u64 = 20 * 1024 * 1024
+
+@derive(std.Json)
+pub struct Reply {
+    pub report: Option<str>,
+    pub publication: Option<str>,
+    pub error: Option<str>,
+    pub progress: Vec<str>,
+}
+
+/// Private helper entry point. It may inspect packages and materialize cached
+/// Git checkouts, but cannot publish config, open AppKit, or serve IPC.
+pub fn prepare_payload(args: [str], reload: bool, startup: bool) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let progress = barman.package_progress.streamed()
+    let candidate: Result<barman.package_management.Candidate, str> = if args.len() != 1 { .Err("missing candidate worker payload") } else if reload {
+        prepare_reload(args[0], startup)
+    } else {
+        match barman.management_wire.decode(args[0]) {
+            .Ok(request) => barman.package_management.prepare(request.config_path, request.operation, request.verbose, mut progress),
+            .Err(error) => .Err(error.clone()),
+        }
+    }
+    let reply = match candidate {
+        .Ok(value) => Reply { report: .Some(encode_report(value.prepared.report)), publication: .Some(encode_publication(value.publication)), error: .None, progress: progress.lines.clone() },
+        .Err(error) => Reply { report: .None, publication: .None, error: .Some(error), progress: progress.lines.clone() },
+    }
+    // Lua can write arbitrary text to stdout. Only one reserved complete frame
+    // is accepted; malformed or duplicate results never authorize publication.
+    "\n${FRAME}${std.json.encode(reply)}\n"
+}
+
+fn prepare_reload(path: str, startup: bool) -> Result<barman.package_management.Candidate, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let snap = barman.config_snapshot.snapshot_layered(path)?
+    let paths = match barman.package_sources.paths_for_config(path) { .Ok(paths) => paths, .Err(e) => return .Err(e.message) }
+    let lock = barman.config_snapshot.read_optional(paths.lock)?
+    let prepared = if startup {
+        let layered = barman.config_layers.parse_at(snap.user ?? "", snap.defaults, path)?
+        barman.core_config.validate_value(layered.value.clone())?
+        let probes = barman.startup_probes.collect(path, layered.value)?
+        let inspection = barman.local_inspection.inspect_startup(path, layered, probes)?
+        barman.host_config.adopt(layered, inspection, false)?
+    } else { barman.host_config.prepare(path, snap.user ?? "", snap.defaults, .None)? }
+    .Ok(barman.package_management.Candidate {
+        publication: barman.transaction_recovery.Publication { path: path.clone(), user_before: snap.user, defaults_before: snap.defaults, lock_before: lock, user_after: .None, lock_after: .None },
+        prepared,
+    })
+}
+
+pub fn read_reply(bytes: std.bytes.Bytes) -> Result<Reply, str> {
+    let reply: Option<Reply> = .None
+    let offset = 0
+    while offset < bytes.len() {
+        let .Some((line, cursor)) = barman.worker_next_line(bytes, offset)? else { break }
+        offset = cursor
+        if !line.starts_with(FRAME) { continue }
+        if reply.is_some() { return .Err("candidate worker sent duplicate results") }
+        let parsed = std.json.decode<Reply>(line[FRAME.len()..]) catch { _ => return .Err("invalid candidate worker result") }
+        if parsed.publication.is_some() != parsed.report.is_some() || parsed.publication.is_some() == parsed.error.is_some() { return .Err("invalid candidate worker result") }
+        reply = .Some(parsed)
+    }
+    let .Some(outcome) = reply else { return .Err("candidate worker returned no result") }
+    .Ok(outcome)
+}
+
+
+/// Advance past complete worker lines and forward only typed progress frames.
+pub fn forward_progress(client: std.os.Fd, bytes: std.bytes.Bytes, mut cursor: u64) -> Result<(), str> needs { std.sys.Clock, std.os.Libc, barman.daemon_runtime.RuntimeSys } {
+    let frame = barman.package_progress.FRAME
+    while cursor < bytes.len() {
+        let .Some((line, next)) = barman.worker_next_line(bytes, cursor)? else { break }
+        cursor = next
+        if line.starts_with(frame) {
+            let progress = std.json.decode<str>(line[frame.len()..]) catch { _ => return .Err("invalid candidate progress frame") }
+            barman.daemon_runtime.management_progress(client, progress)?
+        }
+    }
+    .Ok(())
+}
+
+@derive(std.Json)
+struct WirePackage { id: Option<str>, path: str, items: Vec<str>, error: Option<str> }
+@derive(std.Json)
+struct WireReport {
+    count: u64,
+    visible: u64,
+    plugins: Vec<str>,
+    groups: Vec<Vec<str>>,
+    packages: Vec<WirePackage>,
+    package_errors: Vec<str>,
+    layout_error: Option<str>,
+    configuration_errors: Vec<str>,
+}
+
+fn encode_report(report: barman.local_inspection.Inspection) -> str {
+    let packages: Vec<WirePackage> = []
+    for package in report.package_reports {
+        let items: Vec<str> = []
+        for item in package.items { items.push(barman.effective_view.declaration_wire(item)) }
+        packages.push(WirePackage { id: package.id.clone(), path: package.path.clone(), items, error: package.error.clone() })
+    }
+    std.json.encode(WireReport {
+        count: report.packages, visible: report.visible_items, plugins: report.plugin_ids.clone(), groups: report.groups.clone(), packages,
+        package_errors: report.package_errors.clone(), layout_error: report.layout_error.clone(), configuration_errors: report.configuration_errors.clone(),
+    })
+}
+
+pub fn decode_report(text: str) -> Result<barman.local_inspection.Inspection, str> {
+    let wire = std.json.decode<WireReport>(text) catch { _ => return .Err("invalid worker inspection report") }
+    let items: Vec<(str, barman.content_model.Item)> = []
+    let packages: Vec<barman.local_inspection.PackageInfo> = []
+    for package in wire.packages {
+        let decoded: Vec<barman.content_model.Item> = []
+        for declaration in package.items {
+            let doc = toml.parse(declaration) catch { _ => return .Err("invalid worker item declaration") }
+            let .Some(raw) = doc.get("item") else { return .Err("missing worker item declaration") }
+            let item = barman.content_model.parse_item_declaration(raw)?
+            if package.id is .Some(id) { items.push(("${id}.${item.id}", item.clone())) }
+            decoded.push(item)
+        }
+        packages.push(barman.local_inspection.PackageInfo { id: package.id.clone(), path: package.path.clone(), items: decoded, error: package.error.clone() })
+    }
+    .Ok(barman.local_inspection.Inspection { packages: wire.count, visible_items: wire.visible, plugin_ids: wire.plugins, items, groups: wire.groups, package_reports: packages, package_errors: wire.package_errors, layout_error: wire.layout_error, configuration_errors: wire.configuration_errors })
+}

@@ -2,6 +2,8 @@ namespace barman.daemon_runtime
 
 const POLLIN: i16 = 1
 const POLLOUT: i16 = 4
+// Darwin send(2): do not stall the UI on a management client that stops reading.
+const MSG_DONTWAIT: i32 = 0x80
 const IO_TIMEOUT_NS: u64 = 3_000_000_000
 const MAX_FRAME: u64 = 4096
 
@@ -9,6 +11,7 @@ extern service RuntimeSys {
     fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn read(fd: i32, mut bytes: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn send_now(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
 }
 
 pub struct Snapshot {
@@ -24,6 +27,7 @@ pub linear enum ServeStep {
     Served,
     Reload { client: std.os.Fd },
     Quit,
+    Stop { client: std.os.Fd },
     Manage { client: std.os.Fd, request: barman.management_wire.Request },
 }
 
@@ -36,6 +40,7 @@ pub fn unpack(move step: ServeStep) -> (Disposition, Option<std.os.Fd>, Option<b
         .Manage { client, request } => (.Continue, .Some(client), .Some(request)),
         .Reload { client } => (.Reload, .Some(client), .None),
         .Quit => (.Quit, .None, .None),
+        .Stop { client } => (.Quit, .Some(client), .None),
         .Idle => (.Continue, .None, .None),
         .Served => (.Continue, .None, .None),
     }
@@ -117,31 +122,55 @@ pub fn poll_host(mut server: HostServer, timeout_ms: i32) -> Result<ServeStep, s
     let result = serve_client(std.os.Fd.borrow(client).raw_fd(), server.snapshot.clone())
     if result is .Ok(.Manage(request)) { return .Ok(.Manage { client, request: request.clone() }) }
     if result is .Ok(.Reload) { return .Ok(.Reload { client }) }
+    if result is .Ok(.Quit) { return .Ok(.Stop { client }) }
     std.os.close_quiet(move client)
     match result {
         .Ok(.Served) => .Ok(.Served),
-        .Ok(.Quit) => .Ok(.Quit),
         _ => .Ok(.Idle),
     }
+}
+
+fn try_send_frame(client: std.os.Fd, body: str) -> Result<(), str> needs { RuntimeSys } {
+    let bytes = std.bytes.of_str(body)
+    if bytes.len() > MAX_FRAME { return .Err("response frame exceeded size limit") }
+    let frame = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    frame.push_u32_be(bytes.len().to_u32())
+    frame.push_bytes(bytes.view_of())
+    let count = RuntimeSys.send_now(std.os.Fd.borrow(client).raw_fd(), frame.view_of(), MSG_DONTWAIT) catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => return .Ok(()),
+        e => return .Err("cannot send management response: ${e}"),
+    }
+    if count.to_u64() != frame.len() { return .Err("partial management response") }
+    .Ok(())
+}
+
+pub fn management_progress(client: std.os.Fd, line: str) -> Result<(), str> needs { std.os.Libc, RuntimeSys, std.sys.Clock } {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("progress", line)
+    writer.end_object()
+    try_send_frame(client, writer.finish())
 }
 
 /// The host replies after processing the candidate. A lost client never
 /// changes whether a candidate was already published.
 pub fn finish_management(move client: std.os.Fd, progress: [str], outcome: Result<(), str>) needs { std.os.Libc, RuntimeSys, std.sys.Clock } {
     defer std.os.close_quiet(move client)
-    let fd = std.os.Fd.borrow(client).raw_fd()
-    for line in progress {
-        let writer = std.json.Writer.new()
-        writer.begin_object()
-        writer.field_str("progress", line)
-        writer.end_object()
-        if write_response(fd, "manage", writer.finish()).is_err() { return }
-    }
+    for line in progress { if management_progress(client, line).is_err() { return } }
     let body = match outcome {
         .Ok(_) => success_response("management operation applied", "null"),
         .Err(message) => error_response(message),
     }
-    let _ = write_response(fd, "manage", body)
+    let _ = try_send_frame(client, body)
+}
+
+pub fn finish_stop(move client: std.os.Fd, outcome: Result<(), str>) needs { std.os.Libc, RuntimeSys } {
+    defer std.os.close_quiet(move client)
+    let body = match outcome {
+        .Ok(_) => success_response("host stopping", "null"),
+        .Err(message) => error_response(message),
+    }
+    let _ = try_send_frame(client, body)
 }
 
 pub fn finish_reload(move client: std.os.Fd, outcome: Result<(), str>) needs { std.os.Libc, RuntimeSys, std.sys.Clock } {
@@ -150,7 +179,7 @@ pub fn finish_reload(move client: std.os.Fd, outcome: Result<(), str>) needs { s
         .Ok(_) => success_response("reload requested", "null"),
         .Err(message) => error_response(message),
     }
-    let _ = write_response(std.os.Fd.borrow(client).raw_fd(), "reload", body)
+    let _ = try_send_frame(client, body)
 }
 
 pub fn close_host(move server: HostServer) needs { std.os.Libc, std.sys.Signals } {
@@ -181,7 +210,7 @@ fn serve_client(fd: i32, snapshot: Snapshot) -> Result<ClientStep, str> needs { 
             "status" => { write_response(fd, "status", status_response(snapshot))?; .Ok(.Served) },
             "reload" => .Ok(.Reload),
             "plugins" => { write_plugins(fd, snapshot)?; .Ok(.Served) },
-            "stop" | "quit" => { write_response(fd, validated.command, success_response("host stopping", "null"))?; .Ok(.Quit) },
+            "stop" | "quit" => .Ok(.Quit),
             "manage" => {
                 let .Some(payload) = validated.management_json else {
                     return write_error(fd, "manage", "missing management operation")

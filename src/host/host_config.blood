@@ -1,11 +1,12 @@
 namespace barman.host_config
 
 pub struct PreparedConfig {
+    pub sheet: barman.style_sheet.Sheet
     pub report: barman.local_inspection.Inspection
     pub bar: barman.bar_config.BarConfig
     pub theme: barman.style_model.Theme
     pub item_configs: Vec<(str, barman.style_model.ItemConfig)>
-    pub entries: Vec<(str, Option<toml.Value>)>
+    pub entries: Vec<barman.live_plugins.Spec>
 }
 
 /// Resolve a layered configuration and inspect its packages without opening
@@ -20,8 +21,36 @@ pub fn load(config_path: str) -> Result<PreparedConfig, str> needs { std.sys.Env
 pub fn prepare(config_path: str, user: str, defaults: Option<str>, lock: Option<barman.package_lock.LockFile>) -> Result<PreparedConfig, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let layered = barman.config_layers.parse_at(user, defaults, config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
-    let report = barman.local_inspection.inspect_config_with(config_path.clone(), layered.value.clone(), lock)?
-    if barman.local_inspection.inspection_error(report.clone()) is .Some(message) { return .Err(message) }
+    let report = barman.local_inspection.inspect_config_report(config_path.clone(), layered, lock)?
+    adopt(layered, report, true)
+}
+
+/// Resolve styles during worker inspection. Startup keeps healthy widgets with
+/// diagnostics; a running host replaces its layout only after strict validation.
+pub fn adopt(layered: barman.config_layers.Layered, report: barman.local_inspection.Inspection, strict: bool) -> Result<PreparedConfig, str> {
+    let sheet = compile_sheet(layered)?
+    let checked = report.clone()
+    let styles = barman.style_inspection.inspect(report, sheet, layered.value)
+    for error in styles.errors { checked.configuration_errors.push(error.clone()) }
+    assemble(layered, checked, sheet, strict)
+}
+
+/// The private preparation worker already inspected every selector state. The
+/// event loop revalidates the typed declarations/config but must not repeat
+/// that traversal or append the same diagnostics twice.
+pub fn adopt_prechecked(layered: barman.config_layers.Layered, report: barman.local_inspection.Inspection, strict: bool) -> Result<PreparedConfig, str> {
+    assemble(layered, report, compile_sheet(layered)?, strict)
+}
+
+fn compile_sheet(layered: barman.config_layers.Layered) -> Result<barman.style_sheet.Sheet, str> {
+    match barman.style_sheet.compile(layered.default_style, layered.user_style) {
+        .Ok(sheet) => .Ok(sheet),
+        .Err(err) => .Err("invalid style: ${err}"),
+    }
+}
+
+fn assemble(layered: barman.config_layers.Layered, report: barman.local_inspection.Inspection, sheet: barman.style_sheet.Sheet, strict: bool) -> Result<PreparedConfig, str> {
+    if strict && barman.local_inspection.inspection_error(report) is .Some(message) { return .Err(message) }
     let bar = match barman.config_parse.parse_value(layered.value.get("bar")) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
@@ -38,13 +67,15 @@ pub fn prepare(config_path: str, user: str, defaults: Option<str>, lock: Option<
             item_configs.push((entry.key.clone(), config))
         }
     }
-    let entries: Vec<(str, Option<toml.Value>)> = []
+    let entries: Vec<barman.live_plugins.Spec> = []
     for report_pkg in report.package_reports.clone() {
         if report_pkg.id is .Some(id) {
             if report_pkg.error is .None {
-                entries.push((report_pkg.path.clone(), barman.local_inspection.plugin_settings(layered.value.clone(), id)))
+                let item_ids: Vec<str> = []
+                for item in report_pkg.items { item_ids.push(item.id.clone()) }
+                entries.push(barman.live_plugins.Spec { id: id.clone(), path: report_pkg.path.clone(), settings: barman.local_inspection.plugin_settings(layered.value.clone(), id), item_ids })
             }
         }
     }
-    .Ok(PreparedConfig { report, bar, theme, item_configs, entries })
+    .Ok(PreparedConfig { sheet: sheet.clone(), report: report.clone(), bar, theme, item_configs, entries })
 }

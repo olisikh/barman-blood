@@ -8,7 +8,7 @@ const MAX_EVENTS_PER_PUMP: u64 = 64
 /// Owns the live Lua instances and AppKit windows for one host generation.
 pub linear struct Session {
     priv state: SessionState
-    priv plugins: barman.plugin_runtime.PluginSet
+    priv plugins: barman.live_plugins.Set
 }
 
 struct SessionState {
@@ -25,7 +25,6 @@ struct SessionState {
     config_path: str
     bar: barman.bar_config.BarConfig
     style_context: barman.bar_render.StyleContext
-    animation_schedule: std.BTreeMap<str, barman.plugin_runtime.AnimationSlot>
     next_tick: u64
     next_screen_check: u64
     popup_dirty: bool
@@ -33,6 +32,8 @@ struct SessionState {
     hover_popup_deadline: Option<u64>
     menu_pressed: bool
     menu_pressed_id: Option<str>
+    menu_selection: Option<u64>
+    menu_pointer: Option<barman.appkit_bar.Point>
     snapshot_dirty: bool
 }
 
@@ -62,26 +63,18 @@ fn push_diagnostic(mut diagnostics: Vec<str>, message: str) {
     if !diagnostics.contains(message.clone()) { diagnostics.push(message.clone()) }
 }
 
-fn runtime_ids(set: barman.plugin_runtime.PluginSet) -> Vec<str> {
-    let out: Vec<str> = []
-    for runtime in set.runtimes { out.push(runtime.id.clone()) }
-    out
-}
-
-fn plugin_status_list(package_reports: [barman.local_inspection.PackageInfo], set: barman.plugin_runtime.PluginSet) -> Vec<(str, str)> {
-    let ids = runtime_ids(set)
+fn plugin_status_list(package_reports: [barman.local_inspection.PackageInfo], set: barman.live_plugins.Set) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for report in package_reports {
         if report.id is .Some(id) {
-            let failed_package = report.error is .Some(_)
-            let running = !failed_package && contains_str(ids.view_of(), id)
-            out.push((id.clone(), if running { "running".clone() } else { "failed".clone() }))
+            let status = if report.error.is_some() { "failed".clone() } else { barman.live_plugins.status(set, id) }
+            out.push((id.clone(), status))
         }
     }
     out
 }
 
-fn initial_diagnostics(report: barman.local_inspection.Inspection, set: barman.plugin_runtime.PluginSet) -> Vec<str> {
+fn initial_diagnostics(report: barman.local_inspection.Inspection, set: barman.live_plugins.Set) -> Vec<str> {
     let out: Vec<str> = []
     for error in report.package_errors { push_diagnostic(mut out, error.clone()) }
     for error in report.configuration_errors { push_diagnostic(mut out, error.clone()) }
@@ -91,7 +84,7 @@ fn initial_diagnostics(report: barman.local_inspection.Inspection, set: barman.p
 }
 
 fn refresh_changed(mut session: SessionState, changed: [str]) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    let spec = barman.bar_render.interaction_from_selection(session.state, session.items.view_of())
+    let spec = barman.bar_render.interaction_from_selection(session.state)
     let index: u64 = 0
     while index < session.panels.len() {
         let old = session.panels[index].clone()
@@ -132,31 +125,51 @@ fn apply_plugin_outcome(mut session: SessionState, before_ids: [str], after_ids:
     outcome
 }
 
-fn dispatch_spec(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, event: barman.plugin_runtime.EventSpec) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe, barman.appkit_bar.ObjC, std.mem.Arena, std.sys.Stdio } {
-    let before_ids = runtime_ids(plugins)
-    let (next_set, updates, errors) = barman.plugin_runtime.dispatch_event(move plugins, event)
-    let after_ids = runtime_ids(next_set)
-    let result = apply_plugin_outcome(mut session, before_ids.view_of(), after_ids, move updates, errors)
-    (next_set, result)
+fn dispatch_spec(mut session: SessionState, move plugins: barman.live_plugins.Set, event: barman.plugin_runtime.EventSpec) -> (barman.live_plugins.Set, Result<(), str>) {
+    let _ = session
+    (barman.live_plugins.dispatch(move plugins, event), .Ok(()))
 }
 
-fn dispatch_animation(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe, barman.appkit_bar.ObjC, std.mem.Arena, std.sys.Stdio, std.sys.Clock } {
-    let before_ids = runtime_ids(plugins)
-    let now_ms = std.sys.Clock.now() / 1_000_000
-    let (next_set, next_schedule, updates, errors) = barman.plugin_runtime.dispatch_animation(move plugins, now_ms, move session.animation_schedule)
-    session.animation_schedule = next_schedule
-    let after_ids = runtime_ids(next_set)
-    let result = apply_plugin_outcome(mut session, before_ids.view_of(), after_ids, move updates, errors)
-    (next_set, result)
+fn collect_plugin_updates(mut session: SessionState, move plugins: barman.live_plugins.Set) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, std.sys.Stdio } {
+    let before = barman.live_plugins.ids(plugins)
+    let (next, updates, errors, changed) = barman.live_plugins.poll(move plugins, std.sys.Clock.now())
+    if changed { session.snapshot_dirty = true }
+    let after = barman.live_plugins.ids(next)
+    let result = apply_plugin_outcome(mut session, before.view_of(), after, move updates, errors)
+    (next, result)
+}
+
+pub fn take_image_job(mut session: Session) -> Option<barman.image_cache.Key> {
+    barman.image_cache.next_job(mut session.state.images)
+}
+
+pub fn finish_image(mut session: Session, key: barman.image_cache.Key, reply: Result<std.bytes.Bytes, str>) needs { barman.appkit_bar.ObjC, std.os.Libc, std.Unsafe } {
+    barman.appkit_bar.finish_image_job(mut session.state.images, key, reply)
+}
+
+/// Poll an unpublished session's startup acknowledgments without dispatching
+/// host events. An initialization error vetoes publication of the candidate.
+pub fn check_startup(move session: Session) -> (Session, Result<bool, str>) needs { std.sys.Process, std.sys.Clock } {
+    let Session { state, plugins } = move session
+    let (next, _, errors, _) = barman.live_plugins.poll(move plugins, std.sys.Clock.now())
+    let result: Result<bool, str> = if errors.is_empty() { .Ok(barman.live_plugins.all_ready(next)) } else { .Err(errors[0].clone()) }
+    (Session { state, plugins: next }, result)
+}
+
+pub fn show(session: Session) needs { barman.appkit_bar.ObjC } {
+    for panel in session.state.panels { barman.appkit_bar.show_window(panel.window) }
 }
 
 /// Current status, usable before the socket is published.
 pub fn snapshot(session: Session) -> barman.daemon_runtime.Snapshot {
+    let plugins = plugin_status_list(session.state.package_reports.view_of(), session.plugins)
+    let degraded = false
+    for (_, status) in plugins { if status == "failed" { degraded = true } }
     barman.daemon_runtime.Snapshot {
         pid: session.state.pid,
-        state: "running",
+        state: if degraded { "degraded" } else { "running" },
         config: session.state.config_path.clone(),
-        plugins: plugin_status_list(session.state.package_reports.view_of(), session.plugins),
+        plugins,
         diagnostics: session.state.diagnostics.clone(),
     }
 }
@@ -175,51 +188,21 @@ pub fn begin(mut session: Session, now: u64) {
 }
 
 /// Advance native input, plugin events, and screen state once before IPC polls.
-pub fn pump(move session: Session) -> (Session, Result<(), str>) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+pub fn pump(move session: Session) -> (Session, Result<(), str>) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let Session { state, plugins } = move session
     let (next, outcome) = pump_state(mut state, move plugins)
     (Session { state, plugins: next }, outcome)
 }
 
-fn pump_state(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
-    let current = plugins
-    let event_count: u64 = 0
-    while event_count < MAX_EVENTS_PER_PUMP {
-        match barman.appkit_bar.next_event() {
-            .Some(event) => {
-                let (next, handled) = handle_native_event(mut session, move current, event)
-                current = next
-                barman.appkit_bar.send_event(event.handle)
-                match handled {
-                    .Ok(_) => (),
-                    .Err(message) => return (current, .Err(message.clone())),
-                }
-                event_count += 1
-            },
-            .None => break,
-        }
-    }
+fn pump_state(mut session: SessionState, move plugins: barman.live_plugins.Set) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+    let (current, events) = drain_native_events(mut session, move plugins)
+    if events.is_err() { return (current, events) }
     let point = barman.appkit_bar.mouse_location()
-    let input = barman.bar_interaction.Input.PointerMove { x: point.x, y: point.y, modifiers: Vec.new<str>() }
-    let (next, handled) = handle_input(mut session, move current, input)
-    current = next
-    match handled {
-        .Ok(_) => (),
-        .Err(message) => return (current, .Err(message.clone())),
-    }
     let buttons = barman.appkit_bar.pressed_mouse_buttons()
-    let still_pressed = (session.state.pressed is .Some(_)) || (session.state.pressed_popup is .Some(_))
-    if (buttons & 1) == 0 && still_pressed {
-        let input = barman.bar_interaction.Input.PointerUp { x: point.x, y: point.y, modifiers: Vec.new<str>() }
-        let (next, handled) = handle_input(mut session, move current, input)
-        current = next
-        match handled {
-            .Ok(_) => (),
-            .Err(message) => return (current, .Err(message.clone())),
-        }
-    }
     let now = std.sys.Clock.now()
-    update_popup_presence(mut session, point.x, point.y, now)
+    let (next, pointer) = apply_pointer_sample(mut session, move current, point, buttons, now)
+    current = next
+    if pointer.is_err() { return (current, pointer) }
     if now >= session.next_tick {
         session.next_tick = now + TICK_NS
         let event = barman.plugin_runtime.EventSpec { kind: "tick".clone(), item: .None, target: .None, action: .None, button: .None, modifiers: Vec.new<str>() }
@@ -230,18 +213,20 @@ fn pump_state(mut session: SessionState, move plugins: barman.plugin_runtime.Plu
             .Err(message) => return (current, .Err(message.clone())),
         }
     }
-    let (next, handled) = dispatch_animation(mut session, move current)
+    let (next, handled) = collect_plugin_updates(mut session, move current)
     current = next
     match handled {
         .Ok(_) => (),
         .Err(message) => return (current, .Err(message.clone())),
     }
+    let events = refresh_screens(mut session, now)
+    current = send_pointer_events(move current, events.view_of())
     match sync_popup(mut session) {
         .Ok(_) => (),
         .Err(message) => return (current, .Err(message.clone())),
     }
     sync_menu(mut session)
-    refresh_screens(mut session, now)
+    barman.appkit_bar.prune_image_demand(mut session.images)
     for message in barman.image_cache.take_diagnostics(mut session.images) {
         std.sys.Stdio.eprintln("barman: ${message}")
         if session.diagnostics.len() < MAX_STATUS_DIAGNOSTICS {
@@ -252,77 +237,140 @@ fn pump_state(mut session: SessionState, move plugins: barman.plugin_runtime.Plu
     (current, .Ok(()))
 }
 
-fn refresh_screens(mut session: SessionState, now: u64) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, std.sys.Stdio } {
-    if now >= session.next_screen_check {
-        session.next_screen_check = now + SCREEN_CHECK_NS
-        let displays_all = match session.bar.displays { .All => true, .Active => false }
-        let infos = barman.appkit_bar.screen_infos(displays_all)
-        let changed = infos.len() != session.panels.len()
-        if !changed {
-            let i: u64 = 0
-            while i < infos.len() {
-                let info = infos[i].clone()
-                let panel = session.panels[i].clone()
-                if info.frame.origin.x != panel.screen_frame.x || info.frame.origin.y != panel.screen_frame.y ||
-                   info.frame.size.width != panel.screen_frame.width || info.frame.size.height != panel.screen_frame.height ||
-                   info.visible.origin.x != panel.visible.x || info.visible.origin.y != panel.visible.y ||
-                   info.visible.size.width != panel.visible.width || info.visible.size.height != panel.visible.height ||
-                   info.name != panel.screen_name || info.number != panel.screen_number {
-                    changed = true
-                    break
-                }
-                i += 1
-            }
-        }
-        if changed {
-            if session.menu is .Some(menu_panel) { barman.bar_render.close_menu_panel(menu_panel) }
-            session.menu = .None
-            if session.popup is .Some(popup_panel) { barman.bar_render.close_panel(popup_panel) }
-            session.popup = .None
-            session.state = barman.bar_interaction.new_state()
-            let spec = barman.bar_render.interaction_from_selection(session.state, session.items.view_of())
-            match barman.bar_render.render_panels_for_groups(session.groups.view_of(), session.items.view_of(), displays_all, session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec, session.style_context.clone(), mut session.images) {
-                .Ok(next_panels) => {
-                    for old_panel in session.panels { barman.bar_render.close_panel(old_panel) }
-                    session.panels = next_panels
-                },
-                .Err(_) => {
-                    std.sys.Stdio.eprintln("barman: screen update error: cannot render bar panels")
-                },
-            }
+fn apply_pointer_sample(mut session: SessionState, move plugins: barman.live_plugins.Set, point: barman.appkit_bar.Point, buttons: u64, now: u64) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+    let current = plugins
+    // A context menu tracks pointer input independently of the bar. Moving
+    // from its owner into a menu must not dismiss it via a bar hover redraw.
+    if session.state.menu.is_some() {
+        track_menu_pointer(mut session, point)
+        return (current, .Ok(()))
+    }
+    let input = barman.bar_interaction.Input.PointerMove { x: point.x, y: point.y, modifiers: Vec.new<str>() }
+    let (next, handled) = handle_input(mut session, move current, input)
+    current = next
+    match handled {
+        .Ok(_) => (),
+        .Err(message) => return (current, .Err(message.clone())),
+    }
+    let still_pressed = (session.state.pressed is .Some(_)) || (session.state.pressed_popup is .Some(_))
+    if (buttons & 1) == 0 && still_pressed {
+        let input = barman.bar_interaction.Input.PointerUp { x: point.x, y: point.y, modifiers: Vec.new<str>() }
+        let (next, handled) = handle_input(mut session, move current, input)
+        current = next
+        match handled {
+            .Ok(_) => (),
+            .Err(message) => return (current, .Err(message.clone())),
         }
     }
+    update_popup_presence(mut session, point.x, point.y, now)
+    (current, .Ok(()))
 }
-
+fn drain_native_events(mut session: SessionState, move plugins: barman.live_plugins.Set) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+    let current = plugins
+    let event_count: u64 = 0
+    while event_count < MAX_EVENTS_PER_PUMP {
+        match barman.appkit_bar.next_event() {
+            .Some(event) => {
+                let menu_key = session.state.menu.is_some() && event.kind == 10
+                let (next, handled) = handle_native_event(mut session, move current, event)
+                current = next
+                if !menu_key { barman.appkit_bar.send_event(event.handle) }
+                match handled {
+                    .Ok(_) => (),
+                    .Err(message) => return (current, .Err(message.clone())),
+                }
+                event_count += 1
+            },
+            .None => break,
+        }
+    }
+    (current, .Ok(()))
+}
+fn refresh_screens(mut session: SessionState, now: u64) -> Vec<barman.bar_interaction.EventSpec> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, std.sys.Stdio } {
+    if now < session.next_screen_check { return [] }
+    session.next_screen_check = now + SCREEN_CHECK_NS
+    let displays_all = session.bar.displays is .All
+    let infos = barman.appkit_bar.screen_infos(displays_all)
+    reconcile_screens(mut session, infos.view_of())
+}
+/// Apply one topology snapshot to the actual retained windows. Keep this
+/// separate from NSScreen sampling to test add/remove without system changes.
+fn reconcile_screens(mut session: SessionState, infos: [barman.appkit_bar.ScreenInfo]) -> Vec<barman.bar_interaction.EventSpec> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, std.sys.Stdio } {
+    let previous: Vec<barman.appkit_bar.ScreenInfo> = []
+    for panel in session.panels { previous.push(panel.screen.clone()) }
+    if !barman.appkit_bar.screen_layout_changed(previous.view_of(), infos) {
+        for i in 0..infos.len() {
+            if barman.appkit_bar.rect_equal(previous[i].visible, infos[i].visible) { continue }
+            let panel = session.panels[i].clone()
+            panel.screen.visible = infos[i].visible
+            session.panels[i] = panel.clone()
+            if session.state.popup is .Some(open) && open.panel == panel.window {
+                session.state.pressed_popup = .None
+                session.popup_dirty = true
+            }
+        }
+        return []
+    }
+    if session.menu is .Some(menu_panel) { barman.bar_render.close_menu_panel(menu_panel) }
+    session.menu = .None
+    session.menu_pressed = false
+    session.menu_pressed_id = .None
+    session.menu_selection = .None
+    session.menu_pointer = .None
+    if session.popup is .Some(popup_panel) { barman.bar_render.close_panel(popup_panel) }
+    session.popup = .None
+    session.popup_dirty = false
+    session.popup_inside = false
+    session.hover_popup_deadline = .None
+    let events: Vec<barman.bar_interaction.EventSpec> = []
+    for selection in [session.state.hovered_popup.clone(), session.state.hovered.clone()] {
+        if selection is .Some(hit) { events.push(barman.bar_interaction.selection_event(hit, "hover_leave", .None, [])) }
+    }
+    session.state = barman.bar_interaction.new_state()
+    let spec = barman.bar_render.interaction_from_selection(session.state)
+    match barman.bar_render.render_panels_for_screens(session.groups.view_of(), session.items.view_of(), infos, session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec, session.style_context.clone(), mut session.images) {
+        .Ok(next_panels) => {
+            for old_panel in session.panels { barman.bar_render.close_panel(old_panel) }
+            session.panels = next_panels
+            for panel in session.panels { barman.appkit_bar.show_window(panel.window) }
+        },
+        .Err(_) => std.sys.Stdio.eprintln("barman: screen update error: cannot render bar panels"),
+    }
+    events
+}
 /// Close Lua before releasing transient and bar windows.
-pub fn close(move session: Session) needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe, barman.appkit_bar.ObjC } {
+pub fn close(move session: Session) needs { std.sys.Process, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe, barman.appkit_bar.ObjC } {
     let Session { state, plugins } = move session
-    barman.plugin_runtime.close_plugin_set(move plugins)
+    barman.live_plugins.close(move plugins)
     if state.menu is .Some(panel) { barman.bar_render.close_menu_panel(panel) }
     if state.popup is .Some(panel) { barman.bar_render.close_panel(panel) }
     for panel in state.panels { barman.bar_render.close_panel(panel) }
     barman.appkit_bar.close_images(state.images)
 }
 
-/// Load live Lua instances and open the initial bar panels. On failure this
+/// Load live Lua instances and prepare hidden panels. On failure this
 /// releases what it opened; on success the caller must close the session.
-pub fn open(config_path: str) -> Result<Session, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+pub fn open(config_path: str) -> Result<Session, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let prepared = barman.host_config.load(config_path.clone())?
     open_prepared(config_path, prepared, false)
 }
 
 /// Stage a replacement session while the current session is still alive.
-pub fn open_prepared(config_path: str, prepared: barman.host_config.PreparedConfig, strict: bool) -> Result<Session, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    let report = prepared.report.clone()
-    let bar = prepared.bar.clone()
-    let style_context = barman.bar_render.StyleContext { theme: prepared.theme.clone(), item_configs: prepared.item_configs.clone() }
-    let plugin_set = match barman.plugin_runtime.load_plugin_set(prepared.entries.view_of()) {
+pub fn open_prepared(config_path: str, prepared: barman.host_config.PreparedConfig, strict: bool) -> Result<Session, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let plugin_set = match barman.live_plugins.load(prepared.entries.view_of()) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
     }
+    assemble_session(config_path, prepared, strict, move plugin_set)
+}
+
+fn assemble_session(config_path: str, prepared: barman.host_config.PreparedConfig, strict: bool, move plugin_set: barman.live_plugins.Set) -> Result<Session, str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let report = prepared.report.clone()
+    let bar = prepared.bar.clone()
+    let style_context = barman.bar_render.StyleContext { sheet: prepared.sheet.clone(), theme: prepared.theme.clone(), item_configs: prepared.item_configs.clone() }
     if strict && !plugin_set.failed.is_empty() {
         let error = plugin_set.failed[0].clone()
-        barman.plugin_runtime.close_plugin_set(move plugin_set)
+        barman.live_plugins.close(move plugin_set)
         return .Err(error)
     }
     barman.host_fonts.register_package_fonts(report.package_reports.view_of())
@@ -331,13 +379,12 @@ pub fn open_prepared(config_path: str, prepared: barman.host_config.PreparedConf
     let panels = match barman.bar_render.render_panels_for_groups(report.groups.view_of(), report.items.view_of(), displays_all, bar.height.to_f64(), bar.padding.to_f64(), bar.background.clone(), bar.foreground.clone(), barman.bar_render.no_interaction(), style_context.clone(), mut images) {
         .Ok(value) => value,
         .Err(_) => {
-            barman.plugin_runtime.close_plugin_set(move plugin_set)
+            barman.live_plugins.close(move plugin_set)
             barman.appkit_bar.close_images(images)
             return .Err("cannot render bar panels")
         },
     }
     let diagnostics = initial_diagnostics(report.clone(), plugin_set)
-    let animation_schedule = std.BTreeMap.new<str, barman.plugin_runtime.AnimationSlot>()
     let state = SessionState {
         images,
         items: report.items.clone(),
@@ -352,7 +399,6 @@ pub fn open_prepared(config_path: str, prepared: barman.host_config.PreparedConf
         config_path: config_path.clone(),
         bar,
         style_context,
-        animation_schedule,
         next_tick: 0,
         next_screen_check: 0,
         popup_dirty: false,
@@ -360,6 +406,8 @@ pub fn open_prepared(config_path: str, prepared: barman.host_config.PreparedConf
         hover_popup_deadline: .None,
         menu_pressed: false,
         menu_pressed_id: .None,
+        menu_selection: .None,
+        menu_pointer: .None,
         snapshot_dirty: false,
     }
     .Ok(Session { state, plugins: plugin_set })

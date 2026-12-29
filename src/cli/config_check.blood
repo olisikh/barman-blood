@@ -39,20 +39,18 @@ pub fn has_empty_runtime(value: toml.Value) -> Result<bool, str> {
     .Ok(packages && layout && plugins && items)
 }
 
-/// Validate syntax and schema for configurations with no packages, plugins,
-/// items or visible layout entries. Those configurations inspect to an empty
-/// report and produce the exact reference success line. Configurations that
-/// need package/plugin resolution fail explicitly until inspection is ported.
-pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+/// Validate configuration, loaded declarations, and selector interactions.
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let raw = barman.config_argument(args)?
     let snapshot = barman.config_snapshot.snapshot_layered(raw)?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user, snapshot.defaults, raw.clone())?
     barman.core_config.validate_value(layered.value.clone())?
-    if has_empty_runtime(layered.value.clone())? {
-        return .Ok("configuration OK: 0 package(s), 0 visible item(s)\n")
-    }
-    let report = barman.local_inspection.inspect_config(raw, layered.value)?
+    let report = barman.local_inspection.inspect_config_report(raw, layered, .None)?
+    let styles = barman.style_inspection.for_layers(report, layered)
+    barman.style_inspection.print_warnings(styles)
+    for error in styles.errors { report.configuration_errors.push(error.clone()) }
+    if barman.local_inspection.inspection_error(report) is .Some(message) { return .Err(message) }
     .Ok("configuration OK: ${report.packages} package(s), ${report.visible_items} visible item(s)\n")
 }
 

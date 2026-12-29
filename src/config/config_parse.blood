@@ -80,7 +80,7 @@ fn apply_bar(mut config: barman.bar_config.BarConfig, bar: toml.Value, shadowed:
                 other => return .Err(barman.layered_error.format("bar.displays", barman.layered_error.invalid_type(other, "`all` or `active`"))),
             }
         } else {
-            return .Err(barman.layered_error.format("bar", barman.layered_error.unknown_field(key, ["height", "padding", "background", "foreground", "displays"])))
+            return .Err(barman.layered_error.format("bar", barman.layered_error.unknown_field(key, ["height", "padding", "background", "displays"])))
         }
     }
     .Ok(())
@@ -104,7 +104,7 @@ test "overlay merges bar fields and user wins" {
 }
 
 test "rejects unknown bar keys" {
-    assert parse("[bar]\nextra = true\n", .None) == .Err("invalid layered configuration: unknown field `extra`, expected one of `height`, `padding`, `background`, `foreground`, `displays`\nin `bar`\n")
+    assert parse("[bar]\nextra = true\n", .None) == .Err("invalid layered configuration: unknown field `extra`, expected one of `height`, `padding`, `background`, `displays`\nin `bar`\n")
 }
 
 test "rejects wrong field types" {

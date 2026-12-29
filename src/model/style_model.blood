@@ -34,6 +34,14 @@ pub struct Border {
     pub width: u32
 }
 
+/// Partial border values cascade independently; an absent color does not draw a stroke.
+@derive(std.Eq)
+pub struct BorderPatch {
+    pub color: Option<str>
+    pub width: Option<u32>
+    pub radius: Option<u32>
+}
+
 @derive(std.Eq)
 pub struct IconStyle {
     pub color: Option<str>
@@ -58,6 +66,7 @@ pub struct Style {
     pub margin: Option<Insets>
     pub corner_radius: Option<u32>
     pub border: Option<Border>
+    pub border_patch: Option<BorderPatch>
     pub width: Option<u32>
     pub height: Option<u32>
     pub align: Option<TextAlign>
@@ -123,6 +132,8 @@ pub struct ResolvedStyle {
     pub margin_bottom: u32
     pub corner_radius: u32
     pub border: Option<Border>
+    pub border_color: Option<str>
+    pub border_width: Option<u32>
     pub item_spacing: u32
     pub width: Option<u32>
     pub height: Option<u32>
@@ -140,7 +151,7 @@ pub struct ResolvedContentStyle {
 }
 
 pub fn empty_style() -> Style {
-    Style { font: .None, icon: .None, foreground: .None, background: .None, padding: .None, margin: .None, corner_radius: .None, border: .None, width: .None, height: .None, align: .None, gap: .None }
+    Style { font: .None, icon: .None, foreground: .None, background: .None, padding: .None, margin: .None, corner_radius: .None, border: .None, border_patch: .None, width: .None, height: .None, align: .None, gap: .None }
 }
 
 pub fn empty_theme() -> Theme {
@@ -153,7 +164,7 @@ pub fn empty_item() -> ItemConfig { ItemConfig { style: empty_style(), states: M
 pub fn state(move style: Style) -> StateConfig { StateConfig { style } }
 
 pub fn initial(move foreground: str) -> ResolvedStyle {
-    ResolvedStyle { font: .None, icon_font: .None, icon_color: .None, icon_size: .None, foreground, background: .None, padding_left: 0, padding_right: 0, padding_top: 0, padding_bottom: 0, margin_left: 0, margin_right: 0, margin_top: 0, margin_bottom: 0, corner_radius: 0, border: .None, item_spacing: 0, width: .None, height: .None, align: .Left, gap: .None }
+    ResolvedStyle { font: .None, icon_font: .None, icon_color: .None, icon_size: .None, foreground, background: .None, padding_left: 0, padding_right: 0, padding_top: 0, padding_bottom: 0, margin_left: 0, margin_right: 0, margin_top: 0, margin_bottom: 0, corner_radius: 0, border: .None, border_color: .None, border_width: .None, item_spacing: 0, width: .None, height: .None, align: .Left, gap: .None }
 }
 
 fn has_state(states: [str], needle: str) -> bool { for state in states { if state == needle { return true } }; false }
@@ -225,8 +236,21 @@ pub fn merge_style(base: Style, overlay: Style) -> Style {
             .None => { out.margin = .Some(patch) },
         }
     }
-    if overlay.corner_radius is .Some(value) { out.corner_radius = .Some(value) }
-    if overlay.border is .Some(value) { out.border = .Some(value.clone()) }
+    if overlay.corner_radius is .Some(value) {
+        out.corner_radius = .Some(value)
+        if out.border_patch is .Some(existing) { let patch = existing.clone(); patch.radius = .Some(value); out.border_patch = .Some(patch) }
+    }
+    if overlay.border is .Some(value) {
+        out.border = .Some(value.clone())
+        if out.border_patch is .Some(existing) { let patch = existing.clone(); patch.color = .Some(value.color.clone()); patch.width = .Some(value.width); out.border_patch = .Some(patch) }
+    }
+    if overlay.border_patch is .Some(patch) {
+        let merged = out.border_patch ?? BorderPatch { color: .None, width: .None, radius: .None }
+        if patch.color is .Some(v) { merged.color = .Some(v.clone()) }
+        if patch.width is .Some(v) { merged.width = .Some(v) }
+        if patch.radius is .Some(v) { merged.radius = .Some(v) }
+        out.border_patch = .Some(merged)
+    }
     if overlay.width is .Some(value) { out.width = .Some(value) }
     if overlay.height is .Some(value) { out.height = .Some(value) }
     if overlay.align is .Some(value) { out.align = .Some(value) }
@@ -246,7 +270,16 @@ pub fn apply_style(mut resolved: ResolvedStyle, style: Style) {
     if style.padding is .Some(v) { apply_insets(mut resolved, true, v) }
     if style.margin is .Some(v) { apply_insets(mut resolved, false, v) }
     if style.corner_radius is .Some(v) { resolved.corner_radius = v }
-    if style.border is .Some(v) { resolved.border = .Some(v.clone()) }
+    if style.border is .Some(v) { resolved.border = .Some(v.clone()); resolved.border_color = .Some(v.color.clone()); resolved.border_width = .Some(v.width) }
+    if style.border_patch is .Some(patch) {
+        if patch.color is .Some(v) { resolved.border_color = .Some(v.clone()) }
+        if patch.width is .Some(v) { resolved.border_width = .Some(v) }
+        if patch.radius is .Some(v) { resolved.corner_radius = v }
+        if resolved.border_color is .Some(color) {
+            let width = resolved.border_width ?? 1
+            resolved.border = if width > 0 { .Some(Border { color: color.clone(), width }) } else { .None }
+        } else { resolved.border = .None }
+    }
     if style.width is .Some(v) { resolved.width = .Some(v) }
     if style.height is .Some(v) { resolved.height = .Some(v) }
     if style.align is .Some(v) { resolved.align = v }
@@ -264,7 +297,7 @@ pub fn apply_theme(mut resolved: ResolvedStyle, theme: Theme) {
     if theme.margin is .Some(v) { apply_insets(mut resolved, false, v) }
     if theme.item_spacing is .Some(v) { resolved.item_spacing = v }
     if theme.corner_radius is .Some(v) { resolved.corner_radius = v }
-    if theme.border is .Some(v) { resolved.border = .Some(v.clone()) }
+    if theme.border is .Some(v) { resolved.border = .Some(v.clone()); resolved.border_color = .Some(v.color.clone()); resolved.border_width = .Some(v.width) }
 }
 
 pub fn validate_style(style: Style) -> Result<(), str> {
@@ -279,6 +312,9 @@ pub fn validate_style(style: Style) -> Result<(), str> {
     if style.border is .Some(border) {
         if !barman.bar_config.valid_color(border.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
         if border.width == 0 { return .Err("border.width must be greater than 0") }
+    }
+    if style.border_patch is .Some(patch) {
+        if patch.color is .Some(color) && !barman.bar_config.valid_color(color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
     }
     if style.width == .Some(0) { return .Err("width must be greater than 0") }
     if style.height == .Some(0) { return .Err("height must be greater than 0") }
@@ -321,7 +357,7 @@ pub fn resolve_style(move foreground: str, theme: Theme, base: Style, base_state
             }
         }
     }
-    validate_resolved(resolved.clone())
+    validate_resolved(resolved.clone())?
     .Ok(resolved)
 }
 
@@ -347,7 +383,7 @@ pub fn resolve_popup_style(move foreground: str, theme: Theme, plugin: Option<(S
             }
         }
     }
-    validate_resolved(resolved.clone())
+    validate_resolved(resolved.clone())?
     .Ok(resolved)
 }
 
@@ -368,7 +404,7 @@ pub fn resolve_content_style(move parent: ResolvedStyle, style: Option<Style>) -
 }
 
 pub fn inherited_resolved(move parent: ResolvedStyle) -> ResolvedStyle {
-    ResolvedStyle { font: parent.font, icon_font: parent.icon_font, icon_color: parent.icon_color, icon_size: parent.icon_size, foreground: parent.foreground, background: .None, padding_left: 0, padding_right: 0, padding_top: 0, padding_bottom: 0, margin_left: 0, margin_right: 0, margin_top: 0, margin_bottom: 0, corner_radius: 0, border: .None, item_spacing: 0, width: .None, height: .None, align: parent.align, gap: .None }
+    ResolvedStyle { font: parent.font, icon_font: parent.icon_font, icon_color: parent.icon_color, icon_size: parent.icon_size, foreground: parent.foreground, background: .None, padding_left: 0, padding_right: 0, padding_top: 0, padding_bottom: 0, margin_left: 0, margin_right: 0, margin_top: 0, margin_bottom: 0, corner_radius: 0, border: .None, border_color: .None, border_width: .None, item_spacing: 0, width: .None, height: .None, align: parent.align, gap: .None }
 }
 
 pub fn resolve_node_style(move parent: ResolvedStyle, meta_style: Style, meta_states: Map<str, Style>, explicit_state: Option<str>, config: Option<NodeConfig>, active: [str]) -> Result<ResolvedStyle, str> {
@@ -389,7 +425,7 @@ pub fn resolve_node_style(move parent: ResolvedStyle, meta_style: Style, meta_st
             }
         }
     }
-    validate_resolved(resolved.clone())
+    validate_resolved(resolved.clone())?
     .Ok(resolved)
 }
 
@@ -401,9 +437,10 @@ fn validate_content_resolved(style: ResolvedContentStyle) -> Result<(), str> {
     .Ok(())
 }
 
-fn validate_resolved(style: ResolvedStyle) -> Result<(), str> {
+pub fn validate_resolved(style: ResolvedStyle) -> Result<(), str> {
     if validate_content_resolved(ResolvedContentStyle { font: style.font.clone(), icon_font: style.icon_font.clone(), icon_color: style.icon_color.clone(), icon_size: style.icon_size, foreground: style.foreground.clone() }) is .Err(e) { return .Err(e) }
     if style.background is .Some(v) && !barman.bar_config.valid_color(v) { return .Err("background must be a #RRGGBB or #RRGGBBAA color") }
+    if style.border_color is .None && style.border_width is .Some(w) && w > 0 { return .Err("border.color is required when border.width is positive") }
     if style.border is .Some(b) && !barman.bar_config.valid_color(b.color) { return .Err("border.color must be a #RRGGBB or #RRGGBBAA color") }
     if style.width == .Some(0) { return .Err("width must be greater than 0") }
     if style.height == .Some(0) { return .Err("height must be greater than 0") }
@@ -568,4 +605,49 @@ test "merge_style merges fields, insets and icon patches like reference" {
     patch.padding = .Some(.Uniform(4))
     let merged = merge_style(merged, patch)
     assert merged.padding == .Some(.Uniform(4))
+}
+
+test "border patches cascade independently and radius-only draws no stroke" {
+    let radius = empty_style()
+    radius.border_patch = .Some(BorderPatch { color: .None, width: .None, radius: .Some(6) })
+    let resolved = initial("#ffffff")
+    apply_style(mut resolved, radius.clone())
+    assert resolved.corner_radius == 6 && resolved.border is .None
+    let color = empty_style()
+    color.border_patch = .Some(BorderPatch { color: .Some("#abcdef"), width: .None, radius: .None })
+    apply_style(mut resolved, color)
+    assert resolved.corner_radius == 6
+    let .Some(border) = resolved.border else { assert false; return }
+    assert border.width == 1 && border.color == "#abcdef"
+    let width = empty_style()
+    width.border_patch = .Some(BorderPatch { color: .None, width: .Some(2), radius: .None })
+    let merged = merge_style(radius, width)
+    let .Some(patch) = merged.border_patch else { assert false; return }
+    assert patch.radius == .Some(6) && patch.width == .Some(2)
+}
+
+test "border patches merge in either order and zero width disables stroke" {
+    let width = empty_style()
+    width.border_patch = .Some(BorderPatch { color: .None, width: .Some(2), radius: .None })
+    let color = empty_style()
+    color.border_patch = .Some(BorderPatch { color: .Some("#abcdef"), width: .None, radius: .None })
+    let resolved = initial("#ffffff")
+    apply_style(mut resolved, width)
+    assert resolved.border is .None
+    assert validate_resolved(resolved.clone()).is_err()
+    apply_style(mut resolved, color)
+    let .Some(border) = resolved.border else { assert false; return }
+    assert border.width == 2
+    let disabled = empty_style()
+    disabled.border_patch = .Some(BorderPatch { color: .None, width: .Some(0), radius: .None })
+    apply_style(mut resolved, disabled)
+    assert resolved.border is .None
+    assert validate_resolved(resolved).is_ok()
+    let base = empty_style()
+    base.border_patch = .Some(BorderPatch { color: .None, width: .None, radius: .Some(5) })
+    let patch = empty_style()
+    patch.corner_radius = .Some(8)
+    let merged = merge_style(base, patch)
+    let .Some(border) = merged.border_patch else { assert false; return }
+    assert border.radius == .Some(8)
 }

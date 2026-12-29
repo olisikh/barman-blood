@@ -1,0 +1,73 @@
+namespace barman.widget_style
+
+/// These are the declaration and legacy layers of the cascade. Leave partial
+/// borders intact until all matching selector rules have been applied.
+pub fn item(foreground: str, declaration: barman.content_model.Item, theme: barman.style_model.Theme, user: Option<barman.style_model.ItemConfig>, active: [str]) -> barman.style_model.ResolvedStyle {
+    let style = barman.style_model.initial(foreground.clone())
+    if declaration.foreground is .Some(value) { style.foreground = value.clone() }
+    if declaration.background.is_some() { style.background = declaration.background.clone() }
+    if declaration.padding > 0 {
+        style.padding_left = declaration.padding
+        style.padding_right = declaration.padding
+        style.padding_top = declaration.padding
+        style.padding_bottom = declaration.padding
+    }
+    barman.style_model.apply_theme(mut style, theme)
+    apply_declared(mut style, declaration.style, declaration.states, active)
+    if user is .Some(config) { apply_legacy(mut style, config.style, config.states, active) }
+    style
+}
+
+pub fn popup(parent: barman.style_model.ResolvedStyle, declaration: barman.content_model.Popup, theme: barman.style_model.Theme, user: Option<barman.style_model.PopupConfig>, active: [str]) -> barman.style_model.ResolvedStyle {
+    let style = barman.style_model.initial(parent.foreground.clone())
+    // Legacy theme box defaults apply to popups as before. Typography comes
+    // from the resolved owner and can be overridden by each popup layer.
+    barman.style_model.apply_theme(mut style, theme)
+    style.font = parent.font.clone()
+    style.icon_font = parent.icon_font.clone()
+    style.icon_color = parent.icon_color.clone()
+    style.icon_size = parent.icon_size
+    style.foreground = parent.foreground.clone()
+    apply_declared(mut style, declaration.style, declaration.states, active)
+    if user is .Some(config) { apply_legacy(mut style, config.style, config.states, active) }
+    style
+}
+
+pub fn node(parent: barman.style_model.ResolvedStyle, meta: barman.content_model.NodeMeta, config: Option<barman.style_model.NodeConfig>, active: [str]) -> barman.style_model.ResolvedStyle {
+    let style = barman.style_model.inherited_resolved(parent.clone())
+    apply_declared(mut style, meta.style, meta.states, active)
+    if config is .Some(config) { apply_legacy(mut style, config.style, config.states, active) }
+    style
+}
+
+fn apply_declared(mut style: barman.style_model.ResolvedStyle, base: barman.style_model.Style, states: Map<str, barman.style_model.Style>, active: [str]) {
+    barman.style_model.apply_style(mut style, base)
+    for key in active { if states.lookup(key) is .Some(patch) { barman.style_model.apply_style(mut style, patch) } }
+}
+
+fn apply_legacy(mut style: barman.style_model.ResolvedStyle, base: barman.style_model.Style, states: Map<str, barman.style_model.StateConfig>, active: [str]) {
+    barman.style_model.apply_style(mut style, base)
+    for key in active { if states.lookup(key) is .Some(config) { barman.style_model.apply_style(mut style, config.style) } }
+}
+
+test "popup inherits missing typography but keeps its state overrides and own box" {
+    let parent = barman.style_model.initial("#123456")
+    parent.icon_color = .Some("#654321")
+    parent.icon_size = .Some(9)
+    parent.background = .Some("#112233")
+    parent.margin_top = 8
+    let states = Map.new<str, barman.style_model.Style>()
+    let active = barman.style_model.empty_style()
+    active.foreground = .Some("#998877")
+    states.insert("open", active)
+    let base = barman.style_model.empty_style()
+    base.icon = .Some(barman.style_model.IconStyle { color: .None, font: .None, size: .Some(12) })
+    let declaration = barman.content_model.Popup {
+        classes: [], trigger: .Click, placement: .Below, style: base, states, state: .Some("open"),
+        content: .Text { meta: barman.content_model.empty_meta(), text: "popup" },
+    }
+    let style = popup(parent, declaration, barman.style_model.empty_theme(), .None, ["open"])
+    assert style.foreground == "#998877"
+    assert style.icon_color == .Some("#654321") && style.icon_size == .Some(12)
+    assert style.background.is_none() && style.margin_top == 0
+}

@@ -60,7 +60,7 @@ fn insets_node(insets: barman.style_model.Insets) -> Node {
 fn style_is_empty(style: barman.style_model.Style) -> bool {
     style.font is .None && style.icon is .None && style.foreground is .None && style.background is .None &&
     style.padding is .None && style.margin is .None && style.corner_radius is .None && style.border is .None &&
-    style.width is .None && style.height is .None && style.align is .None && style.gap is .None
+    style.border_patch is .None && style.width is .None && style.height is .None && style.align is .None && style.gap is .None
 }
 
 fn align_name(align: barman.style_model.TextAlign) -> str {
@@ -83,7 +83,13 @@ fn style_node(style: barman.style_model.Style) -> Node {
     if style.padding is .Some(v) { out = field(out, "padding", insets_node(v)) }
     if style.margin is .Some(v) { out = field(out, "margin", insets_node(v)) }
     out = opt_u32(out, "corner_radius", style.corner_radius)
-    if style.border is .Some(border) {
+    if style.border_patch is .Some(border) {
+        let n: Node = Node.Obj([])
+        n = opt_str(n, "color", border.color)
+        n = opt_u32(n, "width", border.width)
+        n = opt_u32(n, "radius", border.radius)
+        out = field(out, "border", n)
+    } else if style.border is .Some(border) {
         let b = border.clone()
         let n: Node = Node.Obj([("color", .Str(b.color)), ("width", .Int(b.width.to_i64()))])
         out = field(out, "border", n)
@@ -95,10 +101,17 @@ fn style_node(style: barman.style_model.Style) -> Node {
     out
 }
 
+fn classes_field(node: Node, classes: [str]) -> Node {
+    if classes.is_empty() { return node.clone() }
+    let list: Vec<Node> = []
+    for class in classes { list.push(.Str(class.clone())) }
+    field(node, "classes", .Arr(list))
+}
 fn meta_fields(node: Node, meta: barman.content_model.NodeMeta) -> Node {
     let out = node.clone()
     out = opt_str(out, "id", meta.id)
     out = opt_str(out, "action", meta.action)
+    out = classes_field(out, meta.classes.view_of())
     if !style_is_empty(meta.style.clone()) { out = field(out, "style", style_node(meta.style)) }
     if !meta.states.is_empty() {
         let states: Node = Node.Obj([])
@@ -177,6 +190,7 @@ fn popup_node(popup: barman.content_model.Popup) -> Node {
     out = field(out, "trigger", .Str(trigger))
     out = field(out, "placement", .Str(placement))
     out = field(out, "content", content_node(popup.content))
+    out = classes_field(out, popup.classes.view_of())
     if !style_is_empty(popup.style.clone()) { out = field(out, "style", style_node(popup.style)) }
     if !popup.states.is_empty() {
         let states: Node = Node.Obj([])
@@ -199,10 +213,13 @@ fn item_node(item: barman.content_model.Item) -> Node {
     out = field(out, "position", .Str(position_name(item.position)))
     out = field(out, "content", content_node(item.content))
     out = field(out, "visible", .Bool(item.visible))
-    out = field(out, "padding", .Int(item.padding.to_i64()))
+    // Rust no longer emits the legacy item padding field. Preserve non-default
+    // values in Blood's effective view so existing configurations remain visible.
+    if item.padding != 0 { out = field(out, "padding", .Int(item.padding.to_i64())) }
     out = opt_str(out, "foreground", item.foreground)
     out = opt_str(out, "background", item.background)
     out = opt_str(out, "display", item.display)
+    out = classes_field(out, item.classes.view_of())
     if !style_is_empty(item.style.clone()) { out = field(out, "style", style_node(item.style)) }
     if !item.states.is_empty() {
         let states: Node = Node.Obj([])
@@ -494,15 +511,25 @@ fn toml_table(mut out: str, prefix: str, node: Node, header_kind: Option<str>) {
     let .Obj(entries) = node.clone() else { return }
     for (key, value) in entries.clone() {
         if is_scalar(value) {
-            out.push("${key} = ${toml_scalar(value.clone())}\n")
+            if value is .Arr(items) && items.len() > 1 {
+                out.push("${key} = [\n")
+                for item in items { out.push("    ${toml_scalar(item)},\n") }
+                out.push("]\n")
+            } else {
+                out.push("${key} = ${toml_scalar(value.clone())}\n")
+            }
         }
     }
     for (key, value) in entries {
         let path = if prefix.is_empty() { key.clone() } else { "${prefix}.${key}" }
         match value.clone() {
             .Obj(sub) => {
-                if header_kind is .None { if !prefix.is_empty() { out.push("\n") } }
-                out.push("\n[${path}]\n")
+                let has_scalar = sub.is_empty()
+                for (_, child) in sub { if is_scalar(child) { has_scalar = true; break } }
+                if has_scalar {
+                    if header_kind is .None { if !prefix.is_empty() { out.push("\n") } }
+                    out.push("\n[${path}]\n")
+                }
                 toml_table(mut out, path, Node.Obj(sub.clone()), .Some("table"))
             },
             .Arr(items) if !items.is_empty() && items[0] is .Obj(_) => {
@@ -529,4 +556,67 @@ pub fn render(report: barman.local_inspection.Inspection, format: barman.config_
         .Json => json_report(node),
         .Yaml => yaml_report(node),
     }
+}
+
+test "effective item omits default padding but retains legacy overrides" {
+    let item = barman.content_model.Item {
+        classes: [],
+        id: "time", position: .Right,
+        content: .Text { meta: barman.content_model.empty_meta(), text: "12:00" },
+        visible: true, padding: 0, foreground: .None, background: .None, display: .None,
+        style: barman.style_model.empty_style(), states: Map.new(), state: .None, menu: [], popup: .None
+    }
+    let default = item_node(item.clone())
+    assert !json_report(default.clone()).contains("\"padding\"")
+    assert !yaml_report(default.clone()).contains("padding:")
+    assert !toml_report(default).contains("padding =")
+    item.padding = 4
+    item.foreground = .Some("red")
+    let legacy = item_node(item)
+    assert json_report(legacy.clone()).contains("\"padding\": 4")
+    assert yaml_report(legacy.clone()).contains("padding: 4")
+    let toml = toml_report(legacy)
+    assert toml.contains("padding = 4")
+    assert toml.contains("foreground = \"red\"")
+}
+
+/// Portable data for staged widget declarations. Do not send a Lua state or
+/// rely on the public effective report's display ordering as an IPC contract.
+pub fn declaration_wire(item: barman.content_model.Item) -> str {
+    "item = ${wire_value(item_node(item))}"
+}
+
+fn wire_value(node: Node) -> str {
+    match node {
+        .Obj(fields) => {
+            let out = "{"
+            let first = true
+            for (key, value) in fields {
+                if value is .Null { continue }
+                if !first { out.push(", ") }
+                first = false
+                out.push("${quote_toml(key)} = ${wire_value(value)}")
+            }
+            out.push("}")
+            out
+        },
+        .Arr(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i != 0 { out.push(", ") }
+                out.push(wire_value(items[i]))
+            }
+            out.push("]")
+            out
+        },
+        _ => toml_scalar(node),
+    }
+}
+
+test "prepared declaration wire preserves nested popup classes and border" {
+    let source = "id='test'\nclasses=['control']\ncontent={type='row', children=[{type='text',id='label',text='x'}]}\npopup={classes=['menu'],style={border={radius=3}},content={type='text',text='p'}}"
+    let .Ok(item) = barman.content_model.parse_item_declaration(toml.parse(source) ?? .Bool(false)) else { assert false; return }
+    let parsed = toml.parse(declaration_wire(item)) ?? .Bool(false)
+    let .Some(raw) = parsed.get("item") else { assert false; return }
+    assert barman.content_model.parse_item_declaration(raw) == .Ok(item)
 }

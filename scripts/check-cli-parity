@@ -287,6 +287,170 @@ for name in syntax schema-root schema-bar schema-layout schema-theme schema-item
   check config check --config "$work/$name.toml"
 done
 check config view --config "$work/schema-root.toml" --effective
+# Current selector schema, including Lua classes and nested border fields.
+mkdir -p "$work/selector-plugin"
+cat > "$work/selector-plugin/plugin.toml" <<'TOML'
+id = "styled"
+version = "1"
+api_version = 1
+TOML
+cat > "$work/selector-plugin/init.lua" <<'LUA'
+return { items = {{
+    id = 'status', classes = {'status', 'control'}, style = {border = {width = 0, radius = 3}},
+    content = {type = 'row', classes = {'row-class'}, children = {
+        {type = 'text', id = 'label', classes = {'label'}, action = 'activate', state = 'normal', states = { normal = {foreground = '#ffffff'} }, text = 'ready'},
+    }},
+    popup = {classes = {'pop'}, content = {type = 'text', text = 'popup'}},
+}}}
+LUA
+cat > "$work/selector-valid.toml" <<'TOML'
+packages = ['./selector-plugin']
+[layout]
+left = ['styled.status']
+[style.'item.control']
+foreground = '#111111'
+[style.'item.control > popup text']
+foreground = '#eeeeee'
+TOML
+check config check --config "$work/selector-valid.toml"
+for format in toml json yaml; do
+  check config view --config "$work/selector-valid.toml" --effective --"$format"
+done
+printf '[style."??"]\nforeground="#ffffff"\n' > "$work/selector-bad.toml"
+check config check --config "$work/selector-bad.toml"
+check config view --config "$work/selector-bad.toml" --effective --json
+printf '[style."item.scope"]\nforeground="#ffffff"\n' > "$work/selector-unmatched.toml"
+check config check --config "$work/selector-unmatched.toml"
+check config view --config "$work/selector-unmatched.toml" --effective --toml
+# Conflicts report each affected item, popup parent, and actionable node state.
+cp "$work/selector-valid.toml" "$work/selector-conflict.toml"
+cat >> "$work/selector-conflict.toml" <<'TOML'
+[style.'item.status']
+foreground = '#eeeeee'
+TOML
+check config check --config "$work/selector-conflict.toml"
+for format in toml json yaml; do
+  check config view --config "$work/selector-conflict.toml" --effective --"$format"
+done
+cat > "$work/selector-node-conflict.toml" <<'TOML'
+packages = ['./selector-plugin']
+[layout]
+left = ['styled.status']
+[style.'text.label[state=hover]']
+foreground = '#eeeeee'
+[style.'text[action=activate][state=hover]']
+foreground = '#111111'
+TOML
+check config check --config "$work/selector-node-conflict.toml"
+check config view --config "$work/selector-node-conflict.toml" --effective --json
+cat > "$work/selector-popup-conflict.toml" <<'TOML'
+packages = ['./selector-plugin']
+[layout]
+left = ['styled.status']
+[style.'popup.pop[state=hover]']
+foreground = '#eeeeee'
+[style.'popup[plugin=styled][state=hover]']
+foreground = '#111111'
+TOML
+check config check --config "$work/selector-popup-conflict.toml"
+check config view --config "$work/selector-popup-conflict.toml" --effective --json
+cat > "$work/selector-border-unresolved.toml" <<'TOML'
+packages = ['./selector-plugin']
+[layout]
+left = ['styled.status']
+[style.'item#status']
+border = { width = 2 }
+TOML
+check config check --config "$work/selector-border-unresolved.toml"
+check config view --config "$work/selector-border-unresolved.toml" --effective --json
+cp "$work/selector-border-unresolved.toml" "$work/selector-border-resolved.toml"
+cat >> "$work/selector-border-resolved.toml" <<'TOML'
+[style.'item.control']
+border = { color = '#884422' }
+TOML
+check config check --config "$work/selector-border-resolved.toml"
+check config view --config "$work/selector-border-resolved.toml" --effective --json
+# Lua's empty tables must decode according to the receiving field, and
+# settings preserve exact string bytes when materialized in a Lua state.
+mkdir -p "$work/empty-map-plugin"
+printf "id='empty-map'\nversion='1'\napi_version=1\n" > "$work/empty-map-plugin/plugin.toml"
+cat > "$work/empty-map-plugin/init.lua" <<'LUA'
+return {
+  init = function(settings)
+    local value = settings.control
+    assert(#value == 4 and string.byte(value, 1) == 27 and string.byte(value, 2) == 52
+      and string.byte(value, 3) == 31 and string.byte(value, 4) == 102)
+  end,
+  items = {{
+    id='time', style={}, states={}, menu={}, classes={},
+    content={type='row', children={{type='text', text='ready', style={}, states={}}}},
+    popup={style={}, states={}, content={type='text', text='popup'}},
+  }},
+}
+LUA
+cat > "$work/empty-maps.toml" <<'TOML'
+packages = ['./empty-map-plugin']
+[plugins.empty-map]
+control = "\u001b4\u001ff"
+[layout]
+left = ['empty-map.time']
+TOML
+check config check --config "$work/empty-maps.toml"
+check config view --config "$work/empty-maps.toml" --effective --json
+for name in display menu separator; do
+  mkdir -p "$work/lua-$name"
+  printf "id='strict'\nversion='1'\napi_version=1\n" > "$work/lua-$name/plugin.toml"
+  case "$name" in
+    display) field="display=' '" ;;
+    menu) field="menu={{title='Open'}}" ;;
+    separator) field="menu={{separator=true,id='invalid'}}" ;;
+  esac
+  printf "return {items={{id='time',content={type='text',text='ready'},%s}}}\n" "$field" > "$work/lua-$name/init.lua"
+  printf "packages=['./lua-%s']\n[layout]\nleft=['strict.time']\n" "$name" > "$work/lua-$name.toml"
+  check config check --config "$work/lua-$name.toml"
+  check config view --config "$work/lua-$name.toml" --effective --json
+done
+# Dotted package IDs and widget IDs can serialize to the same identity.
+for row in 'owner:a:b.c' 'other:a.b:c' 'duplicate:a:elsewhere' 'healthy:healthy:alive'; do
+  dir=${row%%:*}; rest=${row#*:}; pkg=${rest%%:*}; item=${rest#*:}
+  mkdir -p "$work/identity/$dir"
+  printf "id='%s'\nversion='1'\napi_version=1\n" "$pkg" > "$work/identity/$dir/plugin.toml"
+  printf "return {items={{id='%s',content={type='text',text='ready'}}}}\n" "$item" > "$work/identity/$dir/init.lua"
+done
+cat > "$work/identity/ambiguous.toml" <<'TOML'
+packages=['./owner','./other']
+[layout]
+left=['a.b.c']
+TOML
+cat > "$work/identity/duplicate.toml" <<'TOML'
+packages=['./owner','./duplicate','./healthy']
+[layout]
+left=['a.b.c', 'healthy.alive']
+TOML
+cat > "$work/identity/wrong-selection.toml" <<'TOML'
+packages=[{source='.', plugins=['owner']}, './healthy']
+[layout]
+left=['a.b.c', 'healthy.alive']
+TOML
+cat > "$work/identity/longest-owner.toml" <<'TOML'
+packages=['./owner','./duplicate','./other']
+[layout]
+left=['a.b.missing', 'a.b.c']
+TOML
+for name in ambiguous duplicate wrong-selection longest-owner; do
+  check config check --config "$work/identity/$name.toml"
+  check config view --config "$work/identity/$name.toml" --effective --json
+done
+# Default-only settings may target widgets not installed on this machine;
+# explicit user settings for an absent package still fail inspection.
+mkdir -p "$work/inactive-default"
+printf '[plugins.inactive]\ncolor="#ffffff"\n' > "$work/inactive-default/default.toml"
+printf '[bar]\nheight=25\n' > "$work/inactive-default/config.toml"
+check config check --config "$work/inactive-default/config.toml"
+check config view --config "$work/inactive-default/config.toml" --effective --json
+printf '[plugins.inactive]\nwidth=2\n' > "$work/inactive-default/user.toml"
+check config check --config "$work/inactive-default/user.toml"
+check config view --config "$work/inactive-default/user.toml" --effective --json
 if [ "$mismatches" -ne 0 ]; then
   printf '%s CLI comparison(s) diverged\n' "$mismatches" >&2
   exit 1

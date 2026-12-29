@@ -63,7 +63,7 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
     let user_text = match snap.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
-    let report = barman.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+    let report = barman.local_inspection.inspect_config(config_path.clone(), layered)?
     let found = false
     for plugin_id in report.plugin_ids.clone() { if plugin_id == opts.id { found = true } }
     if !found { return .Err("plugin `${opts.id}` is not declared or did not initialize") }

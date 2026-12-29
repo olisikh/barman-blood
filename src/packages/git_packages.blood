@@ -87,7 +87,7 @@ fn git_shell(move script: str, args: [str]) -> Result<std.sys.Output, str> needs
     .Ok(output)
 }
 
-fn run_git(args: [str], verbose: bool, mut progress: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Env, std.sys.Process } {
+fn run_git(args: [str], verbose: bool, mut progress: barman.package_progress.Progress) -> Result<std.sys.Output, str> needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let command = std.sys.command("git")
     command.timeout_ns = GIT_PROCESS_TIMEOUT_NS
     command.env = .Some(git_environment(std.sys.Env.vars().view_of()))
@@ -96,7 +96,7 @@ fn run_git(args: [str], verbose: bool, mut progress: Vec<str>) -> Result<std.sys
         command.args.push(arg.clone())
         if verbose { trace.push(" ${arg}") }
     }
-    if verbose { progress.push("${trace}\n") }
+    if verbose { barman.package_progress.emit(mut progress, "${trace}\n") }
     let output = std.sys.Process.run(command) catch {
         std.sys.Nonzero { output } => output,
         std.sys.IoError { kind, .. } => return .Err("cannot execute git: ${kind}"),
@@ -110,12 +110,12 @@ fn run_git(args: [str], verbose: bool, mut progress: Vec<str>) -> Result<std.sys
             }
             if !note.is_empty() { note.push("\n") }
         }
-        if !note.is_empty() { progress.push(note) }
+        if !note.is_empty() { barman.package_progress.emit(mut progress, note) }
     }
     .Ok(output)
 }
 
-fn remote_head(declaration: str, owner: str, repo: str, verbose: bool, mut progress: Vec<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+fn remote_head(declaration: str, owner: str, repo: str, verbose: bool, mut progress: barman.package_progress.Progress) -> Result<str, str> needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let url = "https://github.com/${owner}/${repo}.git"
     let output = run_git(["ls-remote", url, "HEAD"], verbose, mut progress)?
     if !was_success(output) { return .Err("fetch ${declaration}: ${output.stderr.trim()}") }
@@ -133,7 +133,7 @@ fn verify_checkout(root: str, revision: str, declaration: str) -> Result<(), str
     .Ok(())
 }
 
-fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool, candidate_lock: Option<barman.package_lock.LockFile>, verbose: bool, mut progress: Vec<str>) -> Result<GitPrepared, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool, candidate_lock: Option<barman.package_lock.LockFile>, verbose: bool, mut progress: barman.package_progress.Progress) -> Result<GitPrepared, str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     let parsed = match barman.package_sources.source(declaration.clone()) {
         .Ok(value) => value,
         .Err(e) => return .Err(e.message),
@@ -202,12 +202,12 @@ fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool, can
     .Ok(GitPrepared { plugin_path, repo_key: key, revision, cloned, lock_path: paths.lock, lock: updated_lock })
 }
 
-pub fn prepare_install(config_path: str, declaration: str) -> Result<GitPrepared, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
-    let progress: Vec<str> = []
+pub fn prepare_install(config_path: str, declaration: str) -> Result<GitPrepared, str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let progress = barman.package_progress.buffered()
     prepare_checkout(config_path, declaration, false, .None, false, mut progress)
 }
 
-pub fn prepare_update(config_path: str, declaration: str, lock: barman.package_lock.LockFile, verbose: bool, mut progress: Vec<str>) -> Result<GitPrepared, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+pub fn prepare_update(config_path: str, declaration: str, lock: barman.package_lock.LockFile, verbose: bool, mut progress: barman.package_progress.Progress) -> Result<GitPrepared, str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     prepare_checkout(config_path, declaration, true, .Some(lock.clone()), verbose, mut progress)
 }
 

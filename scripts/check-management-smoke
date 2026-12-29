@@ -10,8 +10,10 @@ host=$(cd "$(dirname "${2:-$1}")" && pwd -P)/$(basename "${2:-$1}")
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 work=$(mktemp -d /tmp/barman-management.XXXXXX)
 pid=
+update_pid=
 cleanup() {
   local status=$?
+  if [[ -n $update_pid ]]; then kill "$update_pid" 2>/dev/null || true; wait "$update_pid" 2>/dev/null || true; fi
   if [[ -n $pid ]]; then
     kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -25,9 +27,17 @@ export HOME="$work/home" XDG_CACHE_HOME="$work/cache"
 mkdir -p "$HOME" "$XDG_CACHE_HOME" "$work/bin"
 # Both implementations ignore inherited Git config. Provide a fixture Git
 # executable that rewrites just the test URL via an explicit argument.
-export BARMAN_SMOKE_REAL_GIT="$(command -v git)" BARMAN_SMOKE_GIT_REPO="$work/git-clock"
+export BARMAN_SMOKE_REAL_GIT="$(command -v git)" BARMAN_SMOKE_GIT_REPO="$work/git-clock" BARMAN_SMOKE_WORK="$work"
 cat > "$work/bin/git" <<'SH'
 #!/bin/sh
+if [ "${1:-}" = ls-remote ] && [ -f "$BARMAN_SMOKE_WORK/hold-git" ]; then
+  touch "$BARMAN_SMOKE_WORK/git-blocked"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ -f "$BARMAN_SMOKE_WORK/release-git" ] && break
+    sleep .5
+  done
+  [ -f "$BARMAN_SMOKE_WORK/release-git" ] || exit 78
+fi
 exec "$BARMAN_SMOKE_REAL_GIT" -c "url.file://$BARMAN_SMOKE_GIT_REPO.insteadOf=https://github.com/barman-smoke/git-clock.git" "$@"
 SH
 chmod +x "$work/bin/git"
@@ -98,7 +108,27 @@ cmp "$work/before" "$config"
 cp "$work/clock/init.lua" "$work/git-clock/init.lua"
 printf '\n-- repaired fixture\n' >>"$work/git-clock/init.lua"
 git -C "$work/git-clock" commit -qam repaired
-"$binary" plugin update git-clock --verbose --config "$config" >"$work/update.reply"
+touch "$work/hold-git"
+"$binary" plugin update git-clock --verbose --config "$config" >"$work/update.reply" 2>&1 &
+update_pid=$!
+for ((i = 0; i < 80; i++)); do
+  [[ -f $work/git-blocked ]] && break
+  sleep .05
+done
+[[ -f $work/git-blocked ]]
+# Require visible progress before the Git subprocess is released.
+for ((i = 0; i < 80; i++)); do
+  if grep -Fq 'Updating plugin' "$work/update.reply"; then break; fi
+  sleep .05
+done
+grep -Fq 'Updating plugin' "$work/update.reply"
+# A blocking host can't answer this request until Git exits with 78.
+"$binary" server plugins | grep -q '"git-clock"'
+kill -0 "$update_pid"
+touch "$work/release-git"
+wait "$update_pid" || { cat "$work/update.reply" >&2; exit 1; }
+update_pid=
+rm "$work/hold-git"
 grep -q 'active host reloaded' "$work/update.reply"
 grep -Fq '$ git ls-remote' "$work/update.reply"
 grep -q "$(git -C "$work/git-clock" rev-parse HEAD)" "$pins"
@@ -119,4 +149,4 @@ grep -aq '"ok":true' "$work/stop.reply"
 wait "$pid"
 pid=
 [[ ! -e $socket ]]
-echo 'ok: stopped and live publication, Git rollback and update, layout changes, and listener continuity'
+echo 'ok: stopped and live publication, Git rollback and update, layout changes, and responsiveness during Git staging'

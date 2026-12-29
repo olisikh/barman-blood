@@ -118,7 +118,7 @@ fn unique(items: [str], needle: str) -> bool {
     true
 }
 
-pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, source: str, widgets: Vec<(str, str)>) -> Result<(str, Option<barman.package_lock.LockFile>), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, source: str, widgets: Vec<(str, str)>) -> Result<(str, Option<barman.package_lock.LockFile>), str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let opts = InstallArgs { source: source.clone(), widgets: widgets.clone(), config: .None }
     let user_text = match snap.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?

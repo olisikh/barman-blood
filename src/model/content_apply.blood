@@ -10,6 +10,7 @@ pub fn apply_item_update(item: barman.content_model.Item, update: barman.content
         return .Err("invalid event update item ID `${update.id}`")
     }
     let out = item.clone()
+    if update.classes is .Some(value) { barman.content_model.validate_classes(value.view_of())?; out.classes = value.clone() }
     if update.visible is .Some(value) { out.visible = value }
     if update.position is .Some(value) { out.position = value }
     if update.padding is .Some(value) { out.padding = value }
@@ -45,6 +46,7 @@ pub fn apply_item_update(item: barman.content_model.Item, update: barman.content
 fn base_item() -> barman.content_model.Item {
     barman.content_model.Item {
         id: "time",
+        classes: [],
         position: .Right,
         content: .Text { meta: barman.content_model.empty_meta(), text: "old" },
         visible: true,
@@ -63,6 +65,7 @@ fn base_item() -> barman.content_model.Item {
 fn empty_update(id: str) -> barman.content_model.ItemUpdate {
     barman.content_model.ItemUpdate {
         id: id.clone(),
+        classes: .None,
         position: .None,
         content: .None,
         visible: .None,
@@ -154,6 +157,7 @@ test "apply item update replaces content menu and popup when provided" {
         barman.content_model.MenuItemSpec { id: .None, title: .None, separator: true, disabled: false, checked: false },
     ])
     update.popup = .Some(barman.content_model.Popup {
+        classes: [],
         trigger: .Click,
         placement: .Above,
         content: .Text { meta: barman.content_model.empty_meta(), text: "details" },
@@ -182,4 +186,22 @@ test "apply item update rejects mismatched or empty item ids" {
     assert apply_item_update(base_item(), empty).is_err()
     let qualified = empty_update("clock.time")
     assert apply_item_update(base_item(), qualified).is_err()
+}
+
+test "class updates replace preserve and clear classes" {
+    let item = base_item()
+    item.classes = ["old"]
+    let .Ok(preserved) = apply_item_update(item, empty_update("time")) else { assert false; return }
+    assert preserved.classes[0] == "old"
+    let update = empty_update("time")
+    update.classes = .Some(["new", "new"])
+    let .Ok(replaced) = apply_item_update(preserved, update) else { assert false; return }
+    assert replaced.classes.len() == 2 && replaced.classes[0] == "new"
+    let clear = empty_update("time")
+    clear.classes = .Some([])
+    let .Ok(cleared) = apply_item_update(replaced, clear) else { assert false; return }
+    assert cleared.classes.len() == 0
+    let bad = empty_update("time")
+    bad.classes = .Some(["bad name"])
+    assert apply_item_update(cleared, bad).is_err()
 }

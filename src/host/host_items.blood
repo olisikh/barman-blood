@@ -22,10 +22,9 @@ pub fn apply(mut items: Vec<(str, barman.content_model.Item)>, before_ids: [str]
     let errors: Vec<str> = []
     for failed_id in before_ids {
         if !after_ids.contains(failed_id.clone()) {
-            let prefix = "${failed_id}."
             let remaining = Vec.new<(str, barman.content_model.Item)>()
             for (qualified, item) in items.view_of() {
-                if qualified.starts_with(prefix.clone()) {
+                if qualified == "${failed_id}.${item.id}" {
                     if !changed.contains(qualified.clone()) { changed.push(qualified.clone()) }
                 } else {
                     remaining.push((qualified.clone(), item.clone()))
@@ -82,4 +81,13 @@ test "repeated updates redraw once and the last update wins" {
     assert changes.changed == ["clock.time"]
     assert changes.errors.is_empty()
     assert items[0].1.visible
+}
+
+
+test "failed package ID does not remove a healthy dotted package's item" {
+    let doc = toml.parse("id='c'\ncontent={type='text',text='healthy'}") ?? .Bool(false)
+    let .Ok(item) = barman.content_model.parse_item_declaration(doc) else { assert false; return }
+    let items: Vec<(str, barman.content_model.Item)> = [("a.b.c", item)]
+    let changes = apply(mut items, ["a", "a.b"], ["a.b"], move [])
+    assert changes.changed.is_empty() && items.len() == 1
 }

@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# A bounded native Lua call must not starve the other widget or host IPC.
+set -euo pipefail
+if [[ $# != 1 || ! -x $1 || $(uname -s) != Darwin ]]; then
+  echo "usage (in a macOS GUI session): $0 PATH_TO_BARMAN" >&2
+  exit 2
+fi
+binary=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+work=$(mktemp -d /tmp/barman-plugin-smoke.XXXXXX)
+pid=
+edit_pid=
+cleanup() {
+  local status=$?
+  if [[ -n $edit_pid ]]; then kill "$edit_pid" 2>/dev/null || true; wait "$edit_pid" 2>/dev/null || true; fi
+  if [[ -n $pid ]]; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [[ $status != 0 && -f $work/host.log ]]; then cat "$work/host.log" >&2; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+export HOME="$work/home" XDG_CACHE_HOME="$work/cache" BARMAN_PLUGIN_SMOKE="$work"
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$work/slow" "$work/fast"
+for name in slow fast; do
+  printf "id='%s'\nversion='1'\napi_version=1\n" "$name" >"$work/$name/plugin.toml"
+done
+cat > "$work/slow/init.lua" <<'LUA'
+local dir = assert(os.getenv('BARMAN_PLUGIN_SMOKE'))
+local first = true
+return {
+  items={{id='item', content={type='text', text='slow'}}},
+  on_event=function(event)
+    if event.type ~= 'tick' or not first then return end
+    first = false
+    assert(io.open(dir..'/blocked','w')):close()
+    os.execute('/bin/sleep 4')
+    assert(io.open(dir..'/finished','w')):close()
+  end,
+}
+LUA
+cat > "$work/fast/init.lua" <<'LUA'
+local dir = assert(os.getenv('BARMAN_PLUGIN_SMOKE'))
+local count = 0
+return {
+  items={{id='item', content={type='text', text='fast'}}},
+  on_event=function(event)
+    if event.type ~= 'tick' then return end
+    count = count + 1
+    local tick = assert(io.open(dir..'/fast-tick','w'))
+    tick:write(count)
+    tick:close()
+    return {{id='item', content={type='text', text=tostring(count)}}}
+  end,
+  shutdown=function()
+    assert(io.open(dir..'/shutdown','w')):close()
+  end,
+}
+LUA
+cat > "$work/config.toml" <<'TOML'
+packages=['./slow','./fast']
+[layout]
+left=['slow.item','fast.item']
+TOML
+"$binary" server run --config "$work/config.toml" >"$work/host.log" 2>&1 &
+pid=$!
+for ((i=0; i<100; i++)); do
+  [[ -f $work/blocked && -s $work/fast-tick ]] && break
+  sleep .05
+done
+[[ -f $work/blocked && -s $work/fast-tick && ! -f $work/finished ]]
+"$binary" server plugins | grep -q '"fast"'
+for ((i=0; i<60; i++)); do
+  [[ -s $work/fast-tick && $(cat "$work/fast-tick") -ge 2 ]] && break
+  sleep .05
+done
+[[ ! -f $work/finished && $(cat "$work/fast-tick") -ge 2 ]]
+mkdir "$work/late"
+printf "id='late'\nversion='1'\napi_version=1\n" >"$work/late/plugin.toml"
+cat > "$work/late/init.lua" <<'LUA'
+local dir = assert(os.getenv('BARMAN_PLUGIN_SMOKE'))
+return {
+  items={{id='item', content={type='text', text='late'}}},
+  init=function(_, ctx)
+    local parent = ctx.run('/bin/ps -o command= -p "$PPID"')
+    if parent:find('__barman_plugin_worker', 1, true) then
+      assert(io.open(dir..'/late-start','w')):close()
+      os.execute('/bin/sleep 2')
+      error('live worker init failed')
+    end
+  end,
+}
+LUA
+cp "$work/config.toml" "$work/before"
+"$binary" plugin install ./late --config "$work/config.toml" >"$work/edit.log" 2>&1 &
+edit_pid=$!
+for ((i=0; i<100; i++)); do
+  [[ -f $work/late-start ]] && break
+  sleep .05
+done
+[[ -f $work/late-start ]]
+"$binary" server plugins | grep -q '"fast"'
+kill -0 "$edit_pid"
+cmp "$work/before" "$work/config.toml"
+if wait "$edit_pid"; then
+  edit_pid=
+  echo 'published a candidate whose live worker failed to initialize' >&2
+  exit 1
+fi
+edit_pid=
+grep -q 'live worker init failed' "$work/edit.log"
+cmp "$work/before" "$work/config.toml"
+# A live initializer may produce newer content, but it may not change who
+# owns an inspected item. The old session remains published on mismatch.
+mkdir "$work/changed-ids"
+printf "id='changed-ids'\nversion='1'\napi_version=1\n" >"$work/changed-ids/plugin.toml"
+cat > "$work/changed-ids/init.lua" <<'LUA'
+local plugin = {items={{id='inspected', content={type='text', text='ready'}}}}
+function plugin.init(_, ctx)
+  local parent = ctx.run('/bin/ps -o command= -p "$PPID"')
+  if parent:find('__barman_plugin_worker', 1, true) then plugin.items[1].id = 'different' end
+end
+return plugin
+LUA
+if "$binary" plugin install ./changed-ids --config "$work/config.toml" >"$work/edit.log" 2>&1; then
+  echo 'published a candidate whose live item IDs differ from inspection' >&2
+  exit 1
+fi
+grep -q 'declared different item IDs than inspection' "$work/edit.log"
+cmp "$work/before" "$work/config.toml"
+kill -TERM "$pid"
+wait "$pid"
+pid=
+[[ -f $work/shutdown ]]
+# Independently time out one declaration probe and retain the other widget.
+mkdir "$work/blocked-init"
+printf "id='blocked-init'\nversion='1'\napi_version=1\n" >"$work/blocked-init/plugin.toml"
+cat > "$work/blocked-init/init.lua" <<'LUA'
+return { items={{id='item', content={type='text', text='slow init'}}},
+  init=function() os.execute('/bin/sleep 12') end,
+}
+LUA
+cat > "$work/initial.toml" <<'TOML'
+packages=['./blocked-init','./fast']
+[layout]
+left=['blocked-init.item','fast.item']
+TOML
+"$binary" server run --config "$work/initial.toml" >"$work/host.log" 2>&1 &
+pid=$!
+for ((i=0; i<160; i++)); do
+  if [[ -S $HOME/.config/barman/run/barman.sock ]]; then
+    "$binary" server plugins >"$work/initial.reply" 2>/dev/null || true
+    if grep -q '"failed"' "$work/initial.reply" && grep -q '"running"' "$work/initial.reply"; then break; fi
+  fi
+  sleep .1
+done
+grep -q '"blocked-init"' "$work/initial.reply"
+grep -q '"failed"' "$work/initial.reply"
+grep -q '"fast"' "$work/initial.reply"
+grep -q '"running"' "$work/initial.reply"
+kill -TERM "$pid"
+wait "$pid"
+pid=
+# Startup disables all owners of an ambiguous qualified ID. Duplicate
+# manifests do not run at all, and an unrelated package stays available.
+for row in owner:a:b.c other:a.b:c duplicate-one:dupe:one duplicate-two:dupe:two; do
+  dir=${row%%:*}; rest=${row#*:}; package=${rest%%:*}; item=${rest#*:}
+  mkdir "$work/$dir"
+  printf "id='%s'\nversion='1'\napi_version=1\n" "$package" >"$work/$dir/plugin.toml"
+  cat > "$work/$dir/init.lua" <<LUA
+local dir = assert(os.getenv('BARMAN_PLUGIN_SMOKE'))
+return { items={{id='$item', content={type='text', text='ready'}}},
+  init=function(_, ctx)
+    assert(io.open(dir..'/$dir-init','w')):close()
+    local parent = ctx.run('/bin/ps -o command= -p "\$PPID"')
+    if parent:find('__barman_plugin_worker', 1, true) then
+      assert(io.open(dir..'/$dir-live','w')):close()
+    end
+  end,
+}
+LUA
+done
+cat > "$work/identities.toml" <<'TOML'
+packages=['./owner','./other','./duplicate-one','./duplicate-two','./fast']
+[layout]
+left=['a.b.c', 'dupe.one', 'fast.item']
+TOML
+"$binary" server run --config "$work/identities.toml" >"$work/host.log" 2>&1 &
+pid=$!
+for ((i=0; i<100; i++)); do
+  if [[ -S $HOME/.config/barman/run/barman.sock ]]; then
+    "$binary" server plugins >"$work/identity.reply" 2>/dev/null || true
+    if grep -q '"failed"' "$work/identity.reply" && grep -q '"running"' "$work/identity.reply"; then break; fi
+  fi
+  sleep .05
+done
+python3 - "$work/identity.reply" <<'PY'
+import json
+from pathlib import Path
+import sys
+reply = json.loads(Path(sys.argv[1]).read_text())
+statuses = dict(reply)
+assert statuses == {'a':'failed','a.b':'failed','dupe':'failed','fast':'running'}, statuses
+PY
+[[ -f $work/owner-init && -f $work/other-init ]]
+[[ ! -e $work/owner-live && ! -e $work/other-live ]]
+[[ ! -e $work/duplicate-one-init && ! -e $work/duplicate-two-init ]]
+kill -TERM "$pid"
+wait "$pid"
+pid=
+echo 'ok: isolated Lua workers, startup deadlines, readiness, and qualified item ownership'

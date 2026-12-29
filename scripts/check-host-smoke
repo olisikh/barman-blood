@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Run a real AppKit host with isolated configuration, cache and IPC.
 set -euo pipefail
+shutdown=SIGTERM
+if [[ ${1:-} == --ipc-stop ]]; then
+  shutdown=IPC
+  shift
+fi
 if [[ $# != 1 || ! -x $1 || $(uname -s) != Darwin ]]; then
-  echo "usage (in a macOS GUI session): $0 PATH_TO_BARMAN" >&2
+  echo "usage (in a macOS GUI session): $0 [--ipc-stop] PATH_TO_BARMAN" >&2
   exit 2
 fi
 binary=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
@@ -32,6 +37,7 @@ cat > "$work/clock/init.lua" <<'LUA'
 local dir = assert(os.getenv("BARMAN_SMOKE_DIR"))
 local plugin = dofile(dir .. "/clock/clock.lua")
 local run = plugin.on_event
+local ticks = 0
 function plugin.on_event(event)
     if event.type == "tick" then
         local fail = io.open(dir .. "/fail")
@@ -40,10 +46,20 @@ function plugin.on_event(event)
             error("smoke tick failure")
         end
         local tick = assert(io.open(dir .. "/tick", "w"))
-        tick:write("tick")
+        ticks = ticks + 1
+        tick:write(ticks)
         tick:close()
     end
-    return run(event)
+    local updates = run(event)
+    if updates then
+        -- Lua's empty tables carry no shape. Style/state maps must be
+        -- accepted without confusing them with the empty menu list.
+        updates[1].style = {}
+        updates[1].states = {}
+        updates[1].menu = {}
+        updates[1].content.style = {}
+    end
+    return updates
 end
 return plugin
 LUA
@@ -76,7 +92,7 @@ has_state() {
 "$binary" server run --config "$work/config.toml" >"$work/host.log" 2>&1 &
 pid=$!
 wait_for 'clock plugin starts' has_state running
-wait_for 'clock plugin receives tick' test -s "$work/tick"
+wait_for 'clock accepts empty style and state maps on consecutive ticks' grep -sEq '^([2-9]|[1-9][0-9]+)$' "$work/tick"
 touch "$work/fail"
 wait_for 'failed plugin appears in the live IPC snapshot' has_state failed
 grep -q 'smoke tick failure' "$work/host.log"
@@ -84,10 +100,15 @@ grep -q 'smoke tick failure' "$work/host.log"
 rm "$work/fail" "$work/tick"
 "$binary" server reload >/dev/null
 wait_for 'reload starts a fresh clock runtime' has_state running
-wait_for 'reloaded runtime receives tick' test -s "$work/tick"
+wait_for 'reloaded runtime accepts consecutive ticks' grep -sEq '^([2-9]|[1-9][0-9]+)$' "$work/tick"
 
-kill -TERM "$pid"
-wait_for 'host releases the socket after SIGTERM' test ! -e "$socket"
+if [[ $shutdown == IPC ]]; then
+  printf '\000\000\000\036{"version":1,"command":"stop"}' | /usr/bin/nc -w 3 -U "$socket" > "$work/stop.reply"
+  grep -aq '"ok":true' "$work/stop.reply"
+else
+  kill -TERM "$pid"
+fi
+wait_for "host releases the socket after $shutdown" test ! -e "$socket"
 if wait "$pid"; then
   pid=
 else
@@ -95,4 +116,4 @@ else
   echo 'host exited unsuccessfully' >&2
   exit 1
 fi
-echo 'ok: AppKit host, Lua ticks, failure snapshot, reload, and signal cleanup'
+echo "ok: AppKit host, Lua updates, failure snapshot, reload, and $shutdown cleanup"

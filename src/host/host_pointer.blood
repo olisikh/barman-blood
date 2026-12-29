@@ -35,41 +35,30 @@ fn event_screen_point(event: barman.appkit_bar.NativeEvent) -> (f64, f64) needs 
     }
 }
 
-fn popup_interaction(session: SessionState, item_id: str) -> barman.bar_render.InteractionSpec {
-    let hovered_root = session.popup_inside
-    let pressed_root = false
-    let hovered_path: Option<Vec<u64>> = .None
-    let pressed_path: Option<Vec<u64>> = .None
-    if session.state.hovered_popup is .Some(found) {
-        if found.item == item_id {
-            hovered_root = true
-            if found.node_id is .Some(node_id) {
-                if find_item(session.items.view_of(), found.item) is .Some(item) {
-                    if item.popup is .Some(popup) {
-                        hovered_path = barman.bar_render.node_path(popup.content, node_id)
-                    }
-                }
-            }
-        }
+fn popup_interaction(session: SessionState, item_id: str, owner: u64) -> barman.bar_render.PopupInteraction {
+    let hovered_root = session.popup_inside || (session.state.hovered_popup is .Some(found) && found.item == item_id)
+    let pressed_root = session.state.pressed_popup is .Some(found) && found.item == item_id
+    let hovered_path = if session.state.hovered_popup is .Some(found) && found.item == item_id { found.node_path.clone() } else { Option<Vec<u64>>.None }
+    let pressed_path = if session.state.pressed_popup is .Some(found) && pressed_root { found.node_path.clone() } else { Option<Vec<u64>>.None }
+    barman.bar_render.PopupInteraction {
+        owner_hovered: session.state.hovered is .Some(found) && found.panel == owner && found.item == item_id,
+        owner_pressed: session.state.pressed is .Some(found) && found.panel == owner && found.item == item_id,
+        hovered: hovered_root, pressed: pressed_root, hovered_path, pressed_path,
     }
-    if session.state.pressed_popup is .Some(found) {
-        if found.item == item_id {
-            pressed_root = true
-            if found.node_id is .Some(node_id) {
-                if find_item(session.items.view_of(), found.item) is .Some(item) {
-                    if item.popup is .Some(popup) {
-                        pressed_path = barman.bar_render.node_path(popup.content, node_id)
-                    }
-                }
-            }
-        }
-    }
-    let hovered_item: Option<str> = if hovered_root { .Some(item_id.clone()) } else { .None }
-    let pressed_item: Option<str> = if pressed_root { .Some(item_id.clone()) } else { .None }
-    barman.bar_render.InteractionSpec { hovered_item, pressed_item, hovered_path, pressed_path }
 }
 
-fn handle_input(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, input: barman.bar_interaction.Input) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+fn plugin_pointer_event(spec: barman.bar_interaction.EventSpec) -> barman.plugin_runtime.EventSpec {
+    barman.plugin_runtime.EventSpec {
+        kind: spec.kind.clone(), item: clone_opt_str(spec.item), target: clone_opt_str(spec.target),
+        action: clone_opt_str(spec.action), button: spec.button, modifiers: spec.modifiers.clone(),
+    }
+}
+fn send_pointer_events(move plugins: barman.live_plugins.Set, events: [barman.bar_interaction.EventSpec]) -> barman.live_plugins.Set {
+    let current = plugins
+    for event in events { current = barman.live_plugins.dispatch(move current, plugin_pointer_event(event)) }
+    current
+}
+fn handle_input(mut session: SessionState, move plugins: barman.live_plugins.Set, input: barman.bar_interaction.Input) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let current = plugins
     let outcome: Result<(), str> = .Ok(())
     let panels = barman.bar_render.interaction_panels(session.panels.view_of(), session.popup)
@@ -77,15 +66,7 @@ fn handle_input(mut session: SessionState, move plugins: barman.plugin_runtime.P
     for effect in effects {
         match effect {
             .Dispatch(spec) => {
-                let plugin_event = barman.plugin_runtime.EventSpec {
-                    kind: spec.kind.clone(),
-                    item: clone_opt_str(spec.item),
-                    target: clone_opt_str(spec.target),
-                    action: clone_opt_str(spec.action),
-                    button: spec.button,
-                    modifiers: spec.modifiers.clone(),
-                }
-                let (next, result) = dispatch_spec(mut session, move current, plugin_event)
+                let (next, result) = dispatch_spec(mut session, move current, plugin_pointer_event(spec))
                 current = next
                 match result {
                     .Ok(_) => (),
@@ -136,7 +117,7 @@ fn sync_popup(mut session: SessionState) -> Result<(), str> needs { std.sys.Fs, 
     }
     let .Some(owner) = find_panel(session.panels.view_of(), open.panel) else { return .Ok(()) }
     let .Some(item_value) = item else { return .Ok(()) }
-    let interaction = popup_interaction(session, open.item)
+    let interaction = popup_interaction(session, open.item, owner.window)
     if session.popup is .Some(old) {
         let old_panel = old.clone()
         match barman.bar_render.refresh_popup_panel(old_panel, owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone(), mut session.images) {
@@ -166,6 +147,8 @@ fn sync_menu(mut session: SessionState) needs { std.sys.Fs, std.os.Libc, barman.
     session.menu = .None
     session.menu_pressed = false
     session.menu_pressed_id = .None
+    session.menu_selection = .None
+    session.menu_pointer = .None
     if desired is .Some(menu_open) {
         let item: Option<barman.content_model.Item> = .None
         if find_item(session.items.view_of(), menu_open.item) is .Some(found) {
@@ -178,12 +161,28 @@ fn sync_menu(mut session: SessionState) needs { std.sys.Fs, std.os.Libc, barman.
         let .Some(owner) = find_panel(session.panels.view_of(), menu_open.panel) else { session.state.menu = .None; return }
         let .Some(item_value) = item else { session.state.menu = .None; return }
         match barman.bar_render.render_menu_panel(owner, menu_open.item.clone(), item_value.menu.view_of(), session.bar.foreground.clone(), session.bar.background.clone()) {
-            .Ok(panel) => { session.menu = .Some(panel) },
+            .Ok(panel) => {
+                session.menu = .Some(panel)
+                session.menu_pointer = .Some(barman.appkit_bar.mouse_location())
+            },
             .Err(_) => { session.state.menu = .None },
         }
     }
 }
 
+fn track_menu_pointer(mut session: SessionState, point: barman.appkit_bar.Point) needs { barman.appkit_bar.ObjC } {
+    if session.menu_pointer is .Some(old) && old.x == point.x && old.y == point.y { return }
+    session.menu_pointer = .Some(point)
+    if session.menu is .Some(panel) {
+        let selected: Option<u64> = .None
+        if barman.bar_render.menu_hit_index(panel, point.x, point.y) is .Some(i) {
+            let entry = panel.entries[i]
+            if !entry.disabled && !entry.separator && entry.id.is_some() { selected = .Some(i) }
+        }
+        barman.bar_render.show_menu_selection(panel, session.menu_selection, selected)
+        session.menu_selection = selected
+    }
+}
 fn update_popup_presence(mut session: SessionState, mouse_x: f64, mouse_y: f64, now: u64) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC } {
     let inside = false
     if session.popup is .Some(panel) { inside = geo_contains(panel.frame, mouse_x, mouse_y) }
@@ -234,7 +233,7 @@ fn update_popup_presence(mut session: SessionState, mouse_x: f64, mouse_y: f64, 
     }
 }
 
-fn handle_native_event(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, event: barman.appkit_bar.NativeEvent) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+fn handle_native_event(mut session: SessionState, move plugins: barman.live_plugins.Set, event: barman.appkit_bar.NativeEvent) -> (barman.live_plugins.Set, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let current = plugins
     let modifiers = modifier_names(event.modifiers)
     let input: Option<barman.bar_interaction.Input> = .None
@@ -289,8 +288,19 @@ fn handle_native_event(mut session: SessionState, move plugins: barman.plugin_ru
         let (x, y) = event_screen_point(event)
         input = .Some(barman.bar_interaction.Input.RightClick { x, y, modifiers })
     } else if event.kind == 10 {
-        if barman.appkit_bar.event_key_code(event.handle) == NS_ESCAPE_KEY_CODE {
+        let key = barman.appkit_bar.event_key_code(event.handle)
+        if key == NS_ESCAPE_KEY_CODE {
             input = .Some(barman.bar_interaction.Input.Key { key: "escape".clone(), modifiers: Vec.new<str>() })
+        } else if session.state.menu.is_some() && session.menu is .Some(panel) {
+            if key == 125 || key == 126 {
+                let selected = barman.bar_render.menu_next(panel, session.menu_selection, key == 125)
+                barman.bar_render.show_menu_selection(panel, session.menu_selection, selected)
+                session.menu_selection = selected
+            } else if (key == 36 || key == 76 || key == 49) && session.menu_selection is .Some(index) {
+                if index < panel.entries.len() && panel.entries[index].id is .Some(id) {
+                    input = .Some(barman.bar_interaction.Input.MenuSelect { panel: panel.owner_panel, item: panel.owner_item.clone(), action: id.clone(), modifiers })
+                }
+            }
         }
     }
     if input is .Some(value) {

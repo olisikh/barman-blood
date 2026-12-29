@@ -1,0 +1,220 @@
+namespace barman.style_inspection
+
+pub struct Diagnostics { pub errors: Vec<str>, pub warnings: Vec<str> }
+
+/// Check the declared item, popup, and action-node states before publication,
+/// in the same order used by the Rust CLI's inspection report.
+pub fn inspect(report: barman.local_inspection.Inspection, sheet: barman.style_sheet.Sheet, config: toml.Value) -> Diagnostics {
+    let diagnostics = Diagnostics { errors: [], warnings: [] }
+    let has_rules = !barman.style_sheet.is_empty(sheet)
+    let theme = match config.get("theme") {
+        .Some(raw) => barman.style_model.parse_theme(raw).ok() ?? barman.style_model.empty_theme(),
+        .None => barman.style_model.empty_theme(),
+    }
+    let foreground = barman.config_parse.parse_value(config.get("bar")).ok().unwrap_or(barman.bar_config.defaults()).foreground
+    let no_nodes = Map.new<str, barman.style_model.NodeConfig>()
+    let chains: Vec<Vec<barman.style_selector.MatchTarget>> = []
+    let items = std.BTreeMap.new<str, barman.content_model.Item>()
+    for (qualified, item) in report.items { items.insert(qualified.clone(), item.clone()) }
+    for (qualified, item) in items.entries_cloned() {
+        let group: Option<u64> = .None
+        for i in 0..report.groups.len() {
+            if report.groups[i].contains(qualified.clone()) { group = .Some(i); break }
+        }
+        let raw_user = config.get("items") ?? toml.Value.Table { entries: [] }
+        let user: Option<barman.style_model.ItemConfig> = if raw_user.get(qualified) is .Some(entry) { barman.content_model.parse_item(entry).ok() } else { .None }
+        let user_nodes = if user is .Some(style) { style.nodes.clone() } else { no_nodes.clone() }
+        let warning_item = barman.style_targets.item(qualified, item, group, [])
+        let item_chain: Vec<barman.style_selector.MatchTarget> = [warning_item.clone()]
+        if has_rules {
+            chains.push(item_chain.clone())
+            collect_chains(item.content, item_chain, mut chains)
+        }
+        let state_sets = item_states(item)
+        for states in state_sets {
+            let chain: Vec<barman.style_selector.MatchTarget> = [barman.style_targets.item(qualified, item, group, states)]
+            let label = if states.is_empty() { "item `${qualified}`" } else { "item `${qualified}` state `${join_states(states.view_of())}`" }
+            let base = barman.widget_style.item(foreground, item, theme, user, states.view_of())
+            match check(sheet, chain.view_of(), base) {
+                .Ok(parent) => validate_content(sheet, item.content, chain, parent, user_nodes, label, mut diagnostics.errors),
+                .Err(err) => diagnostics.errors.push("${label}: ${err}"),
+            }
+        }
+        if item.popup is .Some(popup) {
+            let popup_chain: Vec<barman.style_selector.MatchTarget> = [warning_item.clone(), barman.style_targets.popup(warning_item, popup, false, false)]
+            if has_rules {
+                chains.push(popup_chain.clone())
+                collect_chains(popup.content, popup_chain, mut chains)
+            }
+            let popup_user = if user is .Some(config) { config.popup.clone() } else { Option<barman.style_model.PopupConfig>.None }
+            let popup_nodes = if popup_user is .Some(style) { style.nodes.clone() } else { no_nodes.clone() }
+            for states in state_sets {
+                let owner = barman.style_targets.item(qualified, item, group, states)
+                let parent_chain: Vec<barman.style_selector.MatchTarget> = [owner.clone()]
+                let base = barman.widget_style.item(foreground, item, theme, user, states.view_of())
+                let parent = match check(sheet, parent_chain.view_of(), base) {
+                    .Ok(style) => style,
+                    .Err(err) => { diagnostics.errors.push("item `${qualified}` popup parent: ${err}"); continue },
+                }
+                let item_label = if states.is_empty() { qualified.clone() } else { "${qualified} state `${join_states(states.view_of())}`" }
+                for semantic in semantics(popup.state, popup.states) {
+                    for host in 0..4 {
+                        let target = barman.style_targets.popup(owner, popup, false, false)
+                        let active = host_states(host, semantic)
+                        target.states = active.clone()
+                        let chain: Vec<barman.style_selector.MatchTarget> = [owner.clone(), target]
+                        let label = popup_label(item_label, semantic, host)
+                        let base = barman.widget_style.popup(parent, popup, theme, popup_user, active.view_of())
+                        match check(sheet, chain.view_of(), base) {
+                            .Ok(style) => validate_content(sheet, popup.content, chain, style, popup_nodes, label, mut diagnostics.errors),
+                            .Err(err) => diagnostics.errors.push("${label}: ${err}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    warn_unmatched(sheet.defaults.view_of(), "default.toml", chains.view_of(), mut diagnostics.warnings)
+    warn_unmatched(sheet.user.view_of(), "config.toml", chains.view_of(), mut diagnostics.warnings)
+    diagnostics
+}
+
+fn join_states(states: [str]) -> str {
+    let text = ""
+    for state in states { if !text.is_empty() { text.push("+") }; text.push(state) }
+    text
+}
+
+fn host_states(host: u64, semantic: Option<str>) -> Vec<str> {
+    barman.style_targets.active((host & 1) != 0, (host & 2) != 0, semantic)
+}
+
+fn state_keys(declared: Map<str, barman.style_model.Style>) -> Vec<str> {
+    let sorted = std.BTreeMap.new<str, bool>()
+    for name in declared.keys_view() { sorted.insert(name.clone(), true) }
+    let names: Vec<str> = []
+    for (name, _) in sorted.entries_cloned() { names.push(name.clone()) }
+    names
+}
+
+fn semantics(current: Option<str>, declared: Map<str, barman.style_model.Style>) -> Vec<Option<str>> {
+    let variants: Vec<Option<str>> = [current.clone()]
+    for key in state_keys(declared) { if current != .Some(key.clone()) { variants.push(.Some(key.clone())) } }
+    variants
+}
+
+fn item_states(item: barman.content_model.Item) -> Vec<Vec<str>> {
+    let variants: Vec<Vec<str>> = []
+    for semantic in semantics(item.state, item.states) {
+        for host in 0..4 {
+            let states = host_states(host, semantic)
+            if !variants.contains(states.clone()) { variants.push(states) }
+        }
+    }
+    variants
+}
+
+fn popup_label(item_label: str, semantic: Option<str>, host: u64) -> str {
+    let label = "item `${item_label}` popup"
+    let states = host_states(host, .None)
+    if semantic.is_none() && states.is_empty() { return label }
+    let semantic = semantic ?? ""
+    let host = join_states(states.view_of())
+    let suffix = if semantic.is_empty() { host.clone() } else if host.is_empty() { semantic.clone() } else { "${semantic}+${host}" }
+    "${label} state `${suffix}`"
+}
+
+fn check(sheet: barman.style_sheet.Sheet, chain: [barman.style_selector.MatchTarget], base: barman.style_model.ResolvedStyle) -> Result<barman.style_model.ResolvedStyle, str> {
+    match barman.style_sheet.resolve(sheet, chain, base) {
+        .Ok(style) => .Ok(style),
+        .Err(err) => .Err("invalid style: ${err}"),
+    }
+}
+
+fn collect_chains(content: barman.content_model.Content, ancestry: Vec<barman.style_selector.MatchTarget>, mut chains: Vec<Vec<barman.style_selector.MatchTarget>>) {
+    let (kind, meta) = barman.style_targets.content_meta(content)
+    let chain = ancestry.clone()
+    chain.push(barman.style_targets.node(ancestry[0], kind, meta, false, false))
+    chains.push(chain.clone())
+    match content {
+        .Row { children, .. } | .Column { children, .. } => for child in children { collect_chains(child, chain, mut chains) },
+        _ => (),
+    }
+}
+
+struct ContentCase { path: Vec<u64>, state: Option<str> }
+
+fn collect_cases(content: barman.content_model.Content, path: Vec<u64>, mut actions: Vec<Vec<u64>>, mut states: Vec<ContentCase>) {
+    let (_, meta) = barman.style_targets.content_meta(content)
+    if meta.action.is_some() { actions.push(path.clone()) }
+    if meta.state.is_some() { states.push(ContentCase { path: path.clone(), state: .None }) }
+    for key in state_keys(meta.states) { states.push(ContentCase { path: path.clone(), state: .Some(key.clone()) }) }
+    match content {
+        .Row { children, .. } | .Column { children, .. } => for i in 0..children.len() {
+            let child_path = path.clone()
+            child_path.push(i)
+            collect_cases(children[i], child_path, mut actions, mut states)
+        },
+        _ => (),
+    }
+}
+
+struct ContentInteraction { path: Vec<u64>, flags: u64 }
+
+fn validate_content(sheet: barman.style_sheet.Sheet, content: barman.content_model.Content, ancestry: Vec<barman.style_selector.MatchTarget>, parent: barman.style_model.ResolvedStyle, nodes: Map<str, barman.style_model.NodeConfig>, label: str, mut errors: Vec<str>) {
+    let actions: Vec<Vec<u64>> = []
+    let states: Vec<ContentCase> = []
+    collect_cases(content, [], mut actions, mut states)
+    let interactions: Vec<ContentInteraction> = [ContentInteraction { path: [], flags: 0 }]
+    for path in actions { for flags in 1..4 { interactions.push(ContentInteraction { path: path.clone(), flags }) } }
+    for interaction in interactions {
+        if walk(sheet, content, ancestry, parent, nodes, [], interaction, .None) is .Err(err) { errors.push("${label} content: ${err}") }
+        for state in states {
+            if walk(sheet, content, ancestry, parent, nodes, [], interaction, .Some(state.clone())) is .Err(err) { errors.push("${label} content: ${err}") }
+        }
+    }
+}
+
+fn walk(sheet: barman.style_sheet.Sheet, content: barman.content_model.Content, ancestry: Vec<barman.style_selector.MatchTarget>, parent: barman.style_model.ResolvedStyle, nodes: Map<str, barman.style_model.NodeConfig>, path: Vec<u64>, interaction: ContentInteraction, state: Option<ContentCase>) -> Result<(), str> {
+    let (kind, meta) = barman.style_targets.content_meta(content)
+    if state is .Some(case) && case.path == path { meta.state = case.state.clone() }
+    let host = if interaction.path == path && meta.action.is_some() { interaction.flags } else { 0 }
+    let node = barman.style_targets.node(ancestry[0], kind, meta, false, false)
+    let active = host_states(host, meta.state)
+    node.states = active.clone()
+    let chain = ancestry.clone()
+    chain.push(node)
+    let config = if meta.id is .Some(id) { nodes.lookup(id) } else { Option<barman.style_model.NodeConfig>.None }
+    let base = barman.widget_style.node(parent, meta, config, active.view_of())
+    let style = check(sheet, chain.view_of(), base)?
+    match content {
+        .Row { children, .. } | .Column { children, .. } => for i in 0..children.len() {
+            let child_path = path.clone()
+            child_path.push(i)
+            walk(sheet, children[i], chain, style, nodes, child_path, interaction, state)?
+        },
+        _ => (),
+    }
+    .Ok(())
+}
+
+fn warn_unmatched(rules: [barman.style_sheet.Rule], source: str, chains: [Vec<barman.style_selector.MatchTarget>], mut warnings: Vec<str>) {
+    for rule in rules {
+        let found = false
+        for chain in chains {
+            if barman.style_selector.matches_potential(rule.selector, chain.view_of()) { found = true; break }
+        }
+        if !found { warnings.push("selector `${rule.selector.source}` in ${source} does not match any configured target") }
+    }
+}
+
+pub fn for_layers(report: barman.local_inspection.Inspection, layers: barman.config_layers.Layered) -> Diagnostics {
+    match barman.style_sheet.compile(layers.default_style, layers.user_style) {
+        .Ok(sheet) => inspect(report, sheet, layers.value),
+        .Err(err) => Diagnostics { errors: ["invalid style: ${err}"], warnings: [] },
+    }
+}
+
+pub fn print_warnings(diagnostics: Diagnostics) needs { std.sys.Stdio } {
+    for warning in diagnostics.warnings { std.sys.Stdio.eprintln("barman: warning: ${warning}") }
+}

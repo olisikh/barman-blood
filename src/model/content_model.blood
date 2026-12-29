@@ -25,6 +25,7 @@ pub struct IconSpec { pub kind: IconKind, pub value: str }
 pub struct NodeMeta {
     pub id: Option<str>
     pub action: Option<str>
+    pub classes: Vec<str>
     pub style: barman.style_model.Style
     pub states: Map<str, barman.style_model.Style>
     pub state: Option<str>
@@ -40,15 +41,15 @@ pub enum Content {
 @derive(std.Eq)
 pub struct MenuItemSpec { pub id: Option<str>, pub title: Option<str>, pub separator: bool, pub disabled: bool, pub checked: bool }
 @derive(std.Eq)
-pub struct Popup { pub trigger: PopupTrigger, pub placement: PopupPlacement, pub content: Content, pub style: barman.style_model.Style, pub states: Map<str, barman.style_model.Style>, pub state: Option<str> }
+pub struct Popup { pub classes: Vec<str>, pub trigger: PopupTrigger, pub placement: PopupPlacement, pub content: Content, pub style: barman.style_model.Style, pub states: Map<str, barman.style_model.Style>, pub state: Option<str> }
 @derive(std.Eq)
 pub struct Item {
-    pub id: str, pub position: Position, pub content: Content, pub visible: bool, pub padding: u32,
+    pub classes: Vec<str>, pub id: str, pub position: Position, pub content: Content, pub visible: bool, pub padding: u32,
     pub foreground: Option<str>, pub background: Option<str>, pub display: Option<str>, pub style: barman.style_model.Style,
     pub states: Map<str, barman.style_model.Style>, pub state: Option<str>, pub menu: Vec<MenuItemSpec>, pub popup: Option<Popup>
 }
 
-pub fn empty_meta() -> NodeMeta { NodeMeta { id: .None, action: .None, style: barman.style_model.empty_style(), states: Map.new(), state: .None } }
+pub fn empty_meta() -> NodeMeta { NodeMeta { id: .None, action: .None, classes: [], style: barman.style_model.empty_style(), states: Map.new(), state: .None } }
 pub fn content_node_ids(content: Content) -> std.BTreeMap<str, bool> {
     let ids = std.BTreeMap.new<str, bool>()
     collect_node_ids(content, mut ids)
@@ -80,6 +81,7 @@ fn validate_node(content: Content, depth: u64, mut leaves: u64, mut nodes: u64, 
         if ids.contains(id) { return .Err("duplicate node id `${id}`") }
         ids.insert(id.clone(), true)
     }
+    validate_classes(meta.classes)?
     if meta.action is .Some(v) && v.trim().is_empty() { return .Err("node action must not be empty") }
     if meta.state is .Some(v) && v.trim().is_empty() { return .Err("node state must not be empty") }
     if barman.style_model.validate_style(meta.style) is .Err(e) { return .Err(e) }
@@ -109,7 +111,7 @@ fn validate_node(content: Content, depth: u64, mut leaves: u64, mut nodes: u64, 
 
 pub fn parse_content(value: toml.Value) -> Result<Content, str> {
     if !is_table(value) { return .Err("content must be a table") }
-    check_fields(value.clone(), "content", ["type", "gap", "align", "children", "text", "icon", "source", "width", "height", "fit", "template", "id", "action", "style", "states", "state"])?
+    check_fields(value.clone(), "content", ["type", "gap", "align", "children", "text", "icon", "source", "width", "height", "fit", "template", "id", "action", "classes", "style", "states", "state"])?
     let kind = value.get_str("type") ?? return .Err("content.type is required")
     let meta = match parse_meta(value.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
     match kind {
@@ -147,6 +149,7 @@ pub fn parse_content(value: toml.Value) -> Result<Content, str> {
 }
 fn parse_meta(v: toml.Value) -> Result<NodeMeta, str> {
     let meta = empty_meta()
+    meta.classes = parse_classes_field(v.clone(), "content.classes")?
     meta.id = match optional_string(v.clone(), "id", "content.id") { .Ok(x) => x, .Err(e) => return .Err(e) }
     meta.action = match optional_string(v.clone(), "action", "content.action") { .Ok(x) => x, .Err(e) => return .Err(e) }
     meta.state = match optional_string(v.clone(), "state", "content.state") { .Ok(x) => x, .Err(e) => return .Err(e) }
@@ -180,7 +183,7 @@ fn parse_fit(v: toml.Value) -> Result<ImageFit, str> {
     let .Str(s) = v.get("fit").unwrap_or(.Bool(false)) else { return .Err("content.fit must be a string") }
     if s == "contain" { .Ok(.Contain) } else if s == "cover" { .Ok(.Cover) } else if s == "fill" { .Ok(.Fill) } else if s == "none" { .Ok(.None) } else if s == "scale_down" { .Ok(.ScaleDown) } else { .Err("content.fit has an invalid variant") }
 }
-fn parse_style(v: toml.Value) -> Result<barman.style_model.Style, str> {
+pub fn parse_style(v: toml.Value) -> Result<barman.style_model.Style, str> {
     if !is_table(v) { return .Err("style must be a table") }
     if check_fields(v.clone(), "style", ["font", "icon", "foreground", "background", "padding", "margin", "corner_radius", "border", "width", "height", "align", "gap"]) is .Err(e) { return .Err(e) }
     let out = barman.style_model.empty_style()
@@ -204,10 +207,11 @@ fn parse_style(v: toml.Value) -> Result<barman.style_model.Style, str> {
     out.corner_radius = match optional_u32(v.clone(), "corner_radius", "style.corner_radius") { .Ok(x) => x, .Err(e) => return .Err(e) }
     if v.get("border") is .Some(x) {
         if !is_table(x.clone()) { return .Err("style.border must be a table") }
-        check_fields(x.clone(), "style.border", ["color", "width"])?
-        let color = x.get_str("color") ?? return .Err("style.border.color is required")
-        let width = if x.get("width") is .Some(n) { match parse_u32_value(n, "style.border.width") { .Ok(v) => v, .Err(e) => return .Err(e) } } else { 1u32 }
-        out.border = .Some(barman.style_model.Border { color, width })
+        check_fields(x.clone(), "style.border", ["color", "width", "radius"])?
+        let color = optional_string(x.clone(), "color", "style.border.color")?
+        let width = optional_u32(x.clone(), "width", "style.border.width")?
+        let radius = optional_u32(x.clone(), "radius", "style.border.radius")?
+        out.border_patch = .Some(barman.style_model.BorderPatch { color, width, radius })
     }
     if v.get("align") is .Some(x) { let .Str(s) = x else { return .Err("style.align must be a string") }; out.align = .Some(if s == "left" { .Left } else if s == "center" { .Center } else if s == "right" { .Right } else { return .Err("style.align has an invalid variant") }) }
     .Ok(out)
@@ -324,6 +328,32 @@ fn required_u32(v: toml.Value, key: str, kind: str) -> Result<u32, str> {
     match optional_u32(v.clone(), key, "content.${key}") { .Ok(.Some(n)) => .Ok(n), .Ok(.None) => .Err("content `${kind}` requires `${key}`"), .Err(e) => .Err(e.clone()) }
 }
 
+/// Rust class selectors accept only nonempty ASCII alphanumerics, hyphens and underscores.
+pub fn validate_classes(classes: [str]) -> Result<(), str> {
+    for class in classes {
+        if class.is_empty() { return .Err("invalid class `${class}`; expected letters, digits, `-` or `_`") }
+        for c in class.chars() {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                return .Err("invalid class `${class}`; expected letters, digits, `-` or `_`")
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn parse_classes_field(v: toml.Value, path: str) -> Result<Vec<str>, str> {
+    let classes: Vec<str> = []
+    if v.get("classes") is .Some(raw) {
+        let .Array { items } = raw else { return .Err("${path} must be an array") }
+        for item in items {
+            let .Str(name) = item else { return .Err("${path} entries must be strings") }
+            classes.push(name.clone())
+        }
+    }
+    validate_classes(classes.view_of())?
+    .Ok(classes)
+}
+
 fn parse_position(v: toml.Value) -> Result<Position, str> {
     let .Str(s) = v else { return .Err("position must be a string") }
     if s == "left" { .Ok(.Left) } else if s == "center" { .Ok(.Center) } else if s == "right" { .Ok(.Right) } else { .Err("position has an invalid variant") }
@@ -351,7 +381,7 @@ fn parse_menu(v: toml.Value) -> Result<Vec<MenuItemSpec>, str> {
 
 fn parse_popup(v: toml.Value) -> Result<Popup, str> {
     if !is_table(v.clone()) { return .Err("popup must be a table") }
-    check_fields(v.clone(), "popup", ["trigger", "placement", "content", "style", "states", "state"])?
+    check_fields(v.clone(), "popup", ["trigger", "placement", "content", "classes", "style", "states", "state"])?
     let trigger = PopupTrigger.Hover
     if v.get("trigger") is .Some(x) { let .Str(s) = x else { return .Err("popup.trigger must be a string") }; trigger = if s == "hover" { .Hover } else if s == "click" { .Click } else if s == "right_click" { .RightClick } else { return .Err("popup.trigger has an invalid variant") } }
     let placement = PopupPlacement.Below
@@ -364,12 +394,14 @@ fn parse_popup(v: toml.Value) -> Result<Popup, str> {
         for entry in entries { states.insert(entry.key.clone(), parse_style(entry.value)?) }
     }
     let state = match optional_string(v.clone(), "state", "popup.state") { .Ok(x) => x, .Err(e) => return .Err(e) }
-    let out = Popup { trigger, placement, content, style, states, state }
+    let classes = parse_classes_field(v.clone(), "popup.classes")?
+    let out = Popup { classes, trigger, placement, content, style, states, state }
     validate_popup(out.clone())?
     .Ok(out)
 }
 
 pub fn validate_popup(p: Popup) -> Result<(), str> {
+    validate_classes(p.classes.clone())?
     validate_content(p.content.clone())?
     barman.style_model.validate_style(p.style.clone())?
     for name in p.states.keys_view() {
@@ -382,7 +414,7 @@ pub fn validate_popup(p: Popup) -> Result<(), str> {
 /// Decode an item exported by a plugin or declared in a manifest fixture.
 pub fn parse_item_declaration(value: toml.Value) -> Result<Item, str> {
     if !is_table(value.clone()) { return .Err("item must be a table") }
-    check_fields(value.clone(), "item", ["id", "position", "content", "visible", "padding", "foreground", "background", "display", "style", "states", "state", "menu", "popup"])?
+    check_fields(value.clone(), "item", ["id", "position", "content", "visible", "padding", "foreground", "background", "display", "classes", "style", "states", "state", "menu", "popup"])?
     let id = value.get_str("id") ?? return .Err("missing field `id`")
     if id.is_empty() { return .Err("item id must not be empty") }
     let position = if value.get("position") is .Some(x) { parse_position(x)? } else { Position.Right }
@@ -411,7 +443,8 @@ pub fn parse_item_declaration(value: toml.Value) -> Result<Item, str> {
     let menu = if value.get("menu") is .Some(x) { parse_menu(x)? } else { [] }
     let popup: Option<Popup> = .None
     if value.get("popup") is .Some(x) { popup = .Some(parse_popup(x)?) }
-    let item = Item { id: id.clone(), position, content, visible, padding, foreground, background, display, style, states, state, menu, popup }
+    let classes = parse_classes_field(value.clone(), "item.classes")?
+    let item = Item { classes, id: id.clone(), position, content, visible, padding, foreground, background, display, style, states, state, menu, popup }
     validate_content(item.content.clone())?
     .Ok(item)
 }
@@ -456,6 +489,7 @@ pub enum DisplayUpdate {
 pub struct ItemUpdate {
     pub id: str,
     pub position: Option<Position>,
+    pub classes: Option<Vec<str>>,
     pub content: Option<Content>,
     pub visible: Option<bool>,
     pub padding: Option<u32>,
@@ -471,7 +505,7 @@ pub struct ItemUpdate {
 
 pub fn parse_update(value: toml.Value) -> Result<ItemUpdate, str> {
     if !is_table(value.clone()) { return .Err("event update must be a table") }
-    check_fields(value.clone(), "item update", ["id", "position", "content", "visible", "padding", "foreground", "background", "display", "style", "states", "state", "menu", "popup"])?
+    check_fields(value.clone(), "item update", ["id", "position", "content", "visible", "padding", "foreground", "background", "display", "classes", "style", "states", "state", "menu", "popup"])?
     let id = value.get_str("id") ?? return .Err("missing field `id`")
     let position: Option<Position> = .None
     if value.get("position") is .Some(x) { position = .Some(parse_position(x)?) }
@@ -505,7 +539,8 @@ pub fn parse_update(value: toml.Value) -> Result<ItemUpdate, str> {
     if value.get("menu") is .Some(x) { menu = .Some(parse_menu(x)?) }
     let popup: Option<Popup> = .None
     if value.get("popup") is .Some(x) { popup = .Some(parse_popup(x)?) }
-    .Ok(ItemUpdate { id: id.clone(), position, content, visible, padding, foreground, background, display, style, states, state, menu, popup })
+    let classes: Option<Vec<str>> = if value.get("classes") is .Some(_) { .Some(parse_classes_field(value.clone(), "item.classes")?) } else { .None }
+    .Ok(ItemUpdate { id: id.clone(), position, classes, content, visible, padding, foreground, background, display, style, states, state, menu, popup })
 }
 
 pub fn parse_updates(value: toml.Value) -> Result<Vec<ItemUpdate>, str> {
@@ -553,7 +588,7 @@ test "style decoder parses nested font icon insets and border" {
     assert style.font is .Some(.Detailed(_))
     assert style.padding is .Some(.Edges(_))
     assert style.margin is .Some(.Uniform(3))
-    assert style.border is .Some(_)
+    assert style.border_patch is .Some(_)
 }
 
 test "item configuration decoder validates real TOML style and state patterns" {
@@ -561,4 +596,47 @@ test "item configuration decoder validates real TOML style and state patterns" {
     assert parse_item(value).is_ok()
     let bad = toml.parse("[style]\nforeground='red'\n") ?? .Bool(false)
     assert parse_item(bad).is_err()
+}
+
+test "classes decode on item popup and nested content and reject invalid names" {
+    let doc = toml.parse("id='x'\nclasses=['control','control','C_1-2']\ncontent={type='row',classes=['metric'],children=[{type='text',text='x',classes=['label'] }]}\npopup={classes=['panel'],content={type='text',text='p'}}") ?? .Bool(false)
+    let .Ok(item) = parse_item_declaration(doc) else { assert false; return }
+    assert item.classes.len() == 3
+    let .Row { meta, children, .. } = item.content else { assert false; return }
+    assert meta.classes[0] == "metric"
+    let .Text { meta, .. } = children[0] else { assert false; return }
+    assert meta.classes[0] == "label"
+    let .Some(popup) = item.popup else { assert false; return }
+    assert popup.classes[0] == "panel"
+    for bad in ["", "bad class", "é", ".x"] { assert validate_classes([bad.clone()]).is_err() }
+    let bad = toml.parse("id='x'\nclasses=[42]\ncontent={type='text',text='x'}") ?? .Bool(false)
+    assert parse_item_declaration(bad).is_err()
+    let bad = toml.parse("id='x'\ncontent={type='text',text='x',classes=['bad class']}") ?? .Bool(false)
+    assert parse_item_declaration(bad).is_err()
+    let bad = toml.parse("id='x'\ncontent={type='text',text='x'}\npopup={classes=['bad class']}") ?? .Bool(false)
+    assert parse_item_declaration(bad).is_err()
+}
+
+test "Lua empty and populated class lists decode as arrays" {
+    let entries = Vec.new<barman.LuaEntry>()
+    entries.push(barman.LuaEntry { key: .Integer { value: 1 }, value: .String { value: "control" } })
+    let .Ok(list) = barman.to_toml(.Table { entries }) else { assert false; return }
+    let .Array { items } = list else { assert false; return }
+    assert items.len() == 1
+    let .Ok(empty) = barman.to_toml(.Table { entries: [] }) else { assert false; return }
+    let .Array { items } = empty else { assert false; return }
+    assert items.len() == 0
+    let .Ok(update) = parse_update(toml.parse("id='x'\nclasses=[]") ?? .Bool(false)) else { assert false; return }
+    assert update.classes is .Some(_)
+    assert parse_update(toml.parse("id='x'\nclasses=['bad name']") ?? .Bool(false)).is_err()
+}
+
+test "public style parser accepts independent border fields and legacy radius" {
+    let .Ok(style) = parse_style(toml.parse("border={radius=6}") ?? .Bool(false)) else { assert false; return }
+    let .Some(border) = style.border_patch else { assert false; return }
+    assert border.radius == .Some(6) && border.color is .None && border.width is .None
+    let .Ok(legacy) = parse_style(toml.parse("corner_radius=3") ?? .Bool(false)) else { assert false; return }
+    assert legacy.corner_radius == .Some(3)
+    assert parse_style(toml.parse("border={radius=-1}") ?? .Bool(false)).is_err()
+    assert parse_style(toml.parse("border={radius=2,unknown=1}") ?? .Bool(false)).is_err()
 }
