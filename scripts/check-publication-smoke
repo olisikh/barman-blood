@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Hold only the test host's publication worker before a durable rename on macOS."""
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+FIXTURE = r'''
+#include <crt_externs.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void hold_publication(void) {
+    char **argv = *_NSGetArgv();
+    const char *dir = getenv("BARMAN_PUBLICATION_FIXTURE");
+    if (dir && *_NSGetArgc() == 2 && !strcmp(argv[1], "__barman_publish_candidate")) {
+        char entered[1024], release[1024];
+        snprintf(entered, sizeof entered, "%s/entered", dir);
+        snprintf(release, sizeof release, "%s/release", dir);
+        int marker = open(entered, O_WRONLY | O_CREAT, 0600);
+        if (marker >= 0) close(marker);
+        for (int i = 0; i < 2000 && access(release, F_OK) != 0; ++i) usleep(10000);
+    }
+}
+static int fixture_rename(const char *old, const char *new) {
+    hold_publication();
+    return rename(old, new);
+}
+static int fixture_renameat(int from, const char *old, int to, const char *new) {
+    hold_publication();
+    return renameat(from, old, to, new);
+}
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement, *original; } interpose[] = {
+    { (const void *)fixture_rename, (const void *)rename },
+    { (const void *)fixture_renameat, (const void *)renameat },
+};
+'''
+
+
+def wait_for(test, label):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if test():
+            return
+        time.sleep(0.03)
+    raise RuntimeError(f'timed out waiting for {label}')
+
+
+def main():
+    if sys.platform != 'darwin' or len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+        sys.exit(f'usage (in a macOS GUI session): {sys.argv[0]} BARMAN')
+    binary = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory(prefix='barman-publish-', dir='/tmp') as temp:
+        work = Path(temp)
+        home = work / 'h'
+        home.mkdir()
+        env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(work / 'cache'))
+        hook = work / 'fixture.dylib'
+        subprocess.run(['/usr/bin/clang', '-arch', 'arm64', '-arch', 'x86_64',
+                        '-dynamiclib', '-x', 'c', '-', '-o', hook],
+                       input=FIXTURE, text=True, check=True, timeout=30)
+        config = work / 'config.toml'
+        config.write_text('packages = []\n')
+        widget = work / 'demo'
+        widget.mkdir()
+        (widget / 'plugin.toml').write_text("id='demo'\nversion='1'\napi_version=1\n")
+        (widget / 'init.lua').write_text("return {items={{id='time',content={type='text',text='demo'}}}}\n")
+        server_socket = home / '.config/barman/run/barman.sock'
+        host_env = dict(env, DYLD_INSERT_LIBRARIES=str(hook), BARMAN_PUBLICATION_FIXTURE=temp)
+        with (work / 'host.log').open('w+') as log:
+            with subprocess.Popen([binary, 'server', 'run', '--config', config], env=host_env,
+                                  stdout=log, stderr=log) as host:
+                edit = None
+                try:
+                    wait_for(server_socket.exists, 'host socket')
+
+                    def plugins():
+                        return subprocess.run([binary, 'server', 'plugins'], env=env,
+                                              capture_output=True, timeout=2).stdout
+
+                    def ready():
+                        status = subprocess.run([binary, 'server', 'status'], env=env,
+                                                capture_output=True, timeout=2).stdout
+                        return b'"running"' in status
+
+                    wait_for(ready, 'host startup')
+                    edit = subprocess.Popen([binary, 'plugin', 'install', './demo', '--widget', 'time=left',
+                                             '--config', config], env=env, stdout=subprocess.PIPE,
+                                            stderr=subprocess.STDOUT)
+                    wait_for((work / 'entered').exists, 'publication worker durable rename')
+                    assert b'"demo"' not in plugins(), 'replacement visible before publication completes'
+                    assert edit.poll() is None, 'management completed before disk write'
+                    assert config.read_text() == 'packages = []\n'
+                    with socket.socket(socket.AF_UNIX) as stop:
+                        stop.settimeout(0.25)
+                        stop.connect(str(server_socket))
+                        request = b'{"version":1,"command":"stop"}'
+                        stop.sendall(struct.pack('!I', len(request)) + request)
+                        try:
+                            stop.recv(1)
+                        except TimeoutError:
+                            pass
+                        else:
+                            raise AssertionError('stop replied before publication completed')
+                        assert b'"demo"' not in plugins(), 'host stopped serving the active snapshot'
+                        (work / 'release').touch()
+                        stop.settimeout(8)
+                        frame = stop.makefile('rb')
+                        size = struct.unpack('!I', frame.read(4))[0]
+                        assert json.loads(frame.read(size))['ok']
+                        frame.close()
+                    output, _ = edit.communicate(timeout=8)
+                    assert edit.returncode == 0, output.decode()
+                    assert host.wait(timeout=8) == 0
+                    assert not server_socket.exists()
+                    assert 'demo.time' in config.read_text()
+                except BaseException:
+                    log.seek(0)
+                    print(log.read(), file=sys.stderr)
+                    if edit and edit.poll() is not None:
+                        print(edit.stdout.read().decode(), file=sys.stderr)
+                    raise
+                finally:
+                    (work / 'release').touch()
+                    if edit and edit.poll() is None:
+                        edit.terminate()
+                        edit.wait(timeout=8)
+                    if host.poll() is None:
+                        host.terminate()
+                        try:
+                            host.wait(timeout=8)
+                        except subprocess.TimeoutExpired:
+                            host.kill()
+                            host.wait()
+    print('ok: host served the old session and deferred stop while durable publication was blocked')
+
+
+if __name__ == '__main__':
+    main()

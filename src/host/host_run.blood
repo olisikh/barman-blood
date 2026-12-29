@@ -99,9 +99,20 @@ fn cancel_activation(move activation: Activation) needs { std.sys.Process, std.o
     std.os.close_quiet(move client)
 }
 
+linear struct Publishing {
+    worker: barman.publication_worker.Work
+    replacement: barman.host_session.Session
+    client: std.os.Fd
+    progress: Vec<str>
+    reload: bool
+}
+
 fn run_loop(config_path: str, mut server: barman.daemon_runtime.HostServer, move session: barman.host_session.Session) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, barman.flock_service.Flock, std.os.Libc, std.sys.Signals, std.sys.Clock, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let pending: Option<PendingWork> = .None
     let activation: Option<Activation> = .None
+    let publishing: Option<Publishing> = .None
+    let quitting = false
+    let stops = Vec.new_linear<std.os.Fd>()
     let images = barman.image_workers.empty()
     let current = session
     let outcome: Result<(), str> = .Ok(())
@@ -116,44 +127,70 @@ fn run_loop(config_path: str, mut server: barman.daemon_runtime.HostServer, move
             barman.daemon_runtime.update_snapshot(mut server, move snapshot)
         }
         images = barman.image_workers.step(move images, mut current)
-        let interval = if barman.image_workers.running(images) { 5 } else { IPC_POLL_MS }
+        let interval = if publishing.is_some() { 1 } else if barman.image_workers.running(images) { 5 } else { IPC_POLL_MS }
         let event = barman.daemon_runtime.poll_host(mut server, interval)
         let step = match move event {
             .Ok(step) => step,
             .Err(message) => { outcome = .Err(message.clone()); break },
         }
         let (disposition, client, request) = barman.daemon_runtime.unpack(move step)
+        if disposition is .Quit { quitting = true }
         match move client {
             .Some(client) => {
                 let reload = request.is_none()
-                if activation.is_some() {
+                if disposition is .Quit {
+                    if stops.len() < 16 { stops.push_linear(move client) }
+                    else { barman.daemon_runtime.finish_stop(move client, .Err("shutdown is already waiting for package publication")) }
+                } else if quitting {
+                    finish_candidate(move client, reload, [], .Err("Barman host is stopping"))
+                } else if activation.is_some() || publishing.is_some() || pending.is_some() {
                     finish_candidate(move client, reload, [], .Err("another host candidate is already being prepared"))
-                    continue
+                } else {
+                    let started = start_worker(config_path, request, move client)
+                    match move pending { .Some(work) => cancel_worker(move work), .None => () }
+                    match move started {
+                        .Ok(work) => { pending = .Some(work) },
+                        .Err((client, message)) => {
+                            pending = .None
+                            finish_candidate(move client, reload, [], .Err("reload rejected; active configuration unchanged: ${message}"))
+                        },
+                    }
                 }
-                match move pending {
-                    .Some(work) => {
-                        pending = .Some(work)
-                        finish_candidate(move client, reload, [], .Err("another host candidate is already being prepared"))
-                    },
+            },
+            .None => (),
+        }
+        if quitting && publishing.is_none() { break }
+        match move publishing {
+            .Some(committing) => {
+                let Publishing { worker, replacement, client, progress, reload } = move committing
+                let (next, result) = barman.publication_worker.poll(move worker)
+                match move next {
+                    .Some(worker) => { publishing = .Some(Publishing { worker, replacement, client, progress, reload }) },
                     .None => {
-                        let started = start_worker(config_path, request, move client)
-                        match move started {
-                            .Ok(work) => { pending = .Some(work) },
-                            .Err((client, message)) => {
-                                pending = .None
-                                finish_candidate(move client, reload, [], .Err("reload rejected; active configuration unchanged: ${message}"))
+                        publishing = .None
+                        match result ?? .Err("publication outcome unknown; publication worker lost") {
+                            .Ok(_) => {
+                                barman.image_workers.stop(move images)
+                                images = barman.image_workers.empty()
+                                barman.host_session.close(move current)
+                                current = replacement
+                                barman.host_session.show(current)
+                                barman.host_session.begin(mut current, std.sys.Clock.now())
+                                barman.daemon_runtime.update_snapshot(mut server, barman.host_session.snapshot(current))
+                                finish_candidate(move client, reload, progress.view_of(), .Ok(()))
+                            },
+                            .Err(error) => {
+                                barman.host_session.close(move replacement)
+                                finish_candidate(move client, reload, progress.view_of(), .Err(error.clone()))
+                                if error.starts_with("publication outcome unknown") { outcome = .Err(error.clone()); break }
                             },
                         }
                     },
                 }
             },
-            .None => (),
+            .None => { publishing = .None },
         }
-        match disposition {
-            .Quit => { break },
-            .Reload => (),
-            .Continue => (),
-        }
+        if quitting && publishing.is_none() { break }
         match move activation {
             .Some(staged) => {
                 let Activation { replacement, publication, client, progress, deadline, updating, reload } = move staged
@@ -168,24 +205,21 @@ fn run_loop(config_path: str, mut server: barman.daemon_runtime.HostServer, move
                     },
                     .Ok(true) => {
                         activation = .None
-                        if updating { progress.push("Publishing updated plugin state...\n") }
-                        match barman.transaction_recovery.publish(publication) {
-                            .Ok(_) => {
-                                barman.image_workers.stop(move images)
-                                images = barman.image_workers.empty()
-                                barman.host_session.close(move current)
-                                current = replacement
-                                barman.host_session.show(current)
-                                barman.host_session.begin(mut current, std.sys.Clock.now())
-                                barman.daemon_runtime.update_snapshot(mut server, barman.host_session.snapshot(current))
-                                finish_candidate(move client, reload, progress.view_of(), .Ok(()))
+                        if updating {
+                            let _ = barman.daemon_runtime.management_progress(client, "Publishing updated plugin state...\n")
+                        }
+                        let launch = barman.publication_worker.start(publication)
+                        match move launch {
+                            .Ok(worker) => {
+                                match move publishing {
+                                    .Some(previous) => drain_publication(move previous),
+                                    .None => (),
+                                }
+                                publishing = .Some(Publishing { worker, replacement, client, progress, reload })
                             },
                             .Err(error) => {
                                 barman.host_session.close(move replacement)
                                 finish_candidate(move client, reload, progress.view_of(), .Err(error.clone()))
-                                // On uncertain durable state, shut down instead of
-                                // serving the old generation after journal recovery.
-                                if error.starts_with("publication outcome unknown") { outcome = .Err(error.clone()); break }
                             },
                         }
                     },
@@ -218,11 +252,25 @@ fn run_loop(config_path: str, mut server: barman.daemon_runtime.HostServer, move
             .None => { pending = .None },
         }
     }
+    match move publishing { .Some(work) => drain_publication(move work), .None => () }
+    for client in move stops { barman.daemon_runtime.finish_stop(move client, .Ok(())) }
     match move pending { .Some(work) => cancel_worker(move work), .None => () }
     match move activation { .Some(staged) => cancel_activation(move staged), .None => () }
     barman.image_workers.stop(move images)
     barman.host_session.close(move current)
     outcome
+}
+
+/// If an unrelated event-loop failure requires exit, finish any authorized
+/// transaction before relinquishing the host slot. Do not activate on exit.
+fn drain_publication(move work: Publishing) needs { std.sys.Process, std.os.Libc, barman.daemon_runtime.RuntimeSys, std.sys.Clock, barman.appkit_bar.ObjC, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let Publishing { worker, replacement, client, progress, reload } = move work
+    let result: Result<(), str> = match barman.publication_worker.wait(move worker) {
+        .Ok(_) => .Err("configuration published, but the host stopped before activating it"),
+        .Err(error) => Result<(), str>.Err(error.clone()),
+    }
+    barman.host_session.close(move replacement)
+    finish_candidate(move client, reload, progress.view_of(), result)
 }
 
 fn finish_candidate(move client: std.os.Fd, reload: bool, progress: [str], outcome: Result<(), str>) needs { std.os.Libc, barman.daemon_runtime.RuntimeSys, std.sys.Clock } {
@@ -307,7 +355,10 @@ fn initial_candidate(path: str, mut server: barman.daemon_runtime.HostServer) ->
         }
         let (disposition, client, request) = barman.daemon_runtime.unpack(move step)
         match move client {
-            .Some(client) => finish_candidate(move client, request.is_none(), [], .Err("Barman host is still starting")),
+            .Some(client) => {
+                if disposition is .Quit { barman.daemon_runtime.finish_stop(move client, .Ok(())) }
+                else { finish_candidate(move client, request.is_none(), [], .Err("Barman host is still starting")) }
+            },
             .None => (),
         }
         if disposition is .Quit { barman.worker_cancel(move worker); return .Ok(.None) }

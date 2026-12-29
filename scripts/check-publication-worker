@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Exercise the durable worker protocol without opening AppKit."""
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+        sys.exit(f"usage: {sys.argv[0]} BARMAN")
+    binary = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory(prefix="barman-publication-") as temp:
+        config = Path(temp) / "config.toml"
+        old = 'packages = []\n'
+        # Cross the pipe buffer boundary; the commit must wait for the full body.
+        new = '# ' + 'x' * 262144 + '\n' + old
+        config.write_text(old)
+        payload = json.dumps(dict(path=str(config), user_before=old, defaults_before=None,
+                                  lock_before=None, user_after=new, lock_after=None)).encode()
+        frame = struct.pack('!I', len(payload)) + payload
+        command = [binary, '__barman_publish_candidate']
+
+        def request(data):
+            child = subprocess.run(command, input=data, capture_output=True, check=True, timeout=10)
+            return json.loads(child.stdout)['error']
+
+        assert request(frame[:-1]) == 'incomplete publication request'
+        assert config.read_text() == old
+        assert request(frame + b'\x00') == 'incomplete publication request'
+        assert config.read_text() == old
+        assert request(frame) is None
+        assert config.read_text() == new
+        assert request(frame) == 'package state changed while preparing candidate'
+        assert config.read_text() == new
+    print('ok: durable publication accepts complete frames, rejects truncated requests, and detects stale snapshots')
+
+
+if __name__ == '__main__':
+    main()

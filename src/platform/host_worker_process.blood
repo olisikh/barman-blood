@@ -77,6 +77,18 @@ pub fn worker_try_wait(mut worker: HostWorkerProcess) -> Result<Option<std.sys.E
     .Ok(status)
 }
 
+pub enum WorkerExit { Pending, Exited, Gone }
+
+/// Publication must establish that the worker is no longer a live child
+/// before releasing the host slot. A transient wait error is not an exit.
+pub fn worker_exit_state(mut worker: HostWorkerProcess) -> WorkerExit {
+    let status = worker.child.try_wait() catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECHILD => return .Gone,
+        _ => return .Pending,
+    }
+    if status.is_some() { .Exited } else { .Pending }
+}
+
 /// Permit a short, bounded shutdown after closing a duplex helper's input.
 pub fn worker_retire(move worker: HostWorkerProcess, grace_ns: u64) needs { std.sys.Process } {
     let HostWorkerProcess { child, received: _, limit: _ } = move worker

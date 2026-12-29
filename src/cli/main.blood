@@ -19,6 +19,9 @@ pub fn main() -> u8 {
                 provide { barman.appkit_bar.ObjC } { return barman.appkit_bar.image_worker_run(payload.view_of()) }
             }
         }
+        if args.len() == 1 && args[0] == barman.publication_worker.VERB {
+            provide { std.os.Libc, barman.flock_service.Flock } { return barman.publication_worker.run() }
+        }
         if args.len() > 0 && (args[0] == barman.package_worker.VERB || args[0] == barman.package_worker.RELOAD_VERB || args[0] == barman.package_worker.STARTUP_VERB) {
             let payload = args.slice(1, args.len())
             provide { std.os.Libc, barman.flock_service.Flock, std.sys.SystemProcess, std.Unsafe } {

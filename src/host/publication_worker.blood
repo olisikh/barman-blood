@@ -1,0 +1,144 @@
+namespace barman.publication_worker
+
+pub const VERB: str = "__barman_publish_candidate"
+const REPLY_LIMIT: u64 = 8192
+const WRITE_CHUNK: u64 = 65536
+const UPLOAD_TIMEOUT_NS: u64 = 10_000_000_000
+
+@derive(std.Json)
+struct Reply { error: Option<str> }
+
+pub struct Work {
+    priv child: barman.HostWorkerProcess
+    priv input: std.bytes.Bytes
+    priv sent: u64
+    priv output: std.bytes.Bytes
+    priv upload_deadline: u64
+    priv bad_output: bool
+}
+
+/// The host hands off only an authorized publication, never the active or
+/// replacement session. Closing the pipe after the complete body authorizes
+/// the write; the worker rejects truncated input without touching the disk.
+pub fn start(candidate: barman.transaction_recovery.Publication) -> Result<Work, str> needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    let payload = barman.package_worker.encode_publication(candidate)
+    if payload.len > barman.package_worker.MAX_OUTPUT { return .Err("publication request exceeded size limit") }
+    let input = std.bytes.Bytes.with_capacity(payload.len + 4)
+    input.push_u32_be(payload.len.to_u32())
+    input.push_bytes(std.bytes.of_str(payload).view_of())
+    let executable = std.os.self_path() catch { _ => return .Err("cannot resolve publication worker executable") }
+    let .Ok(child) = barman.worker_duplex_start(executable, [VERB], REPLY_LIMIT) else { return .Err("cannot start publication worker") }
+    .Ok(Work { child, input, sent: 0, output: std.bytes.Bytes.new(), upload_deadline: std.sys.Clock.now() + UPLOAD_TIMEOUT_NS, bad_output: false })
+}
+
+/// Do not kill an authorized publication. Loss of its result is uncertain
+/// durable state and the caller must stop serving the old generation.
+pub fn poll(move work: Work) -> (Option<Work>, Option<Result<(), str>>) needs { std.sys.Process, std.sys.Clock } {
+    let Work { child, input, sent, output, upload_deadline, bad_output } = move work
+    // Drain several chunks per UI tick, with a CPU budget and no blocking.
+    for _ in 0..8 {
+        if sent == input.len() { break }
+        if std.sys.Clock.now() >= upload_deadline {
+            barman.worker_cancel(move child)
+            return (.None, .Some(.Err("publication upload exceeded its deadline")))
+        }
+        let end = std.num.min(input.len(), sent + WRITE_CHUNK)
+        match barman.worker_write(mut child, input.view_of()[sent..end]) {
+            .Ok(0) => break,
+            .Ok(count) => { sent += count; if sent == input.len() { barman.worker_close_input(mut child) } },
+            .Err(_) => {
+                // The incomplete frame cannot authorize a disk write.
+                barman.worker_cancel(move child)
+                return (.None, .Some(.Err("publication request was not delivered")))
+            },
+        }
+    }
+    let read = if bad_output { Result<barman.WorkerRead, str>.Ok(.Eof) } else { barman.worker_poll(mut child, mut output) }
+    if read.is_err() { bad_output = true }
+    if bad_output || read is .Ok(.Eof) {
+        match barman.worker_exit_state(mut child) {
+            .Pending => (),
+            .Gone => {
+                let _ = barman.worker_finish(move child)
+                return (.None, .Some(unknown()))
+            },
+            .Exited => {
+                let status = barman.worker_finish(move child)
+                if !bad_output && (status is .Ok(.Code { code }) && code == 0) { return (.None, .Some(decode_reply(output))) }
+                return (.None, .Some(unknown()))
+            },
+        }
+    }
+    (.Some(Work { child, input, sent, output, upload_deadline, bad_output }), .None)
+}
+
+fn unknown() -> Result<(), str> { .Err("publication outcome unknown; publication worker did not report a valid result") }
+
+fn decode_reply(data: std.bytes.Bytes) -> Result<(), str> {
+    let text = data.to_str() catch { _ => return unknown() }
+    let doc = std.json.Doc.parse(text) catch { _ => return unknown() }
+    let root = doc.root()
+    if !root.is_object() { return unknown() }
+    let fields = root.fields()
+    let .Some(field) = fields.next(root) else { return unknown() }
+    if field.key_str() != "error" || fields.next(root).is_some() { return unknown() }
+    let reply = std.json.decode<Reply>(text) catch { _ => return unknown() }
+    if reply.error is .Some(message) { return .Err(message.clone()) }
+    .Ok(())
+}
+
+pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
+    let outcome = read_candidate()
+    let error: Option<str> = match outcome {
+        .Ok(candidate) => match barman.transaction_recovery.publish(candidate) { .Ok(_) => .None, .Err(message) => .Some(message.clone()) },
+        .Err(message) => .Some(message.clone()),
+    }
+    let response = std.json.encode(Reply { error })
+    std.sys.Stdio.write_out(response) catch { _ => return 1 }
+    0
+}
+
+fn read_candidate() -> Result<barman.transaction_recovery.Publication, str> needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let count = std.sys.Stdio.read_in(mut chunk) catch { _ => return .Err("publication request read failed") }
+        if count == 0 { break }
+        if bytes.len() + count > barman.package_worker.MAX_OUTPUT + 4 { return .Err("publication request exceeded size limit") }
+        bytes.push_bytes(chunk.view_of())
+    }
+    if bytes.len() < 4 { return .Err("incomplete publication request") }
+    let data = bytes.view_of()
+    let count = (data[0].to_u64() << 24) | (data[1].to_u64() << 16) | (data[2].to_u64() << 8) | data[3].to_u64()
+    if count != bytes.len() - 4 { return .Err("incomplete publication request") }
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(data[4..])
+    let text = payload.to_str() catch { _ => return .Err("invalid publication request encoding") }
+    barman.package_worker.decode_publication(text)
+}
+
+pub fn wait(move work: Work) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let pending = Option<Work>.Some(work)
+    let result: Result<(), str> = unknown()
+    loop {
+        match move pending {
+            .Some(worker) => {
+                let (next, reply) = poll(move worker)
+                pending = next
+                if reply is .Some(outcome) { result = outcome }
+                if pending.is_some() { std.time.sleep(std.time.Duration { ns: 5_000_000 }) }
+            },
+            .None => return result,
+        }
+    }
+}
+
+
+test "publication must report an explicit terminal outcome" {
+    for invalid in ["{}", "{\"error\":null,\"error\":null}", "{\"error\":false}", ""] {
+        let .Err(error) = decode_reply(std.bytes.Bytes.from_vec(std.bytes.of_str(invalid))) else { assert false; return }
+        assert error.starts_with("publication outcome unknown")
+    }
+    assert decode_reply(std.bytes.Bytes.from_vec(std.bytes.of_str("{\"error\":null}"))).is_ok()
+    assert decode_reply(std.bytes.Bytes.from_vec(std.bytes.of_str("{\"error\":\"snapshot changed\"}"))) == .Err("snapshot changed")
+}
