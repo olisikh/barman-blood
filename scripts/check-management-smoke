@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Exercise stopped and live package publication on an isolated macOS host.
 set -euo pipefail
-if [[ $# != 1 || ! -x $1 || $(uname -s) != Darwin ]]; then
-  echo "usage (in a macOS GUI session): $0 PATH_TO_BARMAN" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! -x $1 || ! -x ${2:-$1} || $(uname -s) != Darwin ]]; then
+  echo "usage (in a macOS GUI session): $0 CLIENT_BARMAN [HOST_BARMAN]" >&2
   exit 2
 fi
 binary=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+host=$(cd "$(dirname "${2:-$1}")" && pwd -P)/$(basename "${2:-$1}")
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 work=$(mktemp -d /tmp/barman-management.XXXXXX)
 pid=
@@ -38,7 +39,7 @@ other="$work/other.toml"
 
 "$binary" plugin install ./clock --widget time=left --config "$config" | grep -q 'Barman is not running'
 "$binary" config check --config "$config" >/dev/null
-"$binary" server run --config "$config" >"$work/host.log" 2>&1 &
+"$host" server run --config "$config" >"$work/host.log" 2>&1 &
 pid=$!
 for ((i = 0; i < 80; i++)); do
   if [[ -S $socket ]] && "$binary" server plugins 2>/dev/null | grep -q '"running"'; then break; fi

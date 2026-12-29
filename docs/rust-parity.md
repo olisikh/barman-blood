@@ -6,7 +6,7 @@ Behavior reference for this work: [Rust Barman `3891859`](https://github.com/oli
 | --- | --- | --- |
 | Nested node backgrounds | Retain resolved node backgrounds and borders for bar and popup trees, and refresh them without changing hit targets. | Tests for state precedence and clipped placement. |
 | Image resource handling | Bound encoded files at 32 MiB, source dimensions at 4096 pixels, decoded memory at 64 MiB per image, and retained cache cost at 128 MiB per session. Failures are nonfatal and reported. | Decoder and eviction tests; [native image smoke](../scripts/check-image-smoke) exercises file changes and rejection while widgets keep running. |
-| Host-owned management | Route install, remove, update, update-all, select, and layout move through typed IPC. Stage and validate before publication; keep the listener across live replacements. Use the same publication path under the host slot when stopped. | [Management smoke](../scripts/check-management-smoke) checks valid edits, wrong-path and broken Git rejection, disk state, and listener continuity. The same test passes on both the pinned Rust binary and Blood. |
+| Host-owned management | Route install, remove, update, update-all, select, and layout move through typed IPC. Stage and validate before publication; keep the listener across live replacements. Use the same publication path under the host slot when stopped. | [Management smoke](../scripts/check-management-smoke) checks valid edits, wrong-path and broken Git rejection, disk state, and listener continuity. It passes with either implementation as client or host. Pass a second binary to test a mixed pair. |
 
 ## Remaining differences
 
