@@ -610,26 +610,6 @@ pub fn open_popup(frame: Rect, background: str) -> u64 needs { ObjC, std.Unsafe 
     window
 }
 
-/// Drain pending AppKit events without blocking. Call only on the main thread.
-pub fn pump_events() needs { ObjC, std.Unsafe } {
-    if ObjC.main_thread() == 0 { return }
-    let app_class = ObjC.get_class(c"NSApplication")
-    if app_class == 0 { return }
-    let app = ObjC.send_id(app_class, ObjC.selector(c"sharedApplication"))
-    if app == 0 { return }
-    let date_class = ObjC.get_class(c"NSDate")
-    let date = ObjC.send_id(date_class, ObjC.selector(c"distantPast"))
-    let mode_symbol = ObjC.lookup_symbol(std.u64.MAX - 1, c"NSDefaultRunLoopMode")
-    let mode = if mode_symbol != 0 { std.ffi.Ptr<u64>.from_raw(mode_symbol).read() } else { 0u64 }
-    let selector = ObjC.selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:")
-    let send_selector = ObjC.selector(c"sendEvent:")
-    for _ in 0..32 {
-        let event = ObjC.send_next_event(app, selector, std.u64.MAX, date, mode, 1)
-        if event == 0 { break }
-        ObjC.send_void_id(app, send_selector, event)
-    }
-}
-
 pub fn window_frame(window: u64) -> Rect needs { ObjC, std.Unsafe } {
     send_rect_abi(window, ObjC.selector(c"frame"))
 }

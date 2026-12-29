@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Run a real AppKit host with isolated configuration, cache and IPC.
+set -euo pipefail
+if [[ $# != 1 || ! -x $1 || $(uname -s) != Darwin ]]; then
+  echo "usage (in a macOS GUI session): $0 PATH_TO_BARMAN" >&2
+  exit 2
+fi
+binary=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+# Keep the Unix socket path below the macOS length limit even when TMPDIR is long.
+work=$(mktemp -d /tmp/barman-smoke.XXXXXX)
+pid=
+cleanup() {
+  local status=$?
+  if [[ -n $pid ]]; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [[ $status != 0 && -f $work/host.log ]]; then
+    cat "$work/host.log" >&2
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+export HOME="$work/home" XDG_CACHE_HOME="$work/cache" BARMAN_SMOKE_DIR="$work"
+mkdir -p "$HOME" "$XDG_CACHE_HOME"
+socket="$HOME/.config/barman/run/barman.sock"
+cp -R "$repo/examples/clock" "$work/clock"
+mv "$work/clock/init.lua" "$work/clock/clock.lua"
+cat > "$work/clock/init.lua" <<'LUA'
+local dir = assert(os.getenv("BARMAN_SMOKE_DIR"))
+local plugin = dofile(dir .. "/clock/clock.lua")
+local run = plugin.on_event
+function plugin.on_event(event)
+    if event.type == "tick" then
+        local fail = io.open(dir .. "/fail")
+        if fail then
+            fail:close()
+            error("smoke tick failure")
+        end
+        local tick = assert(io.open(dir .. "/tick", "w"))
+        tick:write("tick")
+        tick:close()
+    end
+    return run(event)
+end
+return plugin
+LUA
+cat > "$work/config.toml" <<'TOML'
+packages = ["./clock"]
+
+[layout]
+left = ["clock.time"]
+
+[plugins.clock]
+format = "%H:%M"
+TOML
+
+wait_for() {
+  local description=$1
+  shift
+  for ((i = 0; i < 80; i++)); do
+    if "$@"; then return; fi
+    sleep 0.1
+  done
+  echo "timed out: $description" >&2
+  return 1
+}
+
+has_state() {
+  [[ -S $socket ]] && "$binary" server plugins 2>/dev/null | grep -q "\"$1\""
+}
+
+"$binary" config check --config "$work/config.toml" >/dev/null
+"$binary" server run --config "$work/config.toml" >"$work/host.log" 2>&1 &
+pid=$!
+wait_for 'clock plugin starts' has_state running
+wait_for 'clock plugin receives tick' test -s "$work/tick"
+touch "$work/fail"
+wait_for 'failed plugin appears in the live IPC snapshot' has_state failed
+grep -q 'smoke tick failure' "$work/host.log"
+
+rm "$work/fail" "$work/tick"
+"$binary" server reload >/dev/null
+wait_for 'reload starts a fresh clock runtime' has_state running
+wait_for 'reloaded runtime receives tick' test -s "$work/tick"
+
+kill -TERM "$pid"
+wait_for 'host releases the socket after SIGTERM' test ! -e "$socket"
+if wait "$pid"; then
+  pid=
+else
+  pid=
+  echo 'host exited unsuccessfully' >&2
+  exit 1
+fi
+echo 'ok: AppKit host, Lua ticks, failure snapshot, reload, and signal cleanup'

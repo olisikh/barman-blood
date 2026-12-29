@@ -1,34 +1,5 @@
 namespace barman_blood
 
-pub fn default_config_path() -> Result<str, str> needs { std.sys.Env } {
-    let .Some(home) = std.sys.Env.var("HOME") else {
-        return .Err("HOME is not set; pass --config PATH")
-    }
-    .Ok(std.path.join(home, ".config/barman/config.toml"))
-}
-
-pub fn config_argument(args: [str]) -> Result<str, str> needs { std.sys.Env } {
-    let path: Option<str> = .None
-    let index: u64 = 0
-    while index < args.len() {
-        let arg = args[index]
-        if arg == "--config" || arg == "-c" {
-            index += 1
-            if index >= args.len() {
-                return .Err("--config requires a path")
-            }
-            path = .Some(args[index].clone())
-        } else {
-            return .Err("unknown argument `$arg`")
-        }
-        index += 1
-    }
-    match path {
-        .Some(value) => .Ok(value),
-        .None => default_config_path(),
-    }
-}
-
 // Resolve the CLI's explicit configuration path without reading its contents.
 pub fn config_path(args: [str]) -> CommandResult needs { std.sys.Env, std.sys.Fs } {
     let raw = match config_argument(args) {

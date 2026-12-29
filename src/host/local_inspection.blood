@@ -66,15 +66,15 @@ fn parse_specs(value: toml.Value) -> Result<Vec<barman_blood.package_spec.Packag
     .Ok(specs)
 }
 
-fn plugin_settings(value: toml.Value, id: str) -> Option<toml.Value> {
+/// Read one plugin settings table from the layered configuration.
+pub fn plugin_settings(value: toml.Value, id: str) -> Option<toml.Value> {
     let .Some(plugins) = value.get("plugins") else { return .None }
     if plugins is .Table(_) {} else { return .None }
     plugins.get(id)
 }
 
-/// Load local packages and validate layout membership. Git sources,
-/// plugin init execution, user item overrides and detailed package error text
-/// remain explicit gaps.
+/// Inspect effective packages and validate layout membership. Item declarations
+/// are obtained by running plugin init; inspection does not retain Lua states.
 pub fn inspect_config(config_path: str, value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let report = inspect_config_report(config_path, value.clone())?
     match inspection_error(report.clone()) {
@@ -269,4 +269,11 @@ test "loads a local plugin and counts visible layout items" {
             }
         }
     }
+}
+
+test "plugin settings lookup reads nested plugin tables" {
+    let value = toml.parse("[plugins.clock]\nformat='%H'\n") ?? .Bool(false)
+    let settings = plugin_settings(value.clone(), "clock")
+    assert settings is .Some(_)
+    assert plugin_settings(value, "missing") is .None
 }

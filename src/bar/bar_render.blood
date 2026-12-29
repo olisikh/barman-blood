@@ -44,10 +44,6 @@ pub struct StyleContext {
     pub item_configs: Vec<(str, barman_blood.style_model.ItemConfig)>
 }
 
-pub fn empty_style_context() -> StyleContext {
-    StyleContext { theme: barman_blood.style_model.empty_theme(), item_configs: [] }
-}
-
 fn find_user_item_config(context: StyleContext, id: str) -> Option<barman_blood.style_model.ItemConfig> {
     for (key, config) in context.item_configs {
         if key == id { return .Some(config.clone()) }
@@ -788,13 +784,8 @@ fn render_groups_impl(groups: [Vec<str>], items: [(str, barman_blood.content_mod
     panels
 }
 
-fn render_panels_impl(report: barman_blood.local_inspection.Inspection, displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, style_context: StyleContext, mut opened: Vec<u64>) -> Vec<PanelView> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
-    let panels = render_groups_impl(report.groups.view_of(), report.items.view_of(), displays_all, height, padding, background, foreground, interaction, style_context, mut opened)?
-    panels
-}
-
-/// Rebuild retained panels from current screen configuration using the same
-/// item groups and live item store.
+/// Create retained panels for the current screens and items. Releases every
+/// panel opened by this call if any display fails to render.
 pub fn render_panels_for_groups(groups: [Vec<str>], items: [(str, barman_blood.content_model.Item)], displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, style_context: StyleContext) -> Result<Vec<PanelView>, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let opened: Vec<u64> = []
     let result = try { render_groups_impl(groups, items, displays_all, height, padding, background, foreground, interaction, style_context, mut opened)? }
@@ -807,38 +798,8 @@ pub fn render_panels_for_groups(groups: [Vec<str>], items: [(str, barman_blood.c
     }
 }
 
-/// Create retained panels for every selected display, including item geometry
-/// and content node hit maps for interaction.
-pub fn render_panels(report: barman_blood.local_inspection.Inspection, displays_all: bool, height: f64, padding: f64, background: str, foreground: str) -> Result<Vec<PanelView>, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    render_panels_with_interaction(report, displays_all, height, padding, background, foreground, no_interaction())
-}
-
-pub fn render_panels_with_interaction(report: barman_blood.local_inspection.Inspection, displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec) -> Result<Vec<PanelView>, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    render_panels_with_context(report, displays_all, height, padding, background, foreground, interaction, empty_style_context())
-}
-
-pub fn render_panels_with_context(report: barman_blood.local_inspection.Inspection, displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, style_context: StyleContext) -> Result<Vec<PanelView>, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    let opened: Vec<u64> = []
-    let result = try { render_panels_impl(report, displays_all, height, padding, background, foreground, interaction, style_context, mut opened)? }
-    match result {
-        .Ok(panels) => .Ok(panels),
-        .Err(error) => {
-            for window in opened { barman_blood.appkit_bar.close(window) catch { _ => () } }
-            .Err(error)
-        },
-    }
-}
-
 /// Selectively refresh one retained panel. Only `changed` item ids rebuild
 /// leaf views; every item is repositioned from current geometry.
-pub fn refresh_panel(panel: PanelView, items: [(str, barman_blood.content_model.Item)], changed: [str], foreground: str) -> Result<PanelView, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    refresh_panel_with_interaction(panel, items, changed, foreground, no_interaction())
-}
-
-pub fn refresh_panel_with_interaction(panel: PanelView, items: [(str, barman_blood.content_model.Item)], changed: [str], foreground: str, interaction: InteractionSpec) -> Result<PanelView, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    refresh_panel_with_context(panel, items, changed, foreground, interaction, empty_style_context())
-}
-
 pub fn refresh_panel_with_context(panel: PanelView, items: [(str, barman_blood.content_model.Item)], changed: [str], foreground: str, interaction: InteractionSpec, style_context: StyleContext) -> Result<PanelView, barman_blood.appkit_bar.AppKitError> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let result = try { fill_panel(panel.window, panel.frame, panel.visible, panel.screen_frame, panel.screen_name.clone(), panel.screen_number, panel.height, panel.padding, foreground, panel.groups.view_of(), items, panel.items.view_of(), changed, interaction, style_context)? }
     result
@@ -1110,36 +1071,6 @@ pub fn close_menu_panel(menu: MenuPanelView) needs { barman_blood.appkit_bar.Obj
         if entry.leaf != 0 { barman_blood.appkit_bar.remove_view(entry.leaf) }
     }
     barman_blood.appkit_bar.close(menu.window) catch { _ => () }
-}
-
-/// Create one panel on the active/main screen.
-pub fn render(report: barman_blood.local_inspection.Inspection, height: f64, padding: f64, background: str, foreground: str) -> u64 needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
-    let window = barman_blood.appkit_bar.open_with(height, background, foreground.clone())?
-    let frame = geometry_rect(barman_blood.appkit_bar.window_frame(window))
-    let infos = barman_blood.appkit_bar.screen_infos(false)
-    let screen_frame = if infos.len() > 0 { geometry_rect(infos[0].frame) } else { frame }
-    let screen_name = if infos.len() > 0 { infos[0].name.clone() } else { "".clone() }
-    let screen_number = if infos.len() > 0 { infos[0].number } else { 0 }
-    let result = try { fill_panel(window, frame, frame, screen_frame, screen_name, screen_number, height, padding, foreground, report.groups.view_of(), report.items.view_of(), Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), no_interaction(), empty_style_context())? }
-    match result {
-        .Ok(_) => window,
-        .Err(error) => {
-            barman_blood.appkit_bar.close(window) catch { _ => () }
-            fail error
-        },
-    }
-}
-
-/// Create panels for every selected screen and place the layout on each.
-pub fn render_screens(report: barman_blood.local_inspection.Inspection, displays_all: bool, height: f64, padding: f64, background: str, foreground: str) -> Vec<u64> needs { barman_blood.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman_blood.appkit_bar.AppKitError } {
-    let windows: Vec<u64> = []
-    match render_panels(report, displays_all, height, padding, background, foreground) {
-        .Ok(panels) => {
-            for panel in panels { windows.push(panel.window) }
-            windows
-        },
-        .Err(error) => fail error,
-    }
 }
 
 test "flattens nested text and skips images" {

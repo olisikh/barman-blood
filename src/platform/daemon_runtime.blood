@@ -2,7 +2,6 @@ namespace barman_blood.daemon_runtime
 
 const POLLIN: i16 = 1
 const MAX_FRAME: u64 = 4096
-const POLL_INTERVAL_MS: i32 = 250
 
 extern service RuntimeSys {
     fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
@@ -19,102 +18,6 @@ pub struct Snapshot {
 }
 
 @derive(Copy)
-pub enum ServeResult {
-    Idle,
-    Served,
-    Quit,
-    Reload,
-}
-
-/// Acquire the process slot and serve one serial connection at a time until quit.
-/// The snapshot is immutable for this isolated runtime; the owning application
-/// must rebuild/restart it to publish live state. Reload is acknowledged only.
-pub fn serve_at(socket_path: str, snapshot: Snapshot) -> Result<(), str> needs { std.os.Libc, RuntimeSys } {
-    let dir = std.path.parent(socket_path) catch { NotFound { .. } => return .Err("socket path has no parent") }
-    let slot = barman_blood.try_acquire_at(dir) catch { e => return .Err("cannot acquire host slot: ${e}") }
-    let .Some(slot) = slot else { return .Err("Barman host is already running") }
-    defer {
-        let _ = barman_blood.release(move slot) catch {
-            e => { let _ = e },
-        }
-    }
-    prepare_socket(socket_path)?
-    let listener = std.os.unix_listen(socket_path, 16) catch { e => return .Err("cannot listen on host socket: ${e}") }
-    defer {
-        std.os.close_quiet(move listener)
-        std.os.unlink_quiet(socket_path)
-    }
-    // macOS returns EINVAL for fchmod on a socket descriptor. The enclosing
-    // runtime directory is owner-only (0700), so the socket remains private.
-    std.os.fchmod(std.os.Fd.borrow(listener).raw_fd(), 0o600) catch {
-        e => if e.code != 22 { return .Err("cannot secure host socket: ${e}") },
-    }
-    loop {
-        let batch = std.os.poll_batch_fd(std.os.Fd.borrow(listener), POLLIN)
-        let ready = RuntimeSys.poll(mut batch, std.ffi.CNfds.from_u64(1), POLL_INTERVAL_MS) catch {
-            std.os.Errno { code } if code == 4 => continue
-            e => return .Err("host socket poll failed: ${e}")
-        }
-        if ready == 0 { continue }
-        let client = std.os.unix_accept(listener) catch {
-            std.os.Errno { code } if code == 4 => continue
-            e => return .Err("host socket accept failed: ${e}")
-        }
-        let result = serve_client(std.os.Fd.borrow(client).raw_fd(), snapshot)
-        std.os.close_quiet(move client)
-        match result {
-            .Ok(.Quit) => return .Ok(()),
-            .Ok(_) => (),
-            .Err(_) => (),
-        }
-    }
-}
-
-/// Serve while draining AppKit events on the main thread between polls.
-pub fn serve_at_with_appkit(socket_path: str, snapshot: Snapshot) -> Result<bool, str> needs { std.os.Libc, RuntimeSys, barman_blood.appkit_bar.ObjC, std.sys.Signals, std.Unsafe } {
-    let dir = std.path.parent(socket_path) catch { NotFound { .. } => return .Err("socket path has no parent") }
-    let slot = barman_blood.try_acquire_at(dir) catch { e => return .Err("cannot acquire host slot: ${e}") }
-    let .Some(slot) = slot else { return .Err("Barman host is already running") }
-    defer {
-        let _ = barman_blood.release(move slot) catch { e => { let _ = e } }
-    }
-    prepare_socket(socket_path)?
-    let listener = std.os.unix_listen(socket_path, 16) catch { e => return .Err("cannot listen on host socket: ${e}") }
-    defer {
-        std.os.close_quiet(move listener)
-        std.os.unlink_quiet(socket_path)
-    }
-    std.os.fchmod(std.os.Fd.borrow(listener).raw_fd(), 0o600) catch {
-        e => if e.code != 22 { return .Err("cannot secure host socket: ${e}") },
-    }
-    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { _ => return .Err("cannot watch host shutdown signals") }
-    defer std.sys.SignalWatcher.close(move watcher) catch { _ => () }
-    loop {
-        let signal = std.sys.Signals.try_recv(watcher) catch { _ => return .Err("sample host signals failed") }
-        if signal is .Some(_) { return .Ok(false) }
-        barman_blood.appkit_bar.pump_events()
-        let batch = std.os.poll_batch_fd(std.os.Fd.borrow(listener), POLLIN)
-        let ready = RuntimeSys.poll(mut batch, std.ffi.CNfds.from_u64(1), 50) catch {
-            std.os.Errno { code } if code == 4 => continue
-            e => return .Err("host socket poll failed: ${e}")
-        }
-        if ready == 0 { continue }
-        let client = std.os.unix_accept(listener) catch {
-            std.os.Errno { code } if code == 4 => continue
-            e => return .Err("host socket accept failed: ${e}")
-        }
-        let result = serve_client_mode(std.os.Fd.borrow(client).raw_fd(), snapshot, true)
-        std.os.close_quiet(move client)
-        match result {
-            .Ok(.Quit) => return .Ok(false),
-            .Ok(.Reload) => return .Ok(true),
-            .Ok(_) => (),
-            .Err(_) => (),
-        }
-    }
-}
-
-@derive(Copy)
 pub enum ServeStep {
     Idle,
     Served,
@@ -122,7 +25,8 @@ pub enum ServeStep {
     Quit,
 }
 
-/// Linear-owned listening host used by an interactive main loop.
+/// Owns the listener, process slot, signal watcher, and published snapshot.
+/// The caller controls when to poll; the runtime has no UI dependencies.
 pub linear struct HostServer {
     listener: std.os.Fd
     slot: barman_blood.HostSlot
@@ -181,12 +85,10 @@ pub fn poll_host(mut server: HostServer, timeout_ms: i32) -> Result<ServeStep, s
         std.os.Errno { code } if code == 4 => return .Ok(.Idle)
         e => return .Err("host socket accept failed: ${e}")
     }
-    let result = serve_client_mode(std.os.Fd.borrow(client).raw_fd(), server.snapshot.clone(), true)
+    let result = serve_client(std.os.Fd.borrow(client).raw_fd(), server.snapshot.clone())
     std.os.close_quiet(move client)
     match result {
-        .Ok(.Quit) => .Ok(.Quit),
-        .Ok(.Reload) => .Ok(.Reload),
-        .Ok(_) => .Ok(.Served),
+        .Ok(step) => .Ok(step),
         .Err(_) => .Ok(.Idle),
     }
 }
@@ -206,11 +108,7 @@ pub fn update_snapshot(mut server: HostServer, move snapshot: Snapshot) {
 
 /// Process exactly one request from an already accepted stream. It never waits
 /// for another client; malformed requests receive a protocol error response.
-pub fn serve_client(fd: i32, snapshot: Snapshot) -> Result<ServeResult, str> needs { std.os.Libc, RuntimeSys } {
-    serve_client_mode(fd, snapshot, false)
-}
-
-pub fn serve_client_mode(fd: i32, snapshot: Snapshot, break_on_reload: bool) -> Result<ServeResult, str> needs { std.os.Libc, RuntimeSys } {
+fn serve_client(fd: i32, snapshot: Snapshot) -> Result<ServeStep, str> needs { std.os.Libc, RuntimeSys } {
     let request = read_request(fd)?
     let decoded = barman_blood.decode_request_frame(request.view_of())
     let .Some(message) = decoded.error else {
@@ -223,7 +121,7 @@ pub fn serve_client_mode(fd: i32, snapshot: Snapshot, break_on_reload: bool) -> 
             "status" => { write_response(fd, "status", status_response(snapshot))?; .Ok(.Served) },
             "reload" => {
                 write_response(fd, "reload", success_response("reload requested", "null"))?
-                if break_on_reload { .Ok(.Reload) } else { .Ok(.Served) }
+                .Ok(.Reload)
             },
             "plugins" => { write_plugins(fd, snapshot)?; .Ok(.Served) },
             "stop" | "quit" => { write_response(fd, validated.command, success_response("host stopping", "null"))?; .Ok(.Quit) },
@@ -370,7 +268,7 @@ priv fn success_response(message: str, data: str) -> str {
     writer.finish()
 }
 
-fn write_error(fd: i32, message: str, detail: str) -> Result<ServeResult, str> needs { std.os.Libc, RuntimeSys } {
+fn write_error(fd: i32, message: str, detail: str) -> Result<ServeStep, str> needs { std.os.Libc, RuntimeSys } {
     let writer = std.json.Writer.new()
     writer.begin_object()
     writer.field_bool("ok", false)

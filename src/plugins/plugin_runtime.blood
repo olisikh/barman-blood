@@ -145,8 +145,16 @@ fn cache_root() -> Result<str, str> needs { std.sys.Env } {
     .Ok(std.path.join(home, ".cache/barman"))
 }
 
-/// Load and validate a plugin's exported item declarations and callback shape.
-pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+// Inspection and live loading intentionally use the same setup and decoding.
+// Their callback-check ordering and lifetime policies remain at the call sites.
+linear struct Bootstrap {
+    manifest: barman_blood.plugin_manifest.Manifest
+    plugin: barman_blood.LuaPlugin
+    config_literal: str
+    context_literal: str
+}
+
+fn open_plugin(package_dir: str, settings: Option<toml.Value>) -> Result<Bootstrap, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
     let (resolved, manifest) = match barman_blood.plugin_manifest.load(package_dir) {
         .Ok(value) => value,
         .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
@@ -167,31 +175,47 @@ pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Resul
     let plugin = try { barman_blood.lua_load_plugin_at(source, entry.clone())? } catch {
         error => return .Err(lua_load_error(manifest.id.clone(), error)),
     }
+    .Ok(Bootstrap { manifest, plugin, config_literal, context_literal })
+}
+
+fn initialize(mut plugin: barman_blood.LuaPlugin, id: str, config_literal: str, context_literal: str) -> Result<(), str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+    let init_status = match barman_blood.lua_plugin_init(mut plugin, config_literal, context_literal) {
+        .Ok(status) => status,
+        .Err(error) => return .Err(lua_init_error(id.clone(), error)),
+    }
+    if init_status != 0 { return .Err("plugin `${id}` failed to initialize") }
+    .Ok(())
+}
+
+fn read_items(mut plugin: barman_blood.LuaPlugin, id: str) -> Result<Vec<barman_blood.content_model.Item>, str> needs { barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+    let raw_items = try { barman_blood.lua_plugin_read_field(mut plugin, "items")? } catch { _ => return .Err("plugin `${id}` items are invalid") }
+    let raw_items = match raw_items {
+        .Some(value) => value,
+        .None => return .Err("plugin `${id}` did not export items"),
+    }
+    let converted = match barman_blood.to_toml(move raw_items) {
+        .Ok(value) => value,
+        .Err(message) => return .Err("plugin `${id}` has invalid declaration: deserialize error: ${message}"),
+    }
+    let items = match barman_blood.content_model.parse_item_declarations(converted) {
+        .Ok(value) => value,
+        .Err(message) => return .Err("plugin `${id}` has invalid declaration: deserialize error: ${message}"),
+    }
+    if validate_handlers(mut plugin, items.view_of()) is .Err(message) {
+        return .Err("plugin `${id}` has invalid declaration: ${message}")
+    }
+    .Ok(items)
+}
+
+/// Load and validate a plugin's exported item declarations and callback shape.
+pub fn load_declaration(package_dir: str, settings: Option<toml.Value>) -> Result<PluginDeclaration, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
+    let Bootstrap { manifest, plugin, config_literal, context_literal } = move open_plugin(package_dir, settings)?
     defer barman_blood.lua_plugin_close(move plugin)
     check_callback_field(mut plugin, "init")?
     check_callback_field(mut plugin, "on_event")?
     check_callback_field(mut plugin, "shutdown")?
-    let init_status = match barman_blood.lua_plugin_init(mut plugin, config_literal, context_literal) {
-        .Ok(status) => status,
-        .Err(error) => return .Err(lua_init_error(manifest.id.clone(), error)),
-    }
-    if init_status != 0 { return .Err("plugin `${manifest.id}` failed to initialize") }
-    let raw_items = try { barman_blood.lua_plugin_read_field(mut plugin, "items")? } catch { _ => return .Err("plugin `${manifest.id}` items are invalid") }
-    let raw_items = match raw_items {
-        .Some(value) => value,
-        .None => return .Err("plugin `${manifest.id}` did not export items"),
-    }
-    let converted = match barman_blood.to_toml(move raw_items) {
-        .Ok(value) => value,
-        .Err(message) => return .Err("plugin `${manifest.id}` has invalid declaration: deserialize error: ${message}"),
-    }
-    let items = match barman_blood.content_model.parse_item_declarations(converted) {
-        .Ok(value) => value,
-        .Err(message) => return .Err("plugin `${manifest.id}` has invalid declaration: deserialize error: ${message}"),
-    }
-    if validate_handlers(mut plugin, items.view_of()) is .Err(message) {
-        return .Err("plugin `${manifest.id}` has invalid declaration: ${message}")
-    }
+    initialize(mut plugin, manifest.id.clone(), config_literal, context_literal)?
+    let items = read_items(mut plugin, manifest.id.clone())?
     .Ok(PluginDeclaration { id: manifest.id, version: manifest.version, items })
 }
 
@@ -276,33 +300,10 @@ pub linear struct PluginSet {
 
 /// Load and initialize a plugin, keeping its Lua state for event callbacks.
 pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Runtime, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman_blood.Lua54, barman_blood.LuaTrampolines, barman_blood.MonotonicSys, std.Unsafe } {
-    let (resolved, manifest) = match barman_blood.plugin_manifest.load(package_dir) {
-        .Ok(value) => value,
-        .Err(_) => return .Err("cannot load plugin manifest in `${package_dir}`"),
-    }
-    validate_manifest_context(manifest.clone())?
-    let merged = barman_blood.plugin_manifest.merge_settings(manifest.defaults.clone(), settings.clone())
-    let config_literal = lua_literal(merged)?
-    let root = cache_root()?
-    let _ = barman_blood.launchd_install.ensure_owned_directory(root.clone())?
-    let cache_dir = std.path.join(root, manifest.id.clone())
-    let _ = barman_blood.launchd_install.ensure_owned_directory(cache_dir.clone())?
-    let context_literal = "{plugin_id=${lua_quote(manifest.id)}, package_dir=${lua_quote(resolved.clone())}, cache_dir=${lua_quote(cache_dir)}, display_scope_version=2, run=function(command) local p=io.popen(command); if not p then return '', false end; local out=p:read('*a') or ''; local ok=p:close(); return out, ok == true end, monotonic=_G.__barman_monotonic}"
-    let entry = std.path.join(resolved, manifest.entrypoint.clone())
-    let source = std.sys.Fs.read_text(entry.clone()) catch {
-        std.sys.IoError { kind, .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: ${barman_blood.plugin_manifest.describe_io(kind)}"),
-        std.Malformed { .. } => return .Err("plugin `${manifest.id}` has invalid declaration: cannot read ${entry}: stream did not contain valid UTF-8"),
-    }
-    let plugin = try { barman_blood.lua_load_plugin_at(source, entry.clone())? } catch {
-        error => return .Err(lua_load_error(manifest.id.clone(), error)),
-    }
-    let init_status = match barman_blood.lua_plugin_init(mut plugin, config_literal, context_literal) {
-        .Ok(status) => status,
-        .Err(error) => { barman_blood.lua_plugin_close(move plugin); return .Err(lua_init_error(manifest.id.clone(), error)) },
-    }
-    if init_status != 0 {
+    let Bootstrap { manifest, plugin, config_literal, context_literal } = move open_plugin(package_dir, settings)?
+    if initialize(mut plugin, manifest.id.clone(), config_literal, context_literal) is .Err(message) {
         barman_blood.lua_plugin_close(move plugin)
-        return .Err("plugin `${manifest.id}` failed to initialize")
+        return .Err(message.clone())
     }
     if check_callback_field(mut plugin, "on_event") is .Err(e) {
         barman_blood.lua_plugin_close(move plugin)
@@ -312,22 +313,12 @@ pub fn load_runtime(package_dir: str, settings: Option<toml.Value>) -> Result<Ru
         barman_blood.lua_plugin_close(move plugin)
         return .Err(e)
     }
-    let raw_items = try { barman_blood.lua_plugin_read_field(mut plugin, "items")? } catch { _ => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` items are invalid") } }
-    let raw_items = match raw_items {
-        .Some(value) => value,
-        .None => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` did not export items") },
-    }
-    let converted = match barman_blood.to_toml(move raw_items) {
+    let items = match read_items(mut plugin, manifest.id.clone()) {
         .Ok(value) => value,
-        .Err(e) => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` has invalid declaration: deserialize error: ${e}") },
-    }
-    let items = match barman_blood.content_model.parse_item_declarations(converted) {
-        .Ok(value) => value,
-        .Err(e) => { barman_blood.lua_plugin_close(move plugin); return .Err("plugin `${manifest.id}` has invalid declaration: deserialize error: ${e}") },
-    }
-    if validate_handlers(mut plugin, items.view_of()) is .Err(e) {
-        barman_blood.lua_plugin_close(move plugin)
-        return .Err("plugin `${manifest.id}` has invalid declaration: ${e}")
+        .Err(message) => {
+            barman_blood.lua_plugin_close(move plugin)
+            return .Err(message.clone())
+        },
     }
     let animation_interval_ms: Option<u64> = match barman_blood.plugin_manifest.animation_interval_ms(manifest.clone()) {
         .Ok(value) => value,
