@@ -1,0 +1,218 @@
+namespace barman.plugin_worker
+
+/// Private persistent plugin helper protocol. Frames are bounded independently.
+pub const VERB: str = "__barman_plugin_worker"
+pub const FRAME: str = "barman-plugin-v1:"
+pub const MAX_FRAME: u64 = 1024 * 1024
+
+@derive(std.Json)
+pub struct Reply {
+    pub ready: Option<str>,
+    pub animation_interval_ms: Option<u64>,
+    pub updates: Option<str>,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+struct Launch { path: str, settings: Option<str> }
+@derive(std.Json)
+struct Event {
+    kind: str, item: Option<str>, target: Option<str>, button: Option<u32>,
+    modifiers: Vec<str>, action: Option<str>,
+}
+
+/// TOML basic strings also forbid DEL, which JSON does not escape.
+fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte == '"' { out.push_str("\\\"") }
+        else if byte == '\\' { out.push_str("\\\\") }
+        else if byte < 32 || byte == 127 { out.push_str("\\u"); out.push_hex(byte.to_u64(), 4, .Upper) }
+        else { out.push_byte(byte) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+/// Encode TOML recursively as an inline value, including quoted keys.
+fn inline(value: toml.Value) -> Result<str, str> {
+    let out = std.bytes.Bytes.new()
+    write_inline(mut out, value)?
+    .Ok(out.into_str_lossy())
+}
+fn write_inline(mut out: std.bytes.Bytes, value: toml.Value) -> Result<(), str> {
+    match value {
+        .Str { v } => out.push_str(quote(v)),
+        .Int { v } => out.push_str("${v}"),
+        .Float { v } => {
+            if v.is_nan() { out.push_str("nan") }
+            else if v.is_infinite() { out.push_str(if v < 0.0 { "-inf" } else { "inf" }) }
+            else {
+                let text = "${v}"
+                out.push_str(text.clone())
+                if !text.contains(".") && !text.contains("e") && !text.contains("E") { out.push_str(".0") }
+            }
+        },
+        .Bool { v } => out.push_str(if v { "true" } else { "false" }),
+        .DateTime { raw, .. } => out.push_str(raw),
+        .Array { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                write_inline(mut out, items[i].clone())?
+            }
+            out.push_byte(']')
+        },
+        .Table { entries } => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(quote(entries[i].key))
+                out.push_str(" = ")
+                write_inline(mut out, entries[i].value.clone())?
+            }
+            out.push_byte('}')
+        },
+    }
+    .Ok(())
+}
+
+/// Arguments for a direct, shell-free subprocess launch.
+pub fn args(path: str, settings: Option<toml.Value>) -> Result<Vec<str>, str> {
+    let encoded: Option<str> = match settings { .None => .None, .Some(value) => .Some("value = ${inline(value)?}") }
+    let payload = std.json.encode(Launch { path: path.clone(), settings: encoded })
+    if payload.len() > MAX_FRAME { return .Err("plugin worker arguments exceed limit") }
+    .Ok([VERB.clone(), payload])
+}
+
+/// Encode one local-item event as a complete NDJSON request.
+pub fn request(event: barman.plugin_runtime.EventSpec) -> str {
+    "${std.json.encode(Event { kind: event.kind.clone(), item: event.item.clone(), target: event.target.clone(), button: event.button, modifiers: event.modifiers.clone(), action: event.action.clone() })}\n"
+}
+
+fn decode_event(text: str) -> Result<Event, str> {
+    let doc = std.json.Doc.parse(text) catch { _ => return .Err("invalid plugin worker request") }
+    let root = doc.root()
+    if !root.is_object() { return .Err("invalid plugin worker request") }
+    let allowed = ["kind", "item", "target", "button", "modifiers", "action"]
+    let seen: Vec<str> = []
+    let fields = root.fields()
+    loop {
+        let .Some(field) = fields.next(root) else { break }
+        let key = field.key_str()
+        let known = false
+        for candidate in allowed { if candidate == key { known = true } }
+        if !known { return .Err("invalid plugin worker request") }
+        for previous in seen { if previous == key { return .Err("invalid plugin worker request") } }
+        seen.push(key)
+    }
+    if seen.len() != 6 { return .Err("invalid plugin worker request") }
+    let event = std.json.decode<Event>(text) catch { _ => return .Err("invalid plugin worker request") }
+    if event.kind.is_empty() { return .Err("invalid plugin worker event") }
+    .Ok(event)
+}
+
+fn send(reply: Reply) -> Result<(), str> needs { std.sys.Stdio } {
+    let payload = std.json.encode(reply)
+    if payload.len() > MAX_FRAME { return .Err("plugin worker response exceeds limit") }
+    std.sys.Stdio.write_out("\n${FRAME}${payload}\n") catch { _ => return .Err("plugin worker output failed") }
+    .Ok(())
+}
+fn error(message: str) needs { std.sys.Stdio } {
+    let _ = send(Reply { ready: .None, animation_interval_ms: .None, updates: .None, error: .Some(message.clone()) })
+}
+
+/// Run one initialized Lua state until EOF or the first malformed/event failure.
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    if args.len() != 1 || args[0].len() > MAX_FRAME { error("invalid plugin worker arguments"); return 1 }
+    let launch = std.json.decode<Launch>(args[0]) catch { _ => { error("invalid plugin worker arguments"); return 1 } }
+    let settings: Option<toml.Value> = match launch.settings {
+        .None => .None,
+        .Some(text) => {
+            let parsed = toml.parse(text) catch { _ => { error("invalid plugin worker settings"); return 1 } }
+            let .Some(value) = parsed.get("value") else { error("invalid plugin worker settings"); return 1 }
+            .Some(value)
+        },
+    }
+    let runtime = match barman.plugin_runtime.load_runtime(launch.path, settings) {
+        .Ok(value) => value,
+        .Err(message) => { error(message); return 1 },
+    }
+    defer barman.plugin_runtime.runtime_shutdown(move runtime)
+    if send(Reply { ready: .Some(runtime.id.clone()), animation_interval_ms: runtime.animation_interval_ms, updates: .None, error: .None }).is_err() { return 1 }
+    let line = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let count = std.sys.Stdio.read_in(mut chunk) catch { _ => { error("plugin worker input failed"); return 1 } }
+        if count == 0 {
+            if line.len() != 0 { error("incomplete plugin worker request"); return 1 }
+            return 0
+        }
+        for byte in chunk.view_of() {
+            if byte == 10 {
+                let text = line.to_str() catch { _ => { error("invalid plugin worker request encoding"); return 1 } }
+                let event = match decode_event(text) { .Ok(value) => value, .Err(message) => { error(message); return 1 } }
+                let spec = barman.plugin_runtime.EventSpec { kind: event.kind, item: event.item, target: event.target, button: event.button, modifiers: event.modifiers, action: event.action }
+                let result = barman.plugin_runtime.runtime_event_value(mut runtime, spec.kind.clone(), spec.item.clone(), barman.plugin_runtime.event_literal(spec))
+                let value = match result { .Ok(value) => value, .Err(message) => { error(message); return 1 } }
+                let text = match inline(value) { .Ok(value) => "updates = ${value}", .Err(message) => { error(message); return 1 } }
+                if send(Reply { ready: .None, animation_interval_ms: .None, updates: .Some(text), error: .None }).is_err() { error("plugin worker response failed or exceeded limit"); return 1 }
+                line = std.bytes.Bytes.new()
+            } else {
+                if line.len() >= MAX_FRAME { error("plugin worker request exceeds limit"); return 1 }
+                line.push_byte(byte)
+            }
+        }
+    }
+}
+
+test "worker argument TOML round trips nested values" {
+    let settings = toml.parse("name='test'\n[inner]\nvalues=[1, 2]\n")?
+    let .Ok(argv) = args("/tmp/plugin", .Some(settings.clone())) else { assert false; return }
+    assert argv[0] == VERB
+    let launch = std.json.decode<Launch>(argv[1])?
+    let .Some(text) = launch.settings else { assert false; return }
+    let doc = toml.parse(text)?
+    assert doc.get("value") is .Some(.Table { .. })
+}
+
+test "worker retains Lua state and closes on EOF" {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } {
+        provide { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
+            let temp = std.r#test.TempDir.with_prefix("barman-plugin-worker")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            std.sys.write_text("${temp.path()}/plugin.toml", "id='counter'\nversion='1'\napi_version=1\n")?
+            std.sys.write_text("${temp.path()}/init.lua", "local n=0; return {items={{id='x',content={type='text',text='x'}}},on_event=function(e) n=n+1; return {{id='x',content={type='text',text=tostring(n)}}} end, shutdown=function() local f=assert(io.open('${temp.path()}/closed','w')); f:write('closed'); f:close() end}")?
+            let .Ok(argv) = args(temp.path(), .None) else { assert false; return }
+            provide { std.sys.Stdio.Capture } {
+                let event = barman.plugin_runtime.EventSpec { kind: "tick", item: .None, target: .None, button: .None, modifiers: [], action: .None }
+                std.sys.Stdio.Capture.feed_text("${request(event)}${request(event)}")
+                assert run(argv.view_of()[1..]) == 0
+                let output = std.sys.Stdio.Capture.stdout_text()?
+                assert output.contains("counter")
+                assert output.contains("text")
+                assert output.contains("1") && output.contains("2")
+            }
+            assert std.sys.Fs.read_text("${temp.path()}/closed")? == "closed"
+        }
+    }
+}
+
+test "worker request rejects duplicate unknown and missing fields" {
+    let event = barman.plugin_runtime.EventSpec { kind: "tick", item: .None, target: .None, button: .None, modifiers: [], action: .None }
+    assert decode_event(request(event)).is_ok()
+    assert decode_event("{}").is_err()
+    assert decode_event("{\"kind\":\"tick\",\"kind\":\"tick\",\"item\":null,\"target\":null,\"button\":null,\"modifiers\":[],\"action\":null}").is_err()
+    assert decode_event("{\"kind\":\"tick\",\"item\":null,\"target\":null,\"button\":null,\"modifiers\":[],\"action\":null,\"extra\":true}").is_err()
+}
+
+test "inline TOML escapes control characters and preserves floats" {
+    let .Ok(encoded) = inline(toml.Value.Str { v: "a\n\u{7f}\"\\" }) else { assert false; return }
+    let doc = toml.parse("value = ${encoded}")?
+    assert doc.get_str("value") == .Some("a\n\u{7f}\"\\")
+    let .Ok(number) = inline(toml.Value.Float { v: 1.0 }) else { assert false; return }
+    let parsed = toml.parse("value = ${number}")?
+    assert parsed.get("value") is .Some(.Float { .. })
+}

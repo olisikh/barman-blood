@@ -21,6 +21,11 @@ cleanup() {
 trap cleanup EXIT
 export HOME="$work/home" XDG_CACHE_HOME="$work/cache" BARMAN_IMAGE_SMOKE="$work"
 mkdir -p "$HOME" "$XDG_CACHE_HOME" "$work/images"
+# The worker returns a status byte and premultiplied RGBA. Verify a known
+# opaque raster independently of display permissions or screenshot capture.
+"$binary" __barman_decode_raster "$repo/tests/fixtures/image-small.png" 2 2 contain 1000 >"$work/raster"
+printf 'B\377\000\000\377\377\000\000\377\377\000\000\377\377\000\000\377' >"$work/expected-raster"
+cmp "$work/expected-raster" "$work/raster"
 cp "$repo/tests/fixtures/image-small.png" "$work/replace.png"
 dd if=/dev/zero of="$work/large.png" bs=1 count=1 seek=33554432 2>/dev/null
 cat > "$work/images/plugin.toml" <<'TOML'
@@ -73,4 +78,4 @@ wait_for_log '4096-pixel dimension limit'
 kill -TERM "$pid"
 wait "$pid"
 pid=
-echo 'ok: native image decoding, size limits, cache invalidation, and nonfatal diagnostics'
+echo 'ok: native worker raster, size limits, cache invalidation, and nonfatal diagnostics'

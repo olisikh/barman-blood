@@ -400,19 +400,24 @@ fn validate_update(update: barman.content_model.ItemUpdate, items: [barman.conte
     .Ok(())
 }
 
-/// Decode and validate a callback result as typed item updates.
-pub fn runtime_event_updates(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Vec<barman.content_model.ItemUpdate>, str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+/// Decode and validate a callback result, retaining its checked TOML representation.
+pub fn runtime_event_value(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<toml.Value, str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let raw = runtime_event(mut runtime, kind, item, arg_literal)?
-    let .Some(value) = raw else { return .Ok([]) }
+    let .Some(value) = raw else { return .Ok(toml.Value.Array { items: [] }) }
     let converted = barman.to_toml(move value)?
-    let updates = barman.content_model.parse_updates(converted)?
+    let updates = barman.content_model.parse_updates(converted.clone())?
     let seen = std.BTreeMap.new<str, bool>()
     for update in updates.clone() {
         if seen.contains(update.id) { return .Err("invalid or repeated event update item ID `${update.id}`") }
         seen.insert(update.id.clone(), true)
         validate_update(update, runtime.items.view_of())?
     }
-    .Ok(updates)
+    .Ok(converted)
+}
+
+/// Decode and validate a callback result as typed item updates.
+pub fn runtime_event_updates(mut runtime: Runtime, kind: str, item: Option<str>, arg_literal: str) -> Result<Vec<barman.content_model.ItemUpdate>, str> needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    barman.content_model.parse_updates(runtime_event_value(mut runtime, kind, item, arg_literal)?)
 }
 
 pub fn dispatch_event(move set: PluginSet, event: EventSpec) -> (PluginSet, Vec<(str, barman.content_model.ItemUpdate)>, Vec<str>) needs { barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
@@ -512,6 +517,12 @@ pub fn dispatch_animation(move set: PluginSet, now_ms: u64, move schedule: std.B
 pub fn close_plugin_set(move set: PluginSet) needs { barman.Lua54 } {
     let PluginSet { runtimes, failed: _ } = move set
     runtimes.drain_with(|move runtime| { runtime_close(move runtime) })
+}
+
+/// Notify a live plugin before closing it. Inspection deliberately uses close only.
+pub fn runtime_shutdown(move runtime: Runtime) needs { barman.Lua54, barman.LuaTrampolines } {
+    let _ = barman.lua_plugin_call_noargs(mut runtime.plugin, "shutdown")
+    runtime_close(move runtime)
 }
 
 pub fn runtime_close(move runtime: Runtime) needs { barman.Lua54 } {

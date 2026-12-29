@@ -95,14 +95,14 @@ fn plugin_ids_for_repo(report: barman.local_inspection.Inspection, effective: [b
     out
 }
 
-pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, id: Option<str>, original_lock: barman.package_lock.LockFile, deadline: u64, verbose: bool, mut progress: Vec<str>) -> Result<Option<barman.package_lock.LockFile>, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, id: Option<str>, original_lock: barman.package_lock.LockFile, deadline: u64, verbose: bool, mut progress: barman.package_progress.Progress) -> Result<Option<barman.package_lock.LockFile>, str> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let user_text = match snap.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user_text, snap.defaults.clone(), config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
     let specs = parse_specs(layered.value.clone())?
     let effective = barman.package_spec.effective_packages(specs.view_of())
     if id is .Some(id) {
-        progress.push("Preparing plugin update...\n")
+        barman.package_progress.emit(mut progress, "Preparing plugin update...\n")
         let report = barman.local_inspection.inspect_config(config_path.clone(), layered.value)?
         let plugin_index: Option<u64> = .None
         for i in 0..report.plugin_ids.len() {
@@ -111,7 +111,7 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
         let .Some(index) = plugin_index else {
             return .Err("plugin `${id}` is not declared or its manifest cannot be read; run `barman plugin update` to refresh all Git packages")
         }
-        progress.push("Updating plugin `${id}`...\n")
+        barman.package_progress.emit(mut progress, "Updating plugin `${id}`...\n")
         if index >= effective.len() { return .Err("plugin `${id}` is not declared") }
         let source = effective[index].source.clone()
         let parsed = match barman.package_sources.source(source.clone()) {
@@ -124,24 +124,24 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
                 let old = old_lock_rev(original_lock.clone(), match barman.package_sources.source(source.clone()) { .Ok(.Git { repo_key, .. }) => repo_key, _ => "" })
                 let updated = barman.git_packages.prepare_update(config_path.clone(), source, original_lock, verbose, mut progress)?
                 if updated.cloned {
-                    progress.push("Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+                    barman.package_progress.emit(mut progress, "Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
                 } else {
-                    progress.push("Using cached checkout for ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+                    barman.package_progress.emit(mut progress, "Using cached checkout for ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
                 }
                 match old {
                     .Some(prev) => if prev == updated.revision {
-                        progress.push("  `${id}` is up to date (${short_rev(prev)})\n")
+                        barman.package_progress.emit(mut progress, "  `${id}` is up to date (${short_rev(prev)})\n")
                     } else {
-                        progress.push("  `${id}` updated ${short_rev(prev)} -> ${short_rev(updated.revision.clone())}\n")
+                        barman.package_progress.emit(mut progress, "  `${id}` updated ${short_rev(prev)} -> ${short_rev(updated.revision.clone())}\n")
                     },
-                    .None => progress.push("  `${id}` pinned at ${short_rev(updated.revision.clone())}\n"),
+                    .None => barman.package_progress.emit(mut progress, "  `${id}` pinned at ${short_rev(updated.revision.clone())}\n"),
                 }
                 .Ok(.Some(updated.lock))
             },
         }
     } else {
         if !has_git_packages(specs.view_of()) {
-            progress.push("Preparing plugin update...\nNo Git plugins to update; reloading configuration...\n")
+            barman.package_progress.emit(mut progress, "Preparing plugin update...\nNo Git plugins to update; reloading configuration...\n")
             return .Ok(.None)
         }
         let repos: Vec<(str, str)> = []
@@ -159,7 +159,7 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
                 },
             }
         }
-        progress.push("Preparing plugin update...\n")
+        barman.package_progress.emit(mut progress, "Preparing plugin update...\n")
         let before_report = barman.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
         let old_revs = original_lock.clone()
         let staged = original_lock.clone()
@@ -168,25 +168,25 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
             let (key, source) = repos[i].clone()
             let ids = plugin_ids_for_repo(before_report.clone(), effective.view_of(), key.clone())
             if ids.len() == 1 {
-                progress.push("[${i + 1}/${repos.len()}] Updating plugin `${ids[0]}`...\n")
+                barman.package_progress.emit(mut progress, "[${i + 1}/${repos.len()}] Updating plugin `${ids[0]}`...\n")
             } else {
-                progress.push("[${i + 1}/${repos.len()}] Updating source `${key}` (${ids.len()} plugins)...\n")
+                barman.package_progress.emit(mut progress, "[${i + 1}/${repos.len()}] Updating source `${key}` (${ids.len()} plugins)...\n")
             }
             let updated = barman.git_packages.prepare_update(config_path.clone(), source, staged, verbose, mut progress)?
             if updated.cloned {
-                progress.push("Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+                barman.package_progress.emit(mut progress, "Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
             } else {
-                progress.push("Using cached checkout for ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+                barman.package_progress.emit(mut progress, "Using cached checkout for ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
             }
             let old = old_lock_rev(old_revs.clone(), updated.repo_key.clone())
             for id in ids {
                 match old.clone() {
                     .Some(prev) => if prev == updated.revision {
-                        progress.push("  `${id}` is up to date (${short_rev(prev)})\n")
+                        barman.package_progress.emit(mut progress, "  `${id}` is up to date (${short_rev(prev)})\n")
                     } else {
-                        progress.push("  `${id}` updated ${short_rev(prev)} -> ${short_rev(updated.revision.clone())}\n")
+                        barman.package_progress.emit(mut progress, "  `${id}` updated ${short_rev(prev)} -> ${short_rev(updated.revision.clone())}\n")
                     },
-                    .None => progress.push("  `${id}` pinned at ${short_rev(updated.revision.clone())}\n"),
+                    .None => barman.package_progress.emit(mut progress, "  `${id}` pinned at ${short_rev(updated.revision.clone())}\n"),
                 }
             }
             staged = updated.lock

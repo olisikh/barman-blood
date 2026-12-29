@@ -1,0 +1,194 @@
+namespace barman.live_plugins
+
+const INBOX_LIMIT: u64 = 8
+const MAX_FRAME: u64 = 1024 * 1024
+const STARTUP_NS: u64 = 10_000_000_000
+const READS_PER_PUMP: u64 = 8
+
+linear struct Peer {
+    process: barman.HostWorkerProcess
+    id: str
+    ready: bool
+    startup_deadline: u64
+    animation_due: u64
+    animation_ns: u64
+    inflight: bool
+    queue: Vec<(str, str)>
+    send_offset: u64
+    input: std.bytes.Bytes
+}
+
+pub linear struct Set {
+    peers: Vec<Peer>
+    pub failed: Vec<str>
+}
+
+pub struct Spec { pub id: str, pub path: str, pub settings: Option<toml.Value> }
+
+pub fn load(specs: [Spec]) -> Result<Set, str> needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let executable = std.os.self_path() catch { _ => return .Err("cannot resolve the plugin worker executable") }
+    let peers = Vec.new_linear<Peer>()
+    let failed: Vec<str> = []
+    for spec in specs {
+        let args = match barman.plugin_worker.args(spec.path, spec.settings) {
+            .Ok(args) => args,
+            .Err(error) => { failed.push("plugin `${spec.id}`: ${error}"); continue },
+        }
+        let opened = barman.worker_duplex_start(executable, args, MAX_FRAME)
+        match move opened {
+            .Ok(process) => peers.push_linear(move Peer {
+                process, id: spec.id.clone(), ready: false,
+                startup_deadline: std.sys.Clock.now() + STARTUP_NS,
+                animation_due: 0, animation_ns: 0,
+                inflight: false, queue: [], send_offset: 0, input: std.bytes.Bytes.new(),
+            }),
+            .Err(error) => failed.push("plugin `${spec.id}`: ${error}"),
+        }
+    }
+    .Ok(Set { peers, failed })
+}
+
+pub fn ids(set: Set) -> Vec<str> {
+    let ids: Vec<str> = []
+    for peer in set.peers { ids.push(peer.id.clone()) }
+    ids
+}
+
+pub fn status(set: Set, id: str) -> str {
+    for peer in set.peers { if peer.id == id { return if peer.ready { "running" } else { "starting" } } }
+    "failed"
+}
+
+fn queue(mut queue: Vec<(str, str)>, event: barman.plugin_runtime.EventSpec) {
+    let periodic = event.kind == "tick" || event.kind == "animation"
+    if queue.len() >= INBOX_LIMIT || (periodic && queue.len() >= INBOX_LIMIT - 2) { return }
+    if periodic {
+        for (kind, _) in queue { if kind == event.kind { return } }
+    }
+    queue.push((event.kind.clone(), barman.plugin_worker.request(event)))
+}
+
+pub fn dispatch(move set: Set, event: barman.plugin_runtime.EventSpec) -> Set {
+    let Set { peers, failed } = move set
+    let next = Vec.new_linear<Peer>()
+    for peer in move peers {
+        if event.item is .Some(qualified) {
+            let prefix = "${peer.id}."
+            if qualified.starts_with(prefix.clone()) {
+                let local = event.clone()
+                local.item = .Some(qualified[prefix.len()..].clone())
+                queue(mut peer.queue, local)
+            }
+        } else if event.kind == "tick" { queue(mut peer.queue, event) }
+        next.push_linear(move peer)
+    }
+    Set { peers: next, failed }
+}
+
+fn advance(mut peer: Peer, now: u64, mut updates: Vec<(str, barman.content_model.ItemUpdate)>, mut status_changed: bool) -> Result<(), str> {
+    let offset = 0u64
+    let eof = false
+    for _ in 0..READS_PER_PUMP {
+        match barman.worker_poll(mut peer.process, mut peer.input)? {
+            .Data => (),
+            .Pending => break,
+            .Eof => { eof = true; break },
+        }
+    }
+    while offset < peer.input.len() {
+        let .Some((line, next)) = barman.worker_next_line(peer.input, offset)? else { break }
+        offset = next
+        if !line.starts_with(barman.plugin_worker.FRAME) { continue }
+        let reply = std.json.decode<barman.plugin_worker.Reply>(line[barman.plugin_worker.FRAME.len()..]) catch { _ => return .Err("invalid plugin worker frame") }
+        if reply.error is .Some(message) { return .Err(message.clone()) }
+        if peer.ready {
+            if reply.ready.is_some() || !peer.inflight { return .Err("unexpected plugin worker reply") }
+            peer.inflight = false
+            if reply.updates is .Some(text) {
+                let value = toml.parse(text) catch { _ => return .Err("invalid plugin worker updates") }
+                let .Some(raw) = value.get("updates") else { return .Err("missing plugin worker updates") }
+                let list = barman.content_model.parse_updates(raw)?
+                for update in list { updates.push((peer.id.clone(), update.clone())) }
+            }
+        } else {
+            if reply.ready != .Some(peer.id.clone()) || reply.updates.is_some() { return .Err("invalid plugin worker startup reply") }
+            peer.ready = true
+            status_changed = true
+            if reply.animation_interval_ms is .Some(interval) && interval >= 50 && interval <= 3600000 {
+                peer.animation_ns = interval * 1_000_000
+                peer.animation_due = now + peer.animation_ns
+            }
+        }
+    }
+    if offset != 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(peer.input.view_of()[offset..])
+        peer.input = rest
+        barman.worker_consumed(mut peer.process, offset)
+    }
+    if eof { return .Err("plugin worker exited") }
+    if !peer.ready {
+        if now >= peer.startup_deadline { return .Err("plugin worker startup timed out") }
+        return .Ok(())
+    }
+    if peer.animation_ns != 0 && now >= peer.animation_due {
+        peer.animation_due = now + peer.animation_ns
+        queue(mut peer.queue, barman.plugin_runtime.EventSpec { kind: "animation", item: .None, target: .None, button: .None, modifiers: [], action: .None })
+    }
+    // Do not fill the child's OS pipe while a native plugin call is blocked.
+    if !peer.inflight && !peer.queue.is_empty() {
+        let frame = std.bytes.of_str(peer.queue[0].1)
+        peer.send_offset += barman.worker_write(mut peer.process, frame.view_of()[peer.send_offset..])?
+        if peer.send_offset == frame.len() {
+            let _ = peer.queue.remove(0) catch { _ => return .Err("plugin worker queue was inconsistent") }
+            peer.send_offset = 0
+            peer.inflight = true
+        }
+    }
+    .Ok(())
+}
+
+pub fn poll(move set: Set, now: u64) -> (Set, Vec<(str, barman.content_model.ItemUpdate)>, Vec<str>, bool) needs { std.sys.Process } {
+    let Set { peers, failed } = move set
+    let next = Vec.new_linear<Peer>()
+    let updates: Vec<(str, barman.content_model.ItemUpdate)> = []
+    let errors: Vec<str> = []
+    let status_changed = false
+    for peer in move peers {
+        match advance(mut peer, now, mut updates, mut status_changed) {
+            .Ok(_) => next.push_linear(move peer),
+            .Err(error) => {
+                let id = peer.id.clone()
+                let Peer { process, id: _, ready: _, startup_deadline: _, animation_due: _, animation_ns: _, inflight: _, queue: _, send_offset: _, input: _ } = move peer
+                barman.worker_retire(move process, 50_000_000)
+                errors.push(if error.starts_with("plugin `${id}`") { error.clone() } else { "plugin `${id}`: ${error}" })
+                status_changed = true
+            },
+        }
+    }
+    (Set { peers: next, failed }, updates, errors, status_changed)
+}
+
+pub fn close(move set: Set) needs { std.sys.Process } {
+    let Set { peers, failed: _ } = move set
+    for peer in move peers {
+        let Peer { process, id: _, ready: _, startup_deadline: _, animation_due: _, animation_ns: _, inflight: _, queue: _, send_offset: _, input: _ } = move peer
+        barman.worker_retire(move process, 50_000_000)
+    }
+}
+
+pub fn all_ready(set: Set) -> bool {
+    for peer in set.peers { if !peer.ready { return false } }
+    true
+}
+
+
+test "slow plugin queues coalesce periodic events without consuming click slots" {
+    let inbox: Vec<(str, str)> = []
+    let tick = barman.plugin_runtime.EventSpec { kind: "tick", item: .None, target: .None, button: .None, modifiers: [], action: .None }
+    for _ in 0..10 { queue(mut inbox, tick) }
+    assert inbox.len() == 1
+    let click = barman.plugin_runtime.EventSpec { kind: "click", item: .Some("widget"), target: .None, button: .Some(1), modifiers: [], action: .None }
+    queue(mut inbox, click)
+    assert inbox.len() == 2 && inbox[1].0 == "click"
+}

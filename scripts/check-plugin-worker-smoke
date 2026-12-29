@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# A bounded native Lua call must not starve the other widget or host IPC.
+set -euo pipefail
+if [[ $# != 1 || ! -x $1 || $(uname -s) != Darwin ]]; then
+  echo "usage (in a macOS GUI session): $0 PATH_TO_BARMAN" >&2
+  exit 2
+fi
+binary=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+work=$(mktemp -d /tmp/barman-plugin-smoke.XXXXXX)
+pid=
+edit_pid=
+cleanup() {
+  local status=$?
+  if [[ -n $edit_pid ]]; then kill "$edit_pid" 2>/dev/null || true; wait "$edit_pid" 2>/dev/null || true; fi
+  if [[ -n $pid ]]; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [[ $status != 0 && -f $work/host.log ]]; then cat "$work/host.log" >&2; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+export HOME="$work/home" XDG_CACHE_HOME="$work/cache" BARMAN_PLUGIN_SMOKE="$work"
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$work/slow" "$work/fast"
+for name in slow fast; do
+  printf "id='%s'\nversion='1'\napi_version=1\n" "$name" >"$work/$name/plugin.toml"
+done
+cat > "$work/slow/init.lua" <<'LUA'
+local dir = assert(os.getenv('BARMAN_PLUGIN_SMOKE'))
+local first = true
+return {
+  items={{id='item', content={type='text', text='slow'}}},
+  on_event=function(event)
+    if event.type ~= 'tick' or not first then return end
+    first = false
+    assert(io.open(dir..'/blocked','w')):close()
+    os.execute('/bin/sleep 4')
+    assert(io.open(dir..'/finished','w')):close()
+  end,
+}
+LUA
+cat > "$work/fast/init.lua" <<'LUA'
+local dir = assert(os.getenv('BARMAN_PLUGIN_SMOKE'))
+local count = 0
+return {
+  items={{id='item', content={type='text', text='fast'}}},
+  on_event=function(event)
+    if event.type ~= 'tick' then return end
+    count = count + 1
+    local tick = assert(io.open(dir..'/fast-tick','w'))
+    tick:write(count)
+    tick:close()
+    return {{id='item', content={type='text', text=tostring(count)}}}
+  end,
+  shutdown=function()
+    assert(io.open(dir..'/shutdown','w')):close()
+  end,
+}
+LUA
+cat > "$work/config.toml" <<'TOML'
+packages=['./slow','./fast']
+[layout]
+left=['slow.item','fast.item']
+TOML
+"$binary" server run --config "$work/config.toml" >"$work/host.log" 2>&1 &
+pid=$!
+for ((i=0; i<100; i++)); do
+  [[ -f $work/blocked && -s $work/fast-tick ]] && break
+  sleep .05
+done
+[[ -f $work/blocked && -s $work/fast-tick && ! -f $work/finished ]]
+"$binary" server plugins | grep -q '"fast"'
+for ((i=0; i<60; i++)); do
+  [[ -s $work/fast-tick && $(cat "$work/fast-tick") -ge 2 ]] && break
+  sleep .05
+done
+[[ ! -f $work/finished && $(cat "$work/fast-tick") -ge 2 ]]
+mkdir "$work/late"
+printf "id='late'\nversion='1'\napi_version=1\n" >"$work/late/plugin.toml"
+cat > "$work/late/init.lua" <<'LUA'
+local dir = assert(os.getenv('BARMAN_PLUGIN_SMOKE'))
+return {
+  items={{id='item', content={type='text', text='late'}}},
+  init=function(_, ctx)
+    local parent = ctx.run('/bin/ps -o command= -p "$PPID"')
+    if parent:find('__barman_plugin_worker', 1, true) then
+      assert(io.open(dir..'/late-start','w')):close()
+      os.execute('/bin/sleep 2')
+      error('live worker init failed')
+    end
+  end,
+}
+LUA
+cp "$work/config.toml" "$work/before"
+"$binary" plugin install ./late --config "$work/config.toml" >"$work/edit.log" 2>&1 &
+edit_pid=$!
+for ((i=0; i<100; i++)); do
+  [[ -f $work/late-start ]] && break
+  sleep .05
+done
+[[ -f $work/late-start ]]
+"$binary" server plugins | grep -q '"fast"'
+kill -0 "$edit_pid"
+cmp "$work/before" "$work/config.toml"
+if wait "$edit_pid"; then
+  edit_pid=
+  echo 'published a candidate whose live worker failed to initialize' >&2
+  exit 1
+fi
+edit_pid=
+grep -q 'live worker init failed' "$work/edit.log"
+cmp "$work/before" "$work/config.toml"
+kill -TERM "$pid"
+wait "$pid"
+pid=
+[[ -f $work/shutdown ]]
+echo 'ok: native-blocked Lua plugin did not stall IPC or sibling ticks; worker state persisted, shutdown ran, and failed startup did not publish'

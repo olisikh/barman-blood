@@ -12,6 +12,7 @@ extern service Lua54 {
     fn load_buffer(state: std.ffi.Ptr<u8>, source: [u8], name: std.ffi.CStr, mode: Option<std.ffi.CStr>) -> i32 = "luaL_loadbufferx"
     fn traceback(state: std.ffi.Ptr<u8>, state1: std.ffi.Ptr<u8>, message: std.ffi.Ptr<u8>, level: i32) = "luaL_traceback"
     fn protected_call(state: std.ffi.Ptr<u8>, nargs: i32, results: i32, error_function: i32, context: i64, continuation: Option<std.ffi.Ptr<u8>>) -> i32 = "lua_pcallk"
+    fn clear_hook(state: std.ffi.Ptr<u8>, hook: Option<std.ffi.Ptr<u8>>, mask: i32, count: i32) = "lua_sethook"
     fn close(state: std.ffi.Ptr<u8>) = "lua_close"
     fn set_top(state: std.ffi.Ptr<u8>, index: i32) = "lua_settop"
     fn value_type(state: std.ffi.Ptr<u8>, index: i32) -> i32 = "lua_type"
@@ -185,6 +186,7 @@ pub linear struct LuaPlugin {
     priv table_ref: i32
     priv lookup_ref: i32
     priv reserve_ref: i32
+    priv budget_ref: i32
 }
 
 /// Create an owned Lua state. Each plugin must use and close its own state.
@@ -240,9 +242,34 @@ priv fn lua_type_name(state: std.ffi.Ptr<u8>) -> str needs { Lua54 } {
     else { "value" }
 }
 
+// The hook is Lua code, so its error unwinds only through Lua frames to
+// lua_pcall; calling lua_error from a Blood C callback would cross Blood FFI
+// frames with longjmp. This cooperative budget cannot interrupt blocking
+// native calls, and separate coroutine hooks or debug.sethook can evade it.
+priv fn lua_reset_budget(handle: std.ffi.Ptr<u8>, budget_ref: i32) -> i32 needs { Lua54 } {
+    Lua54.clear_hook(handle, .None, 0, 0)
+    Lua54.raw_get_integer(handle, -1001000, budget_ref.to_i64())
+    Lua54.protected_call(handle, 0, 0, 0, 0, .None)
+}
+
 fn lua_load_plugin_named(source: str, name: std.ffi.CStr) -> LuaPlugin needs { Lua54, LuaTrampolines, std.Unsafe } fails { LuaError } {
     let state = lua_create()?
     errdefer lua_close(move state)
+    // Capture the original functions before running untrusted plugin code.
+    let installer = "local sethook, raise = debug.sethook, error; return function() local n=0; sethook(function() n=n+10000; if n>1000000 then raise('plugin instruction budget exceeded (1,000,000)', 0) end end, '', 10000) end"
+    let installer_bytes = std.bytes.of_str(installer)
+    let installer_loaded = Lua54.load_buffer(state.handle, installer_bytes.view_of(), c"=barman-budget", .None)
+    if installer_loaded != 0 { fail .InitFailed { status: installer_loaded, message: lua_error_text(state.handle) } }
+    let installer_status = Lua54.protected_call(state.handle, 0, 1, 0, 0, .None)
+    if installer_status != 0 { fail .InitFailed { status: installer_status, message: lua_error_text(state.handle) } }
+    Lua54.push_cclosure(state.handle, LuaTrampolines.ref_top(), 0)
+    Lua54.push_value(state.handle, -2)
+    let ref_status = Lua54.protected_call(state.handle, 1, 1, 0, 0, .None)
+    if ref_status != 0 { fail .InitFailed { status: ref_status, message: lua_error_text(state.handle) } }
+    let budget_ref = Lua54.to_integer(state.handle, -1, .None).to_i32()
+    Lua54.set_top(state.handle, 0)
+    let reset_status = lua_reset_budget(state.handle, budget_ref)
+    if reset_status != 0 { fail .InitFailed { status: reset_status, message: lua_error_text(state.handle) } }
     let bytes = std.bytes.of_str(source)
     Lua54.push_cclosure(state.handle, LuaTrampolines.traceback(), 0)
     let loaded = Lua54.load_buffer(state.handle, bytes.view_of(), name, .None)
@@ -251,6 +278,7 @@ fn lua_load_plugin_named(source: str, name: std.ffi.CStr) -> LuaPlugin needs { L
         fail .LoadFailed { status: loaded, message }
     }
     let called = Lua54.protected_call(state.handle, 0, 1, 1, 0, .None)
+    Lua54.clear_hook(state.handle, .None, 0, 0)
     if called != 0 {
         let message = lua_error_text(state.handle)
         fail .InitFailed { status: called, message }
@@ -270,7 +298,7 @@ fn lua_load_plugin_named(source: str, name: std.ffi.CStr) -> LuaPlugin needs { L
     let lookup_ref = Lua54.to_integer(state.handle, -2, .None).to_i32()
     let reserve_ref = Lua54.to_integer(state.handle, -1, .None).to_i32()
     Lua54.set_top(state.handle, 0)
-    LuaPlugin { state: move state, table_ref, lookup_ref, reserve_ref }
+    LuaPlugin { state: move state, table_ref, lookup_ref, reserve_ref, budget_ref }
 }
 
 /// Execute a plugin entrypoint and retain its returned table in the Lua registry.
@@ -396,7 +424,10 @@ pub fn lua_plugin_init(mut plugin: LuaPlugin, config_literal: str, context_liter
     if Lua54.value_type(handle, -1) != 6 { Lua54.set_top(handle, 0); return .Ok(0) }
     Lua54.raw_get_integer(handle, -1001000, config_ref.to_i64())
     Lua54.raw_get_integer(handle, -1001000, context_ref.to_i64())
+    let reset_status = lua_reset_budget(handle, plugin.budget_ref)
+    if reset_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: reset_status, message }) }
     let status = Lua54.protected_call(handle, 2, 0, 1, 0, .None)
+    Lua54.clear_hook(handle, .None, 0, 0)
     if status != 0 {
         let message = lua_error_text(handle)
         Lua54.set_top(handle, 0)
@@ -450,7 +481,10 @@ pub fn lua_plugin_call_event(mut plugin: LuaPlugin, keys: [str], arg_literal: st
     }
     if Lua54.value_type(handle, -1) != 6 { Lua54.set_top(handle, 0); return .Ok(.None) }
     Lua54.raw_get_integer(handle, -1001000, arg_ref.to_i64())
+    let reset_status = lua_reset_budget(handle, plugin.budget_ref)
+    if reset_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: reset_status, message }) }
     let call_status = Lua54.protected_call(handle, 1, 1, 0, 0, .None)
+    Lua54.clear_hook(handle, .None, 0, 0)
     if call_status != 0 { let message = lua_error_text(handle); Lua54.set_top(handle, 0); return .Err(.InitFailed { status: call_status, message }) }
     if Lua54.value_type(handle, -1) == 0 { Lua54.set_top(handle, 0); return .Ok(.None) }
     let budget: u64 = 0
@@ -490,13 +524,16 @@ pub fn lua_plugin_call_noargs(mut plugin: LuaPlugin, name: str) -> i32 needs { L
     if lookup_status != 0 { Lua54.set_top(handle, 0); return lookup_status }
     if Lua54.value_type(handle, -1) != 6 { Lua54.set_top(handle, 0); return -2 }
     // The returned callback is now at stack top and is invoked under pcall.
+    let reset_status = lua_reset_budget(handle, plugin.budget_ref)
+    if reset_status != 0 { Lua54.set_top(handle, 0); return reset_status }
     let result = Lua54.protected_call(handle, 0, 0, 0, 0, .None)
+    Lua54.clear_hook(handle, .None, 0, 0)
     Lua54.set_top(handle, 0)
     result
 }
 
 pub fn lua_plugin_close(move plugin: LuaPlugin) needs { Lua54 } {
-    let LuaPlugin { state, table_ref: _, lookup_ref: _, reserve_ref: _ } = move plugin
+    let LuaPlugin { state, table_ref: _, lookup_ref: _, reserve_ref: _, budget_ref: _ } = move plugin
     lua_close(move state)
 }
 
@@ -653,5 +690,29 @@ test "malformed Lua is rejected by the parser" {
     provide { Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
         let status = run("local = not valid Lua")
         assert status != 0
+    }
+}
+
+
+test "instruction budget limits entrypoint init events and shutdown and resets" {
+    provide { Lua54, LuaTrampolines, MonotonicSys, std.Unsafe } {
+        let entry = try { lua_load_plugin("while true do end; return {}")? }
+        match move entry {
+            .Ok(plugin) => { lua_plugin_close(move plugin); assert false },
+            .Err(e) => assert e is .InitFailed { .. },
+        }
+        let plugin = lua_load_plugin("return {init=function() for i=1,10000000 do end end, on_event=function(ev) if ev.loop then while true do end end; for i=1,100000 do end; return 42 end, shutdown=function() for i=1,10000000 do end end}")?
+        defer lua_plugin_close(move plugin)
+        let init = lua_plugin_init(mut plugin, "{}", "{}")
+        assert init.is_err()
+        for i in 0..12 {
+            let normal = lua_plugin_call_event(mut plugin, ["on_event"], "{}")
+            assert normal.is_ok()
+        }
+        let looped = lua_plugin_call_event(mut plugin, ["on_event"], "{loop=true}")
+        assert looped.is_err()
+        let recovered = lua_plugin_call_event(mut plugin, ["on_event"], "{}")
+        assert recovered.is_ok()
+        assert lua_plugin_call_noargs(mut plugin, "shutdown") != 0
     }
 }

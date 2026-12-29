@@ -1,0 +1,217 @@
+namespace barman
+
+/// Parent-owned, linear subprocess transport. The helper is an absolute executable;
+/// arguments are passed literally, never through a shell. Stdout is a byte stream:
+/// the caller owns framing and must not treat a partial chunk as a complete message.
+/// Stderr and stdin are /dev/null, so helpers cannot wait for input or block on stderr.
+/// Each handle must be consumed by `worker_cancel` or `worker_finish`.
+pub struct HostWorkerProcess {
+    priv child: std.sys.IoChild,
+    priv received: u64,
+    priv limit: u64,
+}
+
+pub enum WorkerRead { Pending, Data, Eof }
+
+/// Start a process in its own group. The total accepted stdout is limited to
+/// `limit` bytes. `poll` may transiently read one stdlib chunk beyond this limit.
+pub fn worker_start(executable: str, args: Vec<str>, limit: u64) -> Result<HostWorkerProcess, str> needs { std.sys.Process } {
+    worker_start_impl(executable, args, limit, false)
+}
+
+/// Start a persistent helper with a nonblocking stdin pipe as well as stdout.
+pub fn worker_duplex_start(executable: str, args: Vec<str>, limit: u64) -> Result<HostWorkerProcess, str> needs { std.sys.Process } {
+    worker_start_impl(executable, args, limit, true)
+}
+
+fn worker_start_impl(executable: str, args: Vec<str>, limit: u64, duplex: bool) -> Result<HostWorkerProcess, str> needs { std.sys.Process } {
+    if executable.len == 0 || executable.byte(0) != 47 { return .Err("worker executable must be absolute") }
+    let cmd = std.sys.command(executable)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if duplex { .Pipe } else { .Null }, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) catch { e => { return .Err("worker spawn failed: ${e}") } }
+    .Ok(HostWorkerProcess { child, received: 0, limit })
+}
+
+/// Poll once without waiting; appends a chunk to `out`. On overflow or error the
+/// caller must cancel the worker, and must discard `out` on overflow.
+pub fn worker_poll(mut worker: HostWorkerProcess, mut out: std.bytes.Bytes) -> Result<WorkerRead, str> {
+    let count = worker.child.read_stdout_within(mut out, 0) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { return .Ok(.Pending) },
+        e => { return .Err("worker read failed: ${e}") },
+    }
+    if count == 0 { return .Ok(.Eof) }
+    if count > worker.limit - worker.received { return .Err("worker output exceeded limit") }
+    worker.received += count
+    .Ok(.Data)
+}
+
+/// Make at most one nonblocking write attempt to a duplex worker.
+pub fn worker_write(mut worker: HostWorkerProcess, bytes: [u8]) -> Result<u64, str> {
+    let sent = worker.child.write_some(bytes) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .Ok(0),
+        error => return .Err("worker write failed: ${error}"),
+    }
+    .Ok(sent)
+}
+
+/// Account only for unread bytes of a persistent stream after consuming data.
+pub fn worker_consumed(mut worker: HostWorkerProcess, bytes: u64) {
+    if bytes <= worker.received { worker.received -= bytes }
+}
+
+pub fn worker_close_input(mut worker: HostWorkerProcess) needs { std.sys.Process } {
+    worker.child.close_stdin()
+}
+
+/// Check process exit without waiting. EOF alone does not establish success.
+pub fn worker_try_wait(mut worker: HostWorkerProcess) -> Result<Option<std.sys.Exit>, str> {
+    let status = worker.child.try_wait() catch { e => { return .Err("worker wait failed: ${e}") } }
+    .Ok(status)
+}
+
+/// Permit a short, bounded shutdown after closing a duplex helper's input.
+pub fn worker_retire(move worker: HostWorkerProcess, grace_ns: u64) needs { std.sys.Process } {
+    let HostWorkerProcess { child, received: _, limit: _ } = move worker
+    child.close_stdin()
+    let exited = child.wait_within(grace_ns) catch { _ => .None }
+    if exited.is_some() { let _ = child.wait() catch { _ => std.sys.Exit.Code { code: 1 } } }
+    else { child.abort() }
+}
+
+/// Consume only after `worker_try_wait` reports an exit and stdout has been drained.
+/// Calling early can block. Returns the actual exit status.
+pub fn worker_finish(move worker: HostWorkerProcess) -> Result<std.sys.Exit, str> needs { std.sys.Process } {
+    let HostWorkerProcess { child, received: _, limit: _ } = move worker
+    let status = child.wait() catch { e => { return .Err("worker wait failed: ${e}") } }
+    .Ok(status)
+}
+
+/// Close pipes, kill the helper's process group and reap its leader.
+pub fn worker_cancel(move worker: HostWorkerProcess) needs { std.sys.Process } {
+    let HostWorkerProcess { child, received: _, limit: _ } = move worker
+    child.abort()
+}
+
+test "worker streams output before exit and cancellation reaps" {
+    provide { std.sys.SystemProcess } {
+        let .Ok(worker) = worker_start("/usr/bin/yes", ["ready"], 1048576) else { assert false; return }
+        let pid = worker.child.pid()
+        let bytes = std.bytes.Bytes.new()
+        let got = false
+        loop (i: u64 = 0) {
+            if i == 100000 || got { break }
+            match worker_poll(mut worker, mut bytes) {
+                .Ok(.Data) => { got = worker_next_line(bytes, 0) is .Ok(.Some(("ready", _))) },
+                .Ok(.Pending) => (),
+                _ => { break },
+            }
+            continue(i + 1)
+        }
+        let pending = worker_try_wait(mut worker) is .Ok(.None)
+        worker_cancel(move worker)
+        let reaped = provide { std.sys.ProcSys } {
+            try {
+                let _ = std.sys.peek_child_exit(pid.to_i32())?
+                false
+            } catch {
+                std.sys.IoError { kind: .Other { code }, .. } => code == std.os.ECHILD,
+                _ => false,
+            }
+        }
+        assert reaped && got && pending && pid != 0
+        assert bytes.len() > 0
+    }
+}
+
+test "worker rejects relative executable" {
+    provide { std.sys.SystemProcess } {
+        match worker_start("yes", [], 20) {
+            .Err(_) => (),
+            .Ok(child) => { worker_cancel(move child); assert false },
+        }
+    }
+}
+
+test "worker detects output overflow and can be cancelled" {
+    provide { std.sys.SystemProcess } {
+        let .Ok(worker) = worker_start("/usr/bin/yes", ["oversized"], 1) else { assert false; return }
+        let bytes = std.bytes.Bytes.new()
+        let overflow = false
+        loop (i: u64 = 0) {
+            if i == 100000 || overflow { break }
+            match worker_poll(mut worker, mut bytes) {
+                .Err(_) => { overflow = true },
+                .Ok(.Pending) => (),
+                _ => { break },
+            }
+            continue(i + 1)
+        }
+        worker_cancel(move worker)
+        assert overflow
+    }
+}
+
+test "worker drains stdout and preserves exit status" {
+    provide { std.sys.SystemProcess } {
+        let .Ok(worker) = worker_start("/bin/echo", ["done"], 100) else { assert false; return }
+        let bytes = std.bytes.Bytes.new()
+        let eof = false
+        loop (i: u64 = 0) {
+            if i == 100000 || eof { break }
+            match worker_poll(mut worker, mut bytes) {
+                .Ok(.Eof) => { eof = true },
+                .Ok(_) => (),
+                .Err(_) => { break },
+            }
+            continue(i + 1)
+        }
+        let exited = false
+        loop (i: u64 = 0) {
+            if i == 100000 || exited { break }
+            match worker_try_wait(mut worker) {
+                .Ok(.Some(_)) => { exited = true },
+                .Ok(.None) => (),
+                .Err(_) => { break },
+            }
+            continue(i + 1)
+        }
+        if !exited { worker_cancel(move worker); assert false; return }
+        let status = worker_finish(move worker)
+        assert eof && bytes.view_of().eq(b"done\n")
+        assert status is .Ok(std.sys.Exit.Code { code: 0 })
+    }
+}
+
+/// Decode one newline-delimited UTF-8 frame from accumulated stdout. `offset`
+/// is the next unread byte; on `.Some`, retain the returned offset for the next
+/// frame. A final unterminated frame is incomplete, including at EOF. The worker's
+/// total stdout limit bounds both individual frames and the accumulated buffer.
+pub fn worker_next_line(bytes: std.bytes.Bytes, offset: u64) -> Result<Option<(str, u64)>, str> {
+    if offset > bytes.len() { return .Err("worker frame offset out of range") }
+    let data = bytes.view_of()
+    loop (i: u64 = offset) {
+        if i == data.len() { break }
+        if data[i] == 10 {
+            let line = std.text.from_utf8_slice(data[offset..i]) catch {
+                std.Malformed { .. } => { return .Err("worker frame is not UTF-8") },
+            }
+            return .Ok(.Some((line, i + 1)))
+        }
+        continue(i + 1)
+    }
+    .Ok(.None)
+}
+
+test "worker line frames wait for newline and advance offset" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(97)
+    assert worker_next_line(bytes, 0) is .Ok(.None)
+    bytes.push_byte(10)
+    bytes.push_byte(98)
+    bytes.push_byte(10)
+    assert worker_next_line(bytes, 0) is .Ok(.Some(("a", 2)))
+    assert worker_next_line(bytes, 2) is .Ok(.Some(("b", 4)))
+    assert worker_next_line(bytes, 5) is .Err(_)
+}

@@ -1,0 +1,89 @@
+namespace barman.image_workers
+
+const WORKERS: u64 = 2
+const DEADLINE_NS: u64 = 15_000_000_000
+const READS_PER_PUMP: u64 = 32
+
+linear struct Job {
+    process: barman.HostWorkerProcess
+    key: barman.image_cache.Key
+    data: std.bytes.Bytes
+    deadline: u64
+}
+
+/// Only process handles and portable raster bytes live here. The session owns
+/// every native image/view retain and retires it when the session is replaced.
+pub linear struct Pool { jobs: Vec<Job> }
+
+pub fn empty() -> Pool { Pool { jobs: Vec.new_linear<Job>() } }
+
+pub fn running(pool: Pool) -> bool { !pool.jobs.is_empty() }
+
+pub fn stop(move pool: Pool) needs { std.sys.Process } {
+    let Pool { jobs } = move pool
+    for job in move jobs {
+        let Job { process, key: _, data: _, deadline: _ } = move job
+        barman.worker_cancel(move process)
+    }
+}
+
+fn drive(move job: Job, mut session: barman.host_session.Session) -> Option<Job> needs { std.sys.Process, std.sys.Clock, std.os.Libc, barman.appkit_bar.ObjC, std.Unsafe } {
+    let Job { process, key, data, deadline } = move job
+    if std.sys.Clock.now() >= deadline {
+        barman.worker_cancel(move process)
+        barman.host_session.finish_image(mut session, key, .Err("image worker timed out"))
+        return .None
+    }
+    let read = barman.WorkerRead.Pending
+    for _ in 0..READS_PER_PUMP {
+        match barman.worker_poll(mut process, mut data) {
+            .Ok(step) => { read = step; if !(step is .Data) { break } },
+            .Err(error) => {
+                barman.worker_cancel(move process)
+                barman.host_session.finish_image(mut session, key, .Err(error.clone()))
+                return .None
+            },
+        }
+    }
+    if read is .Eof {
+        match barman.worker_try_wait(mut process) {
+            .Ok(.Some(_)) => {
+                let result = match barman.worker_finish(move process) {
+                    .Ok(.Code { code }) if code == 0 => Result<std.bytes.Bytes, str>.Ok(data),
+                    .Ok(_) => Result<std.bytes.Bytes, str>.Err("image worker exited unsuccessfully"),
+                    .Err(error) => Result<std.bytes.Bytes, str>.Err(error.clone()),
+                }
+                barman.host_session.finish_image(mut session, key, result)
+                return .None
+            },
+            .Ok(.None) => (),
+            .Err(error) => {
+                barman.worker_cancel(move process)
+                barman.host_session.finish_image(mut session, key, .Err(error.clone()))
+                return .None
+            },
+        }
+    }
+    .Some(Job { process, key, data, deadline })
+}
+
+pub fn step(move pool: Pool, mut session: barman.host_session.Session) -> Pool needs { std.sys.Process, std.sys.Clock, std.os.Libc, barman.appkit_bar.ObjC, std.Unsafe } {
+    let Pool { jobs } = move pool
+    let next = Vec.new_linear<Job>()
+    for job in move jobs {
+        let progress = drive(move job, mut session)
+        match move progress { .Some(job) => next.push_linear(move job), .None => () }
+    }
+    for _ in next.len()..WORKERS {
+        let .Some(key) = barman.host_session.take_image_job(mut session) else { break }
+        let executable = std.os.self_path() catch {
+            _ => { barman.host_session.finish_image(mut session, key, .Err("cannot resolve the image worker executable")); continue },
+        }
+        let opened = barman.worker_start(executable, barman.appkit_bar.image_worker_args(key), barman.appkit_bar.IMAGE_WORKER_OUTPUT_LIMIT)
+        match move opened {
+            .Ok(process) => next.push_linear(move Job { process, key, data: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + DEADLINE_NS }),
+            .Err(error) => barman.host_session.finish_image(mut session, key, .Err(error.clone())),
+        }
+    }
+    Pool { jobs: next }
+}

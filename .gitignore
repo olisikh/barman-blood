@@ -4,3 +4,6 @@
 /result-*
 /barman
 /barman-blood
+
+# Local Blood compiler store (when explicitly created in the workspace).
+/.blood/

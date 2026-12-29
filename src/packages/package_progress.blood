@@ -1,0 +1,27 @@
+namespace barman.package_progress
+
+pub const FRAME: str = "barman-worker-progress-v1:"
+const MAX_LINE_BYTES: u64 = 512
+
+pub struct Progress { pub lines: Vec<str>, stream: bool }
+
+pub fn buffered() -> Progress { Progress { lines: [], stream: false } }
+pub fn streamed() -> Progress { Progress { lines: [], stream: true } }
+
+pub fn emit(mut progress: Progress, text: str) needs { std.sys.Stdio } {
+    if !progress.stream { progress.lines.push(text.clone()); return }
+    let part = ""
+    for char in text.chars() {
+        part.push_char(char)
+        if part.len() >= MAX_LINE_BYTES {
+            send_part(part)
+            part = ""
+        }
+    }
+    if !part.is_empty() { send_part(part) }
+}
+
+fn send_part(text: str) needs { std.sys.Stdio } {
+    // Prefix each frame with a newline so plugin stdout never truncates it.
+    std.sys.Stdio.write_out("\n${FRAME}${std.json.encode(text)}\n") catch { _ => () }
+}

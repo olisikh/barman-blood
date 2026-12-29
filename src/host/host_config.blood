@@ -6,7 +6,7 @@ pub struct PreparedConfig {
     pub bar: barman.bar_config.BarConfig
     pub theme: barman.style_model.Theme
     pub item_configs: Vec<(str, barman.style_model.ItemConfig)>
-    pub entries: Vec<(str, Option<toml.Value>)>
+    pub entries: Vec<barman.live_plugins.Spec>
 }
 
 /// Resolve a layered configuration and inspect its packages without opening
@@ -57,11 +57,11 @@ pub fn adopt(layered: barman.config_layers.Layered, report: barman.local_inspect
             item_configs.push((entry.key.clone(), config))
         }
     }
-    let entries: Vec<(str, Option<toml.Value>)> = []
+    let entries: Vec<barman.live_plugins.Spec> = []
     for report_pkg in report.package_reports.clone() {
         if report_pkg.id is .Some(id) {
             if report_pkg.error is .None {
-                entries.push((report_pkg.path.clone(), barman.local_inspection.plugin_settings(layered.value.clone(), id)))
+                entries.push(barman.live_plugins.Spec { id: id.clone(), path: report_pkg.path.clone(), settings: barman.local_inspection.plugin_settings(layered.value.clone(), id) })
             }
         }
     }

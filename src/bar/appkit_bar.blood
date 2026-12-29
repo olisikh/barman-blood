@@ -39,6 +39,14 @@ extern service ObjC {
     fn lookup_symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     @indirect fn invoke_rect(fp: u64, receiver: u64, selector: u64) -> Rect
     fn send_f64(receiver: u64, selector: u64) -> f64 = "objc_msgSend"
+    fn color_space() -> u64 = "CGColorSpaceCreateDeviceRGB"
+    fn bitmap_context(data: u64, width: u64, height: u64, bits: u64, row: u64, space: u64, info: u32) -> u64 = "CGBitmapContextCreate"
+    fn bitmap_data(context: u64) -> std.ffi.Ptr<u8> = "CGBitmapContextGetData"
+    fn image_provider(data: u64) -> u64 = "CGDataProviderCreateWithCFData"
+    fn image_from_pixels(width: u64, height: u64, component: u64, bits: u64, row: u64, space: u64, info: u32, provider: u64, decode: u64, interpolate: bool, rendering_intent: i32) -> u64 = "CGImageCreate"
+    fn write_pixels(fd: i32, pixels: std.ffi.Ptr<u8>, count: u64) -> i64 = "write"
+    fn context_draw(context: u64, move rect: Rect, image: u64) = "CGContextDrawImage"
+    fn context_quality(context: u64, quality: i32) = "CGContextSetInterpolationQuality"
     fn send_unsigned(receiver: u64, selector: u64) -> u64 = "objc_msgSend"
     // NSRect is a C struct passed by value, not a pointer.
     fn send_alloc_window(receiver: u64, selector: u64, move frame: Rect, style: u64, backing: u64, defer: bool) -> u64 = "objc_msgSend"
@@ -208,6 +216,12 @@ pub fn set_window_background(window: u64, background: str) needs { ObjC } {
     if window != 0 {
         ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
     }
+}
+
+pub fn set_window_visible(window: u64, visible: bool) needs { ObjC } {
+    if window == 0 { return }
+    if visible { ObjC.send_close(window, ObjC.selector(c"orderFrontRegardless")) }
+    else { ObjC.send_void_id(window, ObjC.selector(c"orderOut:"), 0) }
 }
 
 /// Popup decorations draw the backing surface so rounded corners stay clear.
@@ -427,34 +441,139 @@ pub fn add_symbol(window: u64, name: str, tint: str, size: f64, x: f64, y: f64) 
     view
 }
 
-fn cached_image(path: str, template: bool, mut cache: barman.image_cache.Cache) -> Result<u64, str> needs { ObjC, std.sys.Fs, std.os.Libc, std.Unsafe } {
+const PIXEL_LAYOUT: u32 = 1 | (4 << 12)
+pub const IMAGE_WORKER_VERB: str = "__barman_decode_raster"
+pub const IMAGE_WORKER_OUTPUT_LIMIT: u64 = barman.image_source.MAX_DECODED_IMAGE_BYTES + 4096
+
+fn stamp_image(path: str) -> Result<std.sys.Stat, str> needs { std.os.Libc } {
     let opened = barman.image_source.open(path)
-    let (fd, stamp) = match move opened { .Ok((fd, stamp)) => (fd, stamp), .Err(message) => return .Err(message.clone()) }
+    let (fd, stamp) = match move opened { .Ok((fd, stamp)) => (fd, stamp), .Err(e) => return .Err(e.clone()) }
+    std.os.close_quiet(move fd)
+    .Ok(stamp)
+}
+
+pub fn image_worker_args(key: barman.image_cache.Key) -> Vec<str> {
+    let fit = match key.fit { .Contain => "contain", .Cover => "cover", .Fill => "fill", .None => "none", .ScaleDown => "scale_down" }
+    [IMAGE_WORKER_VERB, key.path.clone(), "${key.width}", "${key.height}", fit, "${key.scale_milli}"]
+}
+
+/// Private helper action produces only one bounded raster (raw, premultiplied
+/// RGBA) on stdout. Cocoa views and caches live only in the host process.
+pub fn image_worker_run(args: [str]) -> u8 needs { ObjC, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.Unsafe } {
+    match produce_pixels(args) {
+        .Ok(_) => 0,
+        .Err(reason) => {
+            std.sys.Stdio.write_out("E${reason}") catch { _ => return 1 }
+            0
+        },
+    }
+}
+
+fn produce_pixels(args: [str]) -> Result<(), str> needs { ObjC, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.Unsafe } {
+    if args.len() != 5 { return .Err("missing image worker options") }
+    let width = std.num.parse_u64(args[1]) catch { _ => return .Err("invalid raster width") }
+    let height = std.num.parse_u64(args[2]) catch { _ => return .Err("invalid raster height") }
+    let fit: barman.content_model.ImageFit = match args[3] {
+        "contain" => .Contain, "cover" => .Cover, "fill" => .Fill, "none" => .None, "scale_down" => .ScaleDown,
+        _ => return .Err("invalid raster fit"),
+    }
+    let scale_milli = std.num.parse_u64(args[4]) catch { _ => return .Err("invalid raster scale") }
+    if scale_milli < 1000 || scale_milli > 4096000 { return .Err("invalid raster scale") }
+    barman.image_source.validate_display(width, height)?
+    let opened = barman.image_source.open(args[0])
+    let (fd, stamp) = match move opened { .Ok((fd, stamp)) => (fd, stamp), .Err(e) => return .Err(e.clone()) }
     defer std.os.close_quiet(move fd)
-    let key = barman.image_cache.Key { path: path.clone(), stamp, template }
-    if barman.image_cache.lookup(mut cache, key) is .Some(image) { return .Ok(image) }
     let decoded = barman.image_source.decode(fd, stamp)?
     defer ObjC.cf_release(decoded.handle)
+    let space = ObjC.color_space()
+    if space == 0 { return .Err("cannot create an RGB color space") }
+    defer ObjC.cf_release(space)
+    let context = ObjC.bitmap_context(0, width, height, 8, width * 4, space, PIXEL_LAYOUT)
+    if context == 0 { return .Err("cannot allocate the output bitmap") }
+    defer ObjC.cf_release(context)
+    let (w, h, x, y) = fit_rect(decoded.width.to_f64(), decoded.height.to_f64(), width.to_f64(), height.to_f64(), fit, scale_milli.to_f64() / 1000.0)
+    let destination = Rect { origin: Point { x, y }, size: Size { width: w, height: h } }
+    ObjC.context_quality(context, 3)
+    ObjC.context_draw(context, move destination, decoded.handle)
+    let data = ObjC.bitmap_data(context)
+    if data.is_null() { return .Err("cannot read output bitmap pixels") }
+    std.sys.Stdio.write_out("B") catch { _ => return .Err("cannot write image worker response") }
+    let size = width * height * 4
+    let offset = 0u64
+    while offset < size {
+        let count = ObjC.write_pixels(1, data.add(offset), size - offset)
+        if count <= 0 { return .Err("cannot write image worker pixels") }
+        offset += count.to_u64()
+    }
+    .Ok(())
+}
+
+fn received_image(key: barman.image_cache.Key, bytes: [u8]) -> Result<u64, str> needs { ObjC, std.os.Libc, std.Unsafe } {
+    if bytes.is_empty() { return .Err("image worker returned no raster") }
+    if bytes[0] == 'E' { return .Err(std.text.from_utf8_slice(bytes[1..]) catch { _ => "invalid image worker error" }) }
+    let current_stamp = stamp_image(key.path)?
+    if current_stamp != key.stamp { return .Err("image file changed while loading") }
+    barman.image_source.validate_display(key.width, key.height)?
+    if bytes[0] != 'B' || bytes.len() != 1 + key.width * key.height * 4 { return .Err("image worker returned an invalid raster") }
+    let data = ObjC.image_data(0, bytes[1..])
+    if data == 0 { return .Err("cannot allocate image data") }
+    defer ObjC.cf_release(data)
+    let provider = ObjC.image_provider(data)
+    if provider == 0 { return .Err("cannot create the image provider") }
+    defer ObjC.cf_release(provider)
+    let space = ObjC.color_space()
+    if space == 0 { return .Err("cannot create an RGB color space") }
+    defer ObjC.cf_release(space)
+    let raster = ObjC.image_from_pixels(key.width, key.height, 8, 32, key.width * 4, space, PIXEL_LAYOUT, provider, 0, true, 0)
+    if raster == 0 { return .Err("cannot create the output image") }
+    defer ObjC.cf_release(raster)
     let image_class = ObjC.get_class(c"NSImage")
     let allocated = ObjC.send_id(image_class, ObjC.selector(c"alloc"))
     if allocated == 0 { return .Err("cannot allocate AppKit image") }
-    let size = Size { width: decoded.width.to_f64(), height: decoded.height.to_f64() }
-    let image = ObjC.send_image_init(allocated, ObjC.selector(c"initWithCGImage:size:"), decoded.handle, move size)
+    let scale = key.scale_milli.to_f64() / 1000.0
+    let size = Size { width: key.width.to_f64() / scale, height: key.height.to_f64() / scale }
+    let image = ObjC.send_image_init(allocated, ObjC.selector(c"initWithCGImage:size:"), raster, move size)
     if image == 0 { return .Err("cannot initialize AppKit image") }
-    if template { ObjC.send_bool(image, ObjC.selector(c"setTemplate:"), 1) }
-    let evicted: Vec<u64> = []
-    let stored = barman.image_cache.remember(mut cache, key, image, decoded.bytes, mut evicted)
-    for handle in evicted { ObjC.send_close(handle, ObjC.selector(c"release")) }
-    if !stored {
-        ObjC.send_close(image, ObjC.selector(c"release"))
-        return .Err("image exceeds the cache budget")
-    }
+    if key.template { ObjC.send_bool(image, ObjC.selector(c"setTemplate:"), 1) }
     .Ok(image)
+}
+
+pub fn finish_image_job(mut cache: barman.image_cache.Cache, key: barman.image_cache.Key, reply: Result<std.bytes.Bytes, str>) needs { ObjC, std.os.Libc, std.Unsafe } {
+    let image: Result<u64, str> = match reply { .Ok(data) => received_image(key, data.view_of()), .Err(message) => .Err(message.clone()) }
+    let views = barman.image_cache.resolve_job(mut cache, key, image.is_err())
+    match image {
+        .Ok(handle) => {
+            let evicted: Vec<u64> = []
+            let stored = barman.image_cache.remember(mut cache, key, handle, key.width * key.height * 4, mut evicted)
+            for old in evicted { ObjC.send_close(old, ObjC.selector(c"release")) }
+            for view in views {
+                // Detached views stay valid under our temporary retain, but
+                // never paint stale pixels into a different generation.
+                if ObjC.send_id(view, ObjC.selector(c"window")) != 0 { ObjC.send_void_id(view, ObjC.selector(c"setImage:"), handle) }
+                ObjC.send_close(view, ObjC.selector(c"release"))
+            }
+            if !stored { ObjC.send_close(handle, ObjC.selector(c"release")) }
+        },
+        .Err(message) => {
+            barman.image_cache.reject(mut cache, key.path, message)
+            for view in views { ObjC.send_close(view, ObjC.selector(c"release")) }
+        },
+    }
+}
+
+pub fn prune_image_demand(mut cache: barman.image_cache.Cache) needs { ObjC } {
+    let detached: Vec<u64> = []
+    for view in barman.image_cache.pending_views(cache) {
+        if ObjC.send_id(view, ObjC.selector(c"window")) == 0 { detached.push(view) }
+    }
+    barman.image_cache.prune_pending(mut cache, detached.view_of())
+    for view in detached { ObjC.send_close(view, ObjC.selector(c"release")) }
 }
 
 /// Release the session's decoded image references after closing its views.
 pub fn close_images(cache: barman.image_cache.Cache) needs { ObjC } {
     for handle in barman.image_cache.handles(cache) { ObjC.send_close(handle, ObjC.selector(c"release")) }
+    for view in barman.image_cache.pending_views(cache) { ObjC.send_close(view, ObjC.selector(c"release")) }
 }
 
 /// Add a bounded, cached local image to a clipped box. A rejected image
@@ -463,14 +582,27 @@ pub fn add_image(window: u64, source: str, width: f64, height: f64, fit: barman.
     if ObjC.main_thread() == 0 { return 0 }
     let box_width = std.f64.max(width, 0.0)
     let box_height = std.f64.max(height, 0.0)
-    if barman.image_source.validate_display(box_width.to_u64(), box_height.to_u64()) is .Err(message) {
+    let raw_scale = ObjC.send_f64(window, ObjC.selector(c"backingScaleFactor"))
+    let scale = if raw_scale >= 1.0 && raw_scale <= 4096.0 { raw_scale } else { 1.0 }
+    let scale_milli = (scale * 1000.0 + 0.5).to_u64()
+    let physical_width = box_width * scale_milli.to_f64() / 1000.0
+    let physical_height = box_height * scale_milli.to_f64() / 1000.0
+    if !(physical_width > 0.0 && physical_height > 0.0) || physical_width >= 4096.5 || physical_height >= 4096.5 {
+        barman.image_cache.reject(mut cache, source, "display size exceeds the 4096-pixel dimension limit or is invalid")
+        return 0
+    }
+    let pixel_width = std.num.max((physical_width + 0.5).to_u64(), 1)
+    let pixel_height = std.num.max((physical_height + 0.5).to_u64(), 1)
+    if barman.image_source.validate_display(pixel_width, pixel_height) is .Err(message) {
         barman.image_cache.reject(mut cache, source, message)
         return 0
     }
-    let image = match cached_image(source, template, mut cache) {
-        .Ok(image) => image,
+    let stamp = match stamp_image(source) {
+        .Ok(stamp) => stamp,
         .Err(message) => { barman.image_cache.reject(mut cache, source, message); return 0 },
     }
+    let key = barman.image_cache.Key { path: source.clone(), stamp, template, width: pixel_width, height: pixel_height, fit, scale_milli }
+    let image = barman.image_cache.lookup(mut cache, key)
     let container_class = ObjC.get_class(c"NSView")
     let allocated_container = ObjC.send_id(container_class, ObjC.selector(c"alloc"))
     if allocated_container == 0 {
@@ -484,16 +616,7 @@ pub fn add_image(window: u64, source: str, width: f64, height: f64, fit: barman.
     ObjC.send_bool(container, ObjC.selector(c"setWantsLayer:"), 1)
     let layer = ObjC.send_id(container, ObjC.selector(c"layer"))
     if layer != 0 { ObjC.send_bool(layer, ObjC.selector(c"setMasksToBounds:"), 1) }
-    let scaling = fit_scaling(fit)
     let image_frame = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: box_width, height: box_height } }
-    if fit is .Cover {
-        let source_size = ObjC.send_size(image, ObjC.selector(c"size"))
-        if source_size.width > 0.0 && source_size.height > 0.0 && box_width > 0.0 && box_height > 0.0 {
-            let (dest_width, dest_height, dest_x, dest_y) = fit_rect(source_size.width, source_size.height, box_width, box_height, .Cover, 1.0)
-            image_frame = Rect { origin: Point { x: dest_x, y: dest_y }, size: Size { width: dest_width, height: dest_height } }
-            scaling = 1
-        }
-    }
     let view_class = ObjC.get_class(c"NSImageView")
     let allocated = ObjC.send_id(view_class, ObjC.selector(c"alloc"))
     if allocated == 0 {
@@ -505,8 +628,9 @@ pub fn add_image(window: u64, source: str, width: f64, height: f64, fit: barman.
         ObjC.send_close(container, ObjC.selector(c"release"))
         return 0
     }
-    configure_image_view(view, scaling)
-    ObjC.send_void_id(view, ObjC.selector(c"setImage:"), image)
+    configure_image_view(view, 1)
+    if image is .Some(handle) { ObjC.send_void_id(view, ObjC.selector(c"setImage:"), handle) }
+    else if barman.image_cache.enqueue(mut cache, key, view) { let _ = ObjC.send_id(view, ObjC.selector(c"retain")) }
     // setImage retains independently of the cache.
     if template { ObjC.send_void_id(view, ObjC.selector(c"setContentTintColor:"), ns_color(tint)) }
     ObjC.send_void_id(container, ObjC.selector(c"addSubview:"), view)
@@ -832,4 +956,11 @@ test "native layer clips a reparented descendant at rounded bounds" {
             ObjC.send_close(parent, ObjC.selector(c"release"))
         }
     }
+}
+
+test "raster fit geometry matches Rust physical-pixel golden cases" {
+    assert fit_rect(20.0, 10.0, 100.0, 60.0, .None, 2.0) == (40.0, 20.0, 30.0, 20.0)
+    assert fit_rect(20.0, 10.0, 30.0, 30.0, .ScaleDown, 2.0) == (30.0, 15.0, 0.0, 7.5)
+    assert fit_rect(80.0, 40.0, 31.0, 31.0, .Cover, 2.0) == (62.0, 31.0, -15.5, 0.0)
+    assert fit_rect(80.0, 40.0, 31.0, 31.0, .Contain, 2.0) == (31.0, 15.5, 0.0, 7.75)
 }

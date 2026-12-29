@@ -10,6 +10,10 @@ pub struct Key {
     pub path: str
     pub stamp: std.sys.Stat
     pub template: bool
+    pub width: u64
+    pub height: u64
+    pub fit: barman.content_model.ImageFit
+    pub scale_milli: u64
 }
 
 struct Entry { key: Key, handle: u64, bytes: u64 }
@@ -22,11 +26,13 @@ pub struct Cache {
     budget: u64
     rejected: Vec<str>
     diagnostics: Vec<str>
+    queued: Vec<Queue>
+    failures: Vec<Key>
 }
 
 pub fn create() -> Cache { with_budget(MAX_CACHE_BYTES) }
 
-fn with_budget(budget: u64) -> Cache { Cache { entries: [], bytes: 0, budget, rejected: [], diagnostics: [] } }
+fn with_budget(budget: u64) -> Cache { Cache { entries: [], bytes: 0, budget, rejected: [], diagnostics: [], queued: [], failures: [] } }
 
 pub fn lookup(mut cache: Cache, key: Key) -> Option<u64> {
     let index = 0
@@ -89,7 +95,7 @@ pub fn take_diagnostics(mut cache: Cache) -> Vec<str> {
 }
 
 fn test_key(name: str, stamp: str) -> Key {
-    Key { path: name.clone(), stamp: std.sys.stat_meta(std.sys.stat_of(0o100600, stamp.len().to_i64())), template: false }
+    Key { path: name.clone(), stamp: std.sys.stat_meta(std.sys.stat_of(0o100600, stamp.len().to_i64())), template: false, width: 10, height: 10, fit: .Contain, scale_milli: 1000 }
 }
 
 test "image cache evicts least recently used and separates file revisions" {
@@ -115,4 +121,122 @@ test "image cache reports repeated rejections once" {
     reject(mut cache, "clock.png", "not an image")
     assert take_diagnostics(mut cache) == ["image `clock.png`: not an image"]
     assert take_diagnostics(mut cache).is_empty()
+}
+
+test "raster cache keys distinguish destination fit and backing scale" {
+    let cache = with_budget(32)
+    let evicted: Vec<u64> = []
+    let key = test_key("clock.png", "stamp")
+    assert remember(mut cache, key, 1, 16, mut evicted)
+    let width = test_key("clock.png", "stamp")
+    width.width = 20
+    assert lookup(mut cache, width) is .None
+    let height = test_key("clock.png", "stamp")
+    height.height = 20
+    assert lookup(mut cache, height) is .None
+    let fit = test_key("clock.png", "stamp")
+    fit.fit = .Cover
+    assert lookup(mut cache, fit) is .None
+    let scale = test_key("clock.png", "stamp")
+    scale.scale_milli = 2000
+    assert lookup(mut cache, scale) is .None
+    assert lookup(mut cache, key) == .Some(1)
+}
+
+
+
+// Views queued here hold one extra AppKit retain each. It is returned to the
+// owner on completion or session teardown, including when a view detached.
+struct Queue { key: Key, started: bool, views: Vec<u64> }
+const MAX_FAILURES: u64 = 32
+
+pub fn enqueue(mut cache: Cache, key: Key, view: u64) -> bool {
+    if view == 0 || cache.failures.contains(key.clone()) { return false }
+    let index = 0
+    for entry in cache.queued {
+        if entry.key == key {
+            cache.queued[index].views.push(view)
+            return true
+        }
+        index += 1
+    }
+    cache.queued.push(Queue { key: key.clone(), started: false, views: [view] })
+    true
+}
+
+pub fn next_job(mut cache: Cache) -> Option<Key> {
+    let index = 0
+    for entry in cache.queued {
+        if !entry.started {
+            let key = entry.key.clone()
+
+            cache.queued[index].started = true
+            return .Some(key)
+        }
+        index += 1
+    }
+    .None
+}
+
+pub fn resolve_job(mut cache: Cache, key: Key, failed: bool) -> Vec<u64> {
+    let index = 0
+    for entry in cache.queued {
+        if entry.key == key {
+            let removed = cache.queued.remove(index) catch { _ => return [] }
+            if failed {
+                if cache.failures.len() >= MAX_FAILURES { let _ = cache.failures.remove(0) catch { _ => key.clone() } }
+                cache.failures.push(key.clone())
+            }
+            return removed.views
+        }
+        index += 1
+    }
+    []
+}
+
+pub fn pending_views(cache: Cache) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for entry in cache.queued { for view in entry.views { out.push(view) } }
+    out
+}
+
+test "pending raster coalesces equal keys and retires all waiting views" {
+    let cache = create()
+    let key = test_key("clock.png", "stamp")
+    assert enqueue(mut cache, key, 44)
+    assert next_job(mut cache) == .Some(key.clone())
+    assert enqueue(mut cache, key, 45)
+    assert next_job(mut cache).is_none()
+    assert resolve_job(mut cache, key, true) == [44, 45]
+    assert !enqueue(mut cache, key, 46)
+    assert pending_views(cache).is_empty()
+    let changed = test_key("clock.png", "stamp changed")
+    assert enqueue(mut cache, changed, 47)
+    assert pending_views(cache) == [47]
+}
+
+
+/// The two executing jobs are bounded by the host pool. Deferred demand is
+/// bounded by live views: remove view retains as soon as they detach, and do
+/// not start a child for a request with no remaining views.
+pub fn prune_pending(mut cache: Cache, detached: [u64]) {
+    if detached.is_empty() { return }
+    let next: Vec<Queue> = []
+    let ids = std.BTreeMap.new<u64, bool>()
+    for id in detached { ids.insert(id, true) }
+    for entry in cache.queued {
+        let alive: Vec<u64> = []
+        for view in entry.views { if !ids.contains(view) { alive.push(view) } }
+        if entry.started || !alive.is_empty() { next.push(Queue { key: entry.key.clone(), started: entry.started, views: alive }) }
+    }
+    cache.queued = next
+}
+
+test "raster demand beyond the worker slots is retained and detached work is pruned" {
+    let cache = create()
+    for i in 1..40 { assert enqueue(mut cache, test_key("image${i}", "stamp"), i) }
+    assert pending_views(cache).len() == 39
+    prune_pending(mut cache, [1, 2, 3])
+    assert pending_views(cache).len() == 36
+    assert next_job(mut cache) == .Some(test_key("image4", "stamp"))
 }
