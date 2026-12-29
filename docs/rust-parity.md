@@ -19,5 +19,6 @@ The reference is [Rust Barman `3891859`](https://github.com/olisikh/barman/tree/
 ## Remaining verification and differences
 
 - **Pointer and display verification:** [The pointer smoke](../scripts/check-pointer-smoke) requires an active macOS display and event-posting permission. The development session has returned skip (77) at preflight. Real clicks, hover transitions, and display hot-plug remain unverified. Geometry and native hierarchy tests do not replace those checks.
+- **Held-write smoke on Intel:** The publication protocol and live management smokes run on both packaged architectures. The held-write fixture passed on arm64 but skipped under Rosetta, where the fixture library did not initialize. Its x86_64 result needs a native Intel run or a different fixture.
 - **Legacy compatibility:** Blood also accepts the older item-level `padding`, `foreground`, and `background` Lua fields. Use `style` for widgets that need to run on both hosts.
 - **Worker differences:** Blood uses subprocesses and Rust uses threads. Like the Rust reference, inspection tests one changed content-node state at a time; it does not exhaust simultaneous state changes on multiple nodes.

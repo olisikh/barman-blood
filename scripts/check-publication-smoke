@@ -2,6 +2,7 @@
 """Hold only the test host's publication worker before a durable rename on macOS."""
 import json
 import os
+import platform
 from pathlib import Path
 import socket
 import struct
@@ -17,6 +18,15 @@ FIXTURE = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+__attribute__((constructor)) static void fixture_preflight(void) {
+    const char *dir = getenv("BARMAN_PUBLICATION_PREFLIGHT");
+    if (!dir) return;
+    char marker[1024];
+    snprintf(marker, sizeof marker, "%s/preflight", dir);
+    int fd = open(marker, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) close(fd);
+}
 
 static void hold_publication(void) {
     char **argv = *_NSGetArgv();
@@ -76,6 +86,13 @@ def main():
         (widget / 'init.lua').write_text("return {items={{id='time',content={type='text',text='demo'}}}}\n")
         server_socket = home / '.config/barman/run/barman.sock'
         host_env = dict(env, DYLD_INSERT_LIBRARIES=str(hook), BARMAN_PUBLICATION_FIXTURE=temp)
+        subprocess.run([binary, 'config', 'check', '--config', config], env=dict(host_env, BARMAN_PUBLICATION_PREFLIGHT=temp), capture_output=True, check=True, timeout=8)
+        if not (work / 'preflight').exists():
+            binary_kind = subprocess.check_output(['/usr/bin/file', '-b', binary], text=True, timeout=5)
+            if platform.machine() == 'arm64' and 'x86_64' in binary_kind:
+                print('SKIP: Rosetta did not execute the durable-rename fixture dylib', file=sys.stderr)
+                sys.exit(77)
+            raise RuntimeError('durable-rename fixture dylib did not initialize')
         with (work / 'host.log').open('w+') as log:
             with subprocess.Popen([binary, 'server', 'run', '--config', config], env=host_env,
                                   stdout=log, stderr=log) as host:
