@@ -95,7 +95,7 @@ fn plugin_ids_for_repo(report: barman.local_inspection.Inspection, effective: [b
     out
 }
 
-pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, id: Option<str>, original_lock: barman.package_lock.LockFile, deadline: u64, mut progress: Vec<str>) -> Result<Option<barman.package_lock.LockFile>, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, id: Option<str>, original_lock: barman.package_lock.LockFile, deadline: u64, verbose: bool, mut progress: Vec<str>) -> Result<Option<barman.package_lock.LockFile>, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let user_text = match snap.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user_text, snap.defaults.clone(), config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
@@ -122,7 +122,7 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
             .Local(_) => return .Err("package `${id}` is local and cannot be Git-updated"),
             .Git { .. } => {
                 let old = old_lock_rev(original_lock.clone(), match barman.package_sources.source(source.clone()) { .Ok(.Git { repo_key, .. }) => repo_key, _ => "" })
-                let updated = barman.git_packages.prepare_update(config_path.clone(), source, original_lock)?
+                let updated = barman.git_packages.prepare_update(config_path.clone(), source, original_lock, verbose, mut progress)?
                 if updated.cloned {
                     progress.push("Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
                 } else {
@@ -172,7 +172,7 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
             } else {
                 progress.push("[${i + 1}/${repos.len()}] Updating source `${key}` (${ids.len()} plugins)...\n")
             }
-            let updated = barman.git_packages.prepare_update(config_path.clone(), source, staged)?
+            let updated = barman.git_packages.prepare_update(config_path.clone(), source, staged, verbose, mut progress)?
             if updated.cloned {
                 progress.push("Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
             } else {

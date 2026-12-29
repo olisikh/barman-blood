@@ -40,7 +40,7 @@ pub fn pairs(widgets: [barman.management_wire.Widget]) -> Result<Vec<(str, str)>
 
 /// Prepare on the owner of the runtime slot. No config or lock is published
 /// until the edited config resolves successfully against the proposed pins.
-pub fn prepare(path: str, operation: barman.management_wire.Operation, mut progress: Vec<str>) -> Result<Candidate, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+pub fn prepare(path: str, operation: barman.management_wire.Operation, verbose: bool, mut progress: Vec<str>) -> Result<Candidate, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let deadline = std.sys.Clock.now() + CANDIDATE_TIMEOUT_NS
     let snap = barman.config_snapshot.snapshot_layered(path.clone())?
     let paths = match barman.package_sources.paths_for_config(path.clone()) { .Ok(paths) => paths, .Err(e) => return .Err(e.message) }
@@ -74,8 +74,8 @@ pub fn prepare(path: str, operation: barman.management_wire.Operation, mut progr
             }
             user_after = .Some(barman.config_layout_edit.prepare(path.clone(), snap.clone(), item, section, before, after)?)
         },
-        .Update(id) => { lock_after = barman.plugin_update.prepare(path.clone(), snap.clone(), .Some(id.clone()), current_lock, deadline, mut progress)? },
-        .UpdateAll => { lock_after = barman.plugin_update.prepare(path.clone(), snap.clone(), .None, current_lock, deadline, mut progress)? },
+        .Update(id) => { lock_after = barman.plugin_update.prepare(path.clone(), snap.clone(), .Some(id.clone()), current_lock, deadline, verbose, mut progress)? },
+        .UpdateAll => { lock_after = barman.plugin_update.prepare(path.clone(), snap.clone(), .None, current_lock, deadline, verbose, mut progress)? },
     }
     if updating { progress.push("Validating updated configuration...\n") }
     let user = user_after ?? (snap.user ?? "")

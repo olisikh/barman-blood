@@ -21,7 +21,16 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$work/home" XDG_CACHE_HOME="$work/cache"
-mkdir -p "$HOME" "$XDG_CACHE_HOME"
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$work/bin"
+# Both implementations ignore inherited Git config. Provide a fixture Git
+# executable that rewrites just the test URL via an explicit argument.
+export BARMAN_SMOKE_REAL_GIT="$(command -v git)" BARMAN_SMOKE_GIT_REPO="$work/git-clock"
+cat > "$work/bin/git" <<'SH'
+#!/bin/sh
+exec "$BARMAN_SMOKE_REAL_GIT" -c "url.file://$BARMAN_SMOKE_GIT_REPO.insteadOf=https://github.com/barman-smoke/git-clock.git" "$@"
+SH
+chmod +x "$work/bin/git"
+export PATH="$work/bin:$PATH"
 socket="$HOME/.config/barman/run/barman.sock"
 cp -R "$repo/examples/clock" "$work/clock"
 config="$work/config.toml"
@@ -70,7 +79,6 @@ cp "$work/clock/init.lua" "$work/git-clock/init.lua"
 sed 's/id = "clock"/id = "git-clock"/' "$work/clock/plugin.toml" >"$work/git-clock/plugin.toml"
 git -C "$work/git-clock" add .
 git -C "$work/git-clock" commit -qm fixture
-git config --global "url.file://$work/git-clock.insteadOf" 'https://github.com/barman-smoke/git-clock.git'
 "$binary" plugin install github:barman-smoke/git-clock --widget time=left --config "$config" | grep -q 'active host reloaded'
 pins="$work/.config.toml.barman.lock"
 grep -q "$(git -C "$work/git-clock" rev-parse HEAD)" "$pins"
@@ -89,7 +97,9 @@ cmp "$work/before" "$config"
 cp "$work/clock/init.lua" "$work/git-clock/init.lua"
 printf '\n-- repaired fixture\n' >>"$work/git-clock/init.lua"
 git -C "$work/git-clock" commit -qam repaired
-"$binary" plugin update git-clock --config "$config" | grep -q 'active host reloaded'
+"$binary" plugin update git-clock --verbose --config "$config" >"$work/update.reply"
+grep -q 'active host reloaded' "$work/update.reply"
+grep -Fq '$ git ls-remote' "$work/update.reply"
 grep -q "$(git -C "$work/git-clock" rev-parse HEAD)" "$pins"
 cp "$config" "$work/good-config"
 printf '\n[not_a_barman_setting]\n' >>"$config"
@@ -102,7 +112,9 @@ grep -q 'active configuration unchanged' "$work/reply"
 mv "$work/good-config" "$config"
 "$binary" server reload >/dev/null
 [[ $(stat -f %i "$socket") == "$inode" ]]
-kill -TERM "$pid"
+# Stop via the isolated socket so this also works with the Rust reference.
+printf '\000\000\000\036{"version":1,"command":"stop"}' | /usr/bin/nc -w 3 -U "$socket" >"$work/stop.reply"
+grep -aq '"ok":true' "$work/stop.reply"
 wait "$pid"
 pid=
 [[ ! -e $socket ]]

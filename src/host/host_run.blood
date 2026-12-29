@@ -86,7 +86,7 @@ fn reload_session(path: str) -> Result<barman.host_session.Session, str> needs {
 fn apply_management(path: str, request: barman.management_wire.Request, mut progress: Vec<str>) -> Result<barman.host_session.Session, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman.flock_service.Flock, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
     let canonical = barman.package_management.canonical(path)?
     if canonical != request.config_path { return .Err("reload rejected; active configuration unchanged: running host uses a different config path") }
-    let candidate = match barman.package_management.prepare(canonical, request.operation, mut progress) {
+    let candidate = match barman.package_management.prepare(canonical, request.operation, request.verbose, mut progress) {
         .Ok(value) => value,
         .Err(message) => return .Err("reload rejected; active configuration unchanged: ${message}"),
     }
