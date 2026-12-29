@@ -1,0 +1,226 @@
+namespace barman.server_status
+
+@derive(std.Json)
+pub struct ServerStatus {
+    pub launch_agent_installed: bool,
+    pub launch_agent_loaded: bool,
+    pub launch_agent_running: bool,
+    pub host_running: bool,
+    @std.Json(omit_empty)
+    pub host_state: Option<str>,
+    @std.Json(omit_empty)
+    pub diagnostics: Vec<str>,
+    @std.Json(omit_empty)
+    pub diagnostics_omitted: Option<u64>,
+    @std.Json(omit_empty)
+    pub plugins_omitted: Option<u64>,
+    pub detail: str,
+}
+
+@derive(std.Json)
+struct HostStatus {
+    state: Option<str>,
+    diagnostics: Option<Vec<str>>,
+    diagnostics_omitted: Option<u64>,
+    plugins_omitted: Option<u64>,
+}
+
+pub struct LaunchctlResult {
+    pub success: bool,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub struct LaunchAgentStatus {
+    pub installed: bool,
+    pub loaded: bool,
+    pub running: bool,
+    pub pid: Option<u64>,
+}
+
+/// Pure projection of launchctl and daemon-status observations into server status.
+/// No process or socket operations are performed here.
+pub fn project(plist_installed: bool, launchctl: LaunchctlResult, host_status_json: Option<str>) -> Result<ServerStatus, str> {
+    let launch_agent = parse_launchctl(plist_installed, launchctl)?
+    let host: Option<HostStatus> = match host_status_json {
+        .Some(json) => .Some(std.json.decode<HostStatus>(json) catch { std.json.Bad { .. } => return .Err("invalid host status JSON") }),
+        .None => .None,
+    }
+    let host_running = host.is_some()
+    let host_state: Option<str> = match host {
+        .Some(value) => value.state.clone(),
+        .None => .None,
+    }
+    let diagnostics = match host {
+        .Some(value) => value.diagnostics.clone().unwrap_or([]),
+        .None => [],
+    }
+    let diagnostics_omitted = match host {
+        .Some(value) => value.diagnostics_omitted.unwrap_or(0),
+        .None => 0,
+    }
+    let plugins_omitted = match host {
+        .Some(value) => value.plugins_omitted.unwrap_or(0),
+        .None => 0,
+    }
+    let detail = match (launch_agent.installed, launch_agent.loaded, launch_agent.running, host_running) {
+        (true, true, true, true) => "LaunchAgent loaded; Barman host responding",
+        (true, true, false, false) => "LaunchAgent loaded but Barman host is not responding",
+        (true, false, _, true) => "Barman host running outside launchd; LaunchAgent installed but not loaded",
+        (true, false, _, false) => "LaunchAgent installed but not loaded",
+        (false, _, _, true) => "Barman host running directly; no LaunchAgent installed",
+        (false, _, _, false) => "Barman is stopped; no LaunchAgent installed",
+        (true, true, _, true) => "LaunchAgent loaded; Barman host responding",
+        (true, true, _, false) => "LaunchAgent loaded but Barman host is not responding",
+    }
+    if host_running && (!diagnostics.is_empty() || diagnostics_omitted > 0) {
+        detail.push("; host is running with errors")
+    }
+    .Ok(ServerStatus {
+        launch_agent_installed: launch_agent.installed,
+        launch_agent_loaded: launch_agent.loaded,
+        launch_agent_running: launch_agent.running,
+        host_running,
+        host_state,
+        diagnostics,
+        diagnostics_omitted: if diagnostics_omitted == 0 { .None } else { .Some(diagnostics_omitted) },
+        plugins_omitted: if plugins_omitted == 0 { .None } else { .Some(plugins_omitted) },
+        detail,
+    })
+}
+
+pub fn parse_launchctl(plist_installed: bool, result: LaunchctlResult) -> Result<LaunchAgentStatus, str> {
+    if result.success {
+        let body = "${result.stdout}\n${result.stderr}"
+        let pid: Option<u64> = .None
+        for line in body.lines() {
+            let trimmed = line.trim()
+            if trimmed.starts_with("pid = ") {
+                let raw = trimmed[6..trimmed.len()].trim()
+                let parsed = std.num.parse_u64(raw) catch { Malformed { .. } => continue, std.Overflow { .. } => continue }
+                if parsed > 0 && parsed <= 4294967295 { pid = .Some(parsed); break }
+            }
+        }
+        let running = body.lines().any { line => line.trim() == "state = running" } || pid.is_some()
+        return .Ok(LaunchAgentStatus { installed: plist_installed, loaded: true, running, pid })
+    }
+    if is_not_loaded(result.stdout, result.stderr) {
+        return .Ok(LaunchAgentStatus { installed: plist_installed, loaded: false, running: false, pid: .None })
+    }
+    let detail = if !result.stderr.trim().is_empty() { result.stderr.trim() } else if !result.stdout.trim().is_empty() { result.stdout.trim() } else { "no diagnostic output" }
+    .Err("launchctl print failed: $detail")
+}
+
+pub fn is_not_loaded(stdout: str, stderr: str) -> bool {
+    let text = "$stdout $stderr"
+    contains_ascii_ci(text, "could not find service") || contains_ascii_ci(text, "service not found") || contains_ascii_ci(text, "no such process") || contains_ascii_ci(text, "not loaded")
+}
+
+fn contains_ascii_ci(text: str, needle: str) -> bool {
+    if needle.len() > text.len() { return false }
+    for start in 0..=text.len() - needle.len() {
+        let same = true
+        for offset in 0..needle.len() {
+            let a = text.byte(start + offset)
+            let b = needle.byte(offset)
+            if a >= 65 && a <= 90 { a += 32 }
+            if b >= 65 && b <= 90 { b += 32 }
+            if a != b { same = false; break }
+        }
+        if same { return true }
+    }
+    false
+}
+
+pub fn pretty_json(status: ServerStatus) -> str {
+    let json = std.json.encode(status)
+    std.json.format_pretty(json) ?? json
+}
+
+fn expect_launch(installed: bool, result: LaunchctlResult) -> LaunchAgentStatus {
+    match parse_launchctl(installed, result) {
+        .Ok(value) => value,
+        .Err(_) => LaunchAgentStatus { installed: false, loaded: false, running: false, pid: .None },
+    }
+}
+
+fn expect_project(installed: bool, result: LaunchctlResult, host: Option<str>) -> ServerStatus {
+    match project(installed, result, host) {
+        .Ok(value) => value,
+        .Err(_) => ServerStatus { launch_agent_installed: false, launch_agent_loaded: false, launch_agent_running: false, host_running: false, host_state: .None, diagnostics: [], diagnostics_omitted: .None, plugins_omitted: .None, detail: "" },
+    }
+}
+
+fn launch_error(result: LaunchctlResult) -> str {
+    match parse_launchctl(true, result) {
+        .Ok(_) => "",
+        .Err(message) => message,
+    }
+}
+
+test "launchctl status parses running state and positive pid from both streams" {
+    let from_stdout = expect_launch(true, LaunchctlResult { success: true, stdout: "state = waiting\npid = 42\n", stderr: "" })
+    assert(from_stdout.loaded)
+    assert(from_stdout.running)
+    assert(from_stdout.pid == .Some(42))
+    let from_stderr = expect_launch(false, LaunchctlResult { success: true, stdout: "", stderr: " state = running \npid = 0\n" })
+    assert(!from_stderr.installed)
+    assert(from_stderr.loaded)
+    assert(from_stderr.running)
+    assert(from_stderr.pid.is_none())
+    let idle = expect_launch(true, LaunchctlResult { success: true, stdout: "state = waiting\npid = invalid\n", stderr: "" })
+    assert(!idle.running)
+    assert(idle.pid.is_none())
+}
+
+test "not-loaded matching and launchctl failure formatting match reference" {
+    assert(is_not_loaded("", "Could not find service barman"))
+    assert(is_not_loaded("SERVICE NOT FOUND", ""))
+    assert(is_not_loaded("", "No Such Process"))
+    assert(is_not_loaded("agent not loaded", ""))
+    assert(!is_not_loaded("permission denied", ""))
+    let not_loaded = expect_launch(true, LaunchctlResult { success: false, stdout: "Could not find service", stderr: "" })
+    assert(!not_loaded.loaded)
+    assert(!not_loaded.running)
+    let err = launch_error(LaunchctlResult { success: false, stdout: " fallback ", stderr: " permission denied " })
+    assert(err == "launchctl print failed: permission denied")
+    let empty = launch_error(LaunchctlResult { success: false, stdout: "", stderr: "  " })
+    assert(empty == "launchctl print failed: no diagnostic output")
+}
+
+test "detail decision table covers launch agent and host combinations" {
+    let cases = [
+        (true, true, true, true, "LaunchAgent loaded; Barman host responding"),
+        (true, true, false, false, "LaunchAgent loaded but Barman host is not responding"),
+        (true, true, true, false, "LaunchAgent loaded but Barman host is not responding"),
+        (true, true, false, true, "LaunchAgent loaded; Barman host responding"),
+        (true, false, false, true, "Barman host running outside launchd; LaunchAgent installed but not loaded"),
+        (true, false, false, false, "LaunchAgent installed but not loaded"),
+        (false, false, false, true, "Barman host running directly; no LaunchAgent installed"),
+        (false, false, false, false, "Barman is stopped; no LaunchAgent installed"),
+    ]
+    for (installed, loaded, running, host, expected) in cases {
+        let launchctl = if loaded { LaunchctlResult { success: true, stdout: if running { "state = running" } else { "state = waiting" }, stderr: "" } } else { LaunchctlResult { success: false, stdout: "not loaded", stderr: "" } }
+        let host_json: Option<str> = if host { .Some("{\"state\":\"ready\"}") } else { .None }
+        let status = expect_project(installed, launchctl, host_json)
+        assert(status.detail == expected)
+    }
+}
+
+test "host diagnostics add error detail and omit empty optional JSON fields" {
+    let status = expect_project(false, LaunchctlResult { success: false, stdout: "not loaded", stderr: "" }, .Some("{\"state\":\"degraded\",\"diagnostics\":[\"plugin failed\"],\"diagnostics_omitted\":2,\"plugins_omitted\":0}"))
+    assert(status.host_running)
+    assert(status.host_state == .Some("degraded"))
+    assert(status.diagnostics.len() == 1)
+    assert(status.diagnostics[0] == "plugin failed")
+    assert(status.diagnostics_omitted == .Some(2))
+    assert(status.plugins_omitted.is_none())
+    assert(status.detail == "Barman host running directly; no LaunchAgent installed; host is running with errors")
+}
+
+test "pretty status JSON matches serde field order indentation and omissions" {
+    let status = expect_project(false, LaunchctlResult { success: false, stdout: "not loaded", stderr: "" }, .None)
+    assert(pretty_json(status) == "{\n  \"launch_agent_installed\": false,\n  \"launch_agent_loaded\": false,\n  \"launch_agent_running\": false,\n  \"host_running\": false,\n  \"detail\": \"Barman is stopped; no LaunchAgent installed\"\n}")
+    let with_host = expect_project(true, LaunchctlResult { success: true, stdout: "state = running", stderr: "" }, .Some("{\"state\":\"ready\",\"diagnostics\":[\"bad\"],\"diagnostics_omitted\":1,\"plugins_omitted\":3}"))
+    assert(pretty_json(with_host) == "{\n  \"launch_agent_installed\": true,\n  \"launch_agent_loaded\": true,\n  \"launch_agent_running\": true,\n  \"host_running\": true,\n  \"host_state\": \"ready\",\n  \"diagnostics\": [\n    \"bad\"\n  ],\n  \"diagnostics_omitted\": 1,\n  \"plugins_omitted\": 3,\n  \"detail\": \"LaunchAgent loaded; Barman host responding; host is running with errors\"\n}")
+}

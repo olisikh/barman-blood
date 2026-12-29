@@ -78,7 +78,7 @@
           ${bloodToolchain}/blood --frozen check
           ${bloodToolchain}/blood --frozen test
           mkdir -p "$out/bin"
-          ${bloodToolchain}/blood --frozen build barman_blood.main -o "$out/bin/barman"
+          ${bloodToolchain}/blood --frozen build barman.main -o "$out/bin/barman"
           ln -s barman "$out/bin/barman-blood"
           app="$out/Applications/Barman.app"
           mkdir -p "$app/Contents/MacOS"
@@ -138,7 +138,7 @@ PLIST
           ${bloodToolchain}/blood pkg lock --offline
           ${bloodToolchain}/blood --frozen check
           mkdir -p "$out/bin"
-          ${bloodToolchain}/blood --frozen build barman_blood.main --target x86_64-apple-darwin -o "$out/bin/barman"
+          ${bloodToolchain}/blood --frozen build barman.main --target x86_64-apple-darwin -o "$out/bin/barman"
           mkdir -p "$out/lib"
           cp ${luaX86}/lib/liblua.dylib "$out/lib/liblua.dylib"
           install_name_tool -add_rpath "$out/lib" "$out/bin/barman"

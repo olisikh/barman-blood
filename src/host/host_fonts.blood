@@ -1,0 +1,46 @@
+namespace barman.host_fonts
+
+fn lower_ascii(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = std.text.byte(value, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+fn is_font_path(path: str) -> bool {
+    let dot: i64 = -1
+    for i in 0..path.len() {
+        if std.text.byte(path, i) == '.' { dot = i.to_i64() }
+    }
+    if dot < 0 { return false }
+    let ext = lower_ascii(path[(dot + 1).to_u64()..].clone())
+    ext == "ttf" || ext == "otf" || ext == "ttc"
+}
+
+fn collect_font_files(directory: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(directory) catch { _ => return }
+    for entry in entries {
+        if entry.kind is .Symlink { continue }
+        let path = std.path.join(directory.clone(), entry.name.clone())
+        if entry.kind is .Dir {
+            collect_font_files(path, mut out)
+        } else if entry.kind is .File && is_font_path(path.clone()) {
+            out.push(path)
+        }
+    }
+}
+
+/// Register supported files under successful packages on the AppKit thread.
+pub fn register_package_fonts(packages: [barman.local_inspection.PackageInfo]) needs { std.sys.Fs, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let files: Vec<str> = []
+    for package in packages {
+        if package.error is .None {
+            collect_font_files(package.path, mut files)
+        }
+    }
+    for path in files {
+        let _ = barman.appkit_bar.register_font_file(path)
+    }
+}

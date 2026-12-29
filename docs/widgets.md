@@ -1,0 +1,39 @@
+# Build a widget
+
+A widget is an item exported by a Lua plugin. The plugin package is a directory containing `plugin.toml` and a Lua entry point, `init.lua` by default. Start with the [clock example](../examples/clock): its [manifest](../examples/clock/plugin.toml) sets the plugin ID and defaults; its [Lua code](../examples/clock/init.lua) declares `time` and updates it on every tick.
+
+## Run the clock without touching your bar
+
+Build `./barman` using the [development commands](../README.md#build-and-test), then run this from the repository root in a macOS GUI session. Press Ctrl-C to stop the foreground host.
+
+```sh
+(
+  work=$(mktemp -d /tmp/barman-clock.XXXXXX) || exit 1
+  trap 'rm -rf "$work"' EXIT
+  mkdir "$work/home" "$work/cache"
+  cp -R examples/clock "$work/clock"
+  cat > "$work/config.toml" <<'TOML'
+packages = ["./clock"]
+
+[layout]
+left = ["clock.time"]
+
+[plugins.clock]
+format = "%H:%M"
+TOML
+  export HOME="$work/home" XDG_CACHE_HOME="$work/cache"
+  ./barman config check --config "$work/config.toml" &&
+    ./barman server run --config "$work/config.toml"
+)
+```
+
+Relative package sources resolve from the config file's directory. Layout positions use a qualified ID (`plugin_id.item_id`); callback updates use the plugin-local ID (`time`).
+
+## Read and update widget state
+
+- Return a table with `items`; each item declares an `id` and `content`, for example `{ type = "text", text = "Ready" }`. The plugin can populate `items` in `init(config, context)` before the host reads it.
+- `config` merges `[defaults]` from the manifest with `[plugins.<plugin_id>]` from the bar configuration. `context` includes the package and cache directories, a monotonic clock, and `run(command)` for shell commands. Load only trusted plugins: Lua code can run commands and access local files. `config check` and other declaration inspection commands can execute `init`, too.
+- `on_event(event)` sees host events including `tick` and any enabled `animation` events. Return `nil` for no changes, or an array of partial updates: `{{ id = "time", content = { type = "text", text = "Ready" } }}`. Event and return values are checked in [`plugin_runtime`](../src/plugins/plugin_runtime.blood) and [`content_model`](../src/model/content_model.blood).
+- For a tiling-manager widget, read workspace state via the manager's local interface and turn it into items or content. Keep queries short: callbacks run on the host's AppKit thread. Route clicks through item handlers and use IDs for stable interaction targets. Keep manager-specific commands in the plugin; the bar host doesn't need to know about the manager.
+
+Run [`scripts/check-host-smoke ./barman`](../scripts/check-host-smoke) to exercise the example through the live host, including tick dispatch and reload.

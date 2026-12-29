@@ -1,0 +1,789 @@
+namespace barman.bar_interaction
+
+@derive(std.Eq)
+pub struct Selection {
+    pub panel: u64
+    pub item: str
+    pub node_id: Option<str>
+    pub action: Option<str>
+}
+
+@derive(std.Eq)
+pub struct EventSpec {
+    pub kind: str
+    pub item: Option<str>
+    pub target: Option<str>
+    pub action: Option<str>
+    pub button: Option<u32>
+    pub modifiers: Vec<str>
+}
+
+pub enum Effect {
+    Dispatch(EventSpec)
+    TogglePopup(Selection)
+    OpenMenu { panel: u64, item: str }
+    ClosePopup
+    Redraw(Vec<str>)
+}
+
+pub enum Input {
+    PointerDown { x: f64, y: f64, modifiers: Vec<str> }
+    PointerUp { x: f64, y: f64, modifiers: Vec<str> }
+    PointerMove { x: f64, y: f64, modifiers: Vec<str> }
+    RightClick { x: f64, y: f64, modifiers: Vec<str> }
+    Key { key: str, modifiers: Vec<str> }
+    MenuSelect { panel: u64, item: str, action: str, modifiers: Vec<str> }
+}
+
+@derive(Copy, std.Eq)
+pub enum PanelKind { Bar, Popup }
+
+pub struct PlacedItem {
+    pub id: str
+    pub box_x: f64
+    pub box_width: f64
+    pub margin_top: f64
+    pub margin_bottom: f64
+    pub content_left: f64
+    pub content_top_inset: f64
+    pub nodes: Vec<barman.content_layout.NodePlacement>
+}
+
+pub struct Panel {
+    pub id: u64
+    pub kind: PanelKind
+    pub frame: barman.geometry.Rect
+    pub items: Vec<PlacedItem>
+}
+
+@derive(std.Eq)
+pub struct OpenPopup {
+    pub panel: u64
+    pub item: str
+    pub trigger: barman.content_model.PopupTrigger
+}
+
+@derive(std.Eq)
+pub struct MenuOpen {
+    pub panel: u64
+    pub item: str
+}
+
+pub struct State {
+    pub hovered: Option<Selection>
+    pub pressed: Option<Selection>
+    pub pressed_popup: Option<Selection>
+    pub hovered_popup: Option<Selection>
+    pub popup: Option<OpenPopup>
+    pub menu: Option<MenuOpen>
+}
+
+pub fn new_state() -> State {
+    State { hovered: .None, pressed: .None, pressed_popup: .None, hovered_popup: .None, popup: .None, menu: .None }
+}
+
+fn clone_opt_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+fn clone_selection(selection: Selection) -> Selection {
+    Selection {
+        panel: selection.panel,
+        item: selection.item.clone(),
+        node_id: clone_opt_str(selection.node_id),
+        action: clone_opt_str(selection.action),
+    }
+}
+
+fn clone_option_selection(value: Option<Selection>) -> Option<Selection> {
+    match value {
+        .Some(selection) => .Some(clone_selection(selection)),
+        .None => .None,
+    }
+}
+
+fn selection_eq(left: Selection, right: Selection) -> bool {
+    left.panel == right.panel && left.item == right.item && left.node_id == right.node_id && left.action == right.action
+}
+
+fn option_selection_eq(left: Option<Selection>, right: Option<Selection>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => selection_eq(a, b),
+            .None => false,
+        },
+        .None => right is .None,
+    }
+}
+
+fn rect_contains(rect: barman.geometry.Rect, x: f64, y: f64) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+fn panel_kind(panels: [Panel], id: u64) -> Option<PanelKind> {
+    for panel in panels {
+        if panel.id == id { return .Some(panel.kind) }
+    }
+    .None
+}
+
+fn pointer_in_kind(panels: [Panel], x: f64, y: f64, kind: PanelKind) -> bool {
+    for panel in panels {
+        if panel.kind == kind && rect_contains(panel.frame, x, y) { return true }
+    }
+    false
+}
+
+fn hit_panel(panel: Panel, local_x: f64, local_y: f64) -> Option<Selection> {
+    let surface_height = panel.frame.height
+    for item in panel.items {
+        let item_right = item.box_x + item.box_width
+        if local_x >= item.box_x && local_x < item_right && local_y >= item.margin_bottom && local_y < surface_height - item.margin_top {
+            let box_height = std.f64.max(surface_height - item.margin_top - item.margin_bottom, 0.0)
+            let content_x = local_x - item.box_x - item.content_left
+            let content_y = box_height - (local_y - item.margin_bottom) - item.content_top_inset
+            let node_id: Option<str> = .None
+            let action: Option<str> = .None
+            let node = barman.content_layout.hit_node(item.nodes.view_of(), content_x, content_y)
+            if node is .Some(found) {
+                node_id = found.id.clone()
+                action = found.action.clone()
+            }
+            return .Some(Selection { panel: panel.id, item: item.id.clone(), node_id, action })
+        }
+    }
+    .None
+}
+
+/// Hit test bar and popup panels using AppKit screen coordinates. Window-local
+/// points are converted to item border-box then content-top coordinates before
+/// selecting the deepest actionable node, matching the reference conversion.
+pub fn hit_test(panels: [Panel], screen_x: f64, screen_y: f64) -> Option<Selection> {
+    for panel in panels {
+        if rect_contains(panel.frame, screen_x, screen_y) {
+            let local_x = screen_x - panel.frame.x
+            let local_y = screen_y - panel.frame.y
+            let hit = hit_panel(panel, local_x, local_y)
+            if hit is .Some(selection) { return .Some(selection) }
+        }
+    }
+    .None
+}
+
+fn filter_hit(panels: [Panel], hit: Option<Selection>, kind: PanelKind) -> Option<Selection> {
+    if hit is .Some(selection) {
+        let matches = match panel_kind(panels, selection.panel) {
+            .Some(found) => found == kind,
+            .None => false,
+        }
+        if matches { return .Some(clone_selection(selection)) }
+    }
+    .None
+}
+
+fn find_item(items: [(str, barman.content_model.Item)], id: str) -> Option<barman.content_model.Item> {
+    for (qualified, item) in items {
+        if qualified == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+fn popup_trigger_of(item: barman.content_model.Item) -> Option<barman.content_model.PopupTrigger> {
+    if item.popup is .Some(popup) { return .Some(popup.trigger) }
+    .None
+}
+
+fn popup_same_item(popup: Option<OpenPopup>, item: str) -> bool {
+    if popup is .Some(open) { return open.item == item }
+    false
+}
+
+fn popup_info(popup: Option<OpenPopup>) -> Option<(u64, str)> {
+    if popup is .Some(open) { return .Some((open.panel, open.item.clone())) }
+    .None
+}
+
+fn owner_matches(hit: Option<Selection>, panel: u64, item: str) -> bool {
+    if hit is .Some(selection) { return selection.panel == panel && selection.item == item }
+    false
+}
+
+fn popup_press_selection(hit: Option<Selection>) -> Option<Selection> {
+    if hit is .Some(selection) {
+        if selection.node_id is .Some(_) { return .Some(clone_selection(selection)) }
+    }
+    .None
+}
+
+fn bar_release_matches(panels: [Panel], hit: Option<Selection>, selection: Selection) -> bool {
+    if filter_hit(panels, hit, .Bar) is .Some(released) { return selection_eq(released, selection) }
+    false
+}
+
+fn popup_release_matches(panels: [Panel], hit: Option<Selection>, selection: Selection) -> bool {
+    if filter_hit(panels, hit, .Popup) is .Some(released) { return selection_eq(released, selection) }
+    false
+}
+
+fn popup_hover_selection(panels: [Panel], hit: Option<Selection>, popup_open: bool) -> Option<Selection> {
+    if !popup_open { return .None }
+    if filter_hit(panels, hit, .Popup) is .Some(selection) {
+        if selection.node_id is .Some(_) { return .Some(selection) }
+    }
+    .None
+}
+
+fn dispatch_selection(selection: Selection, kind: str, button: Option<u32>, modifiers: Vec<str>) -> Effect {
+    Effect.Dispatch(EventSpec {
+        kind: kind.clone(),
+        item: .Some(selection.item.clone()),
+        target: clone_opt_str(selection.node_id),
+        action: clone_opt_str(selection.action),
+        button,
+        modifiers: modifiers.clone(),
+    })
+}
+
+fn push_redraw_id(mut ids: Vec<str>, id: str) {
+    if !id.is_empty() && !ids.contains(id.clone()) { ids.push(id.clone()) }
+}
+
+fn record_redraw(mut ids: Vec<str>, selection: Option<Selection>) {
+    if selection is .Some(found) { push_redraw_id(mut ids, found.item.clone()) }
+}
+
+fn finish_effects(move effects: Vec<Effect>, ids: Vec<str>) -> Vec<Effect> {
+    if !ids.is_empty() { effects.push(Effect.Redraw(ids.clone())) }
+    effects
+}
+
+/// Pure interaction step. Mutates the supplied state in place and returns the
+/// host effects to apply, preserving reference ordering and event payloads.
+pub fn step(mut state: State, input: Input, panels: [Panel], items: [(str, barman.content_model.Item)]) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    let redraw: Vec<str> = []
+    match input {
+        .PointerDown { x, y, modifiers: _ } => {
+            if state.menu is .Some(_) {
+                state.menu = .None
+                effects.push(Effect.ClosePopup)
+                return effects
+            }
+            let old_pressed = clone_option_selection(state.pressed)
+            let old_pressed_popup = clone_option_selection(state.pressed_popup)
+            let hit = hit_test(panels, x, y)
+            let inside_popup = pointer_in_kind(panels, x, y, .Popup)
+            let open_info = popup_info(state.popup)
+            if open_info is .Some(info) {
+                let on_owner = owner_matches(hit, info.0, info.1)
+                if !inside_popup && !on_owner {
+                    state.popup = .None
+                    state.pressed_popup = .None
+                    state.hovered_popup = .None
+                    effects.push(Effect.ClosePopup)
+                }
+            }
+            if inside_popup {
+                state.pressed = .None
+                state.pressed_popup = popup_press_selection(hit)
+            } else {
+                state.pressed_popup = .None
+                state.pressed = clone_option_selection(hit)
+            }
+            if !option_selection_eq(old_pressed, state.pressed) {
+                record_redraw(mut redraw, old_pressed)
+                record_redraw(mut redraw, state.pressed)
+            }
+            if !option_selection_eq(old_pressed_popup, state.pressed_popup) {
+                record_redraw(mut redraw, old_pressed_popup)
+                record_redraw(mut redraw, state.pressed_popup)
+            }
+            finish_effects(move effects, redraw)
+        },
+        .PointerUp { x, y, modifiers } => {
+            if state.menu is .Some(_) {
+                state.menu = .None
+                effects.push(Effect.ClosePopup)
+                return effects
+            }
+            let old_pressed = clone_option_selection(state.pressed)
+            let old_pressed_popup = clone_option_selection(state.pressed_popup)
+            let hit = hit_test(panels, x, y)
+            let pressed_popup = clone_option_selection(state.pressed_popup)
+            let pressed = clone_option_selection(state.pressed)
+            if pressed_popup is .Some(pressed_selection) {
+                state.pressed_popup = .None
+                if pressed_selection.node_id is .Some(_) && popup_release_matches(panels, hit, pressed_selection) {
+                    effects.push(dispatch_selection(pressed_selection, "click", .Some(1u32), modifiers.clone()))
+                }
+            } else if pressed is .Some(pressed_selection) {
+                state.pressed = .None
+                if bar_release_matches(panels, hit, pressed_selection) {
+                    effects.push(dispatch_selection(pressed_selection, "click", .Some(1u32), modifiers.clone()))
+                    let found = find_item(items, pressed_selection.item)
+                    if found is .Some(item) {
+                        let trigger = popup_trigger_of(item)
+                        if trigger is .Some(value) && value == .Click {
+                            effects.push(Effect.TogglePopup(clone_selection(pressed_selection)))
+                            let same = popup_same_item(state.popup, pressed_selection.item)
+                            if same {
+                                state.popup = .None
+                            } else {
+                                state.popup = .Some(OpenPopup { panel: pressed_selection.panel, item: pressed_selection.item.clone(), trigger: .Click })
+                            }
+                            state.pressed_popup = .None
+                            state.hovered_popup = .None
+                        }
+                    }
+                }
+            }
+            if !option_selection_eq(old_pressed, state.pressed) {
+                record_redraw(mut redraw, old_pressed)
+                record_redraw(mut redraw, state.pressed)
+            }
+            if !option_selection_eq(old_pressed_popup, state.pressed_popup) {
+                record_redraw(mut redraw, old_pressed_popup)
+                record_redraw(mut redraw, state.pressed_popup)
+            }
+            finish_effects(move effects, redraw)
+        },
+        .PointerMove { x, y, modifiers: _ } => {
+            let hit = hit_test(panels, x, y)
+            let old_hovered = clone_option_selection(state.hovered)
+            let new_hovered = filter_hit(panels, hit, .Bar)
+            if !option_selection_eq(old_hovered, new_hovered) {
+                if old_hovered is .Some(previous) {
+                    effects.push(dispatch_selection(previous, "hover_leave", .None, Vec.new<str>()))
+                }
+                if new_hovered is .Some(next) {
+                    effects.push(dispatch_selection(next, "hover_enter", .None, Vec.new<str>()))
+                }
+                state.hovered = clone_option_selection(new_hovered)
+                record_redraw(mut redraw, old_hovered)
+                record_redraw(mut redraw, state.hovered)
+            }
+            let old_popup_hover = clone_option_selection(state.hovered_popup)
+            let popup_open = state.popup is .Some(_)
+            let new_popup_hover = popup_hover_selection(panels, hit, popup_open)
+            if !option_selection_eq(old_popup_hover, new_popup_hover) {
+                if old_popup_hover is .Some(previous) {
+                    effects.push(dispatch_selection(previous, "hover_leave", .None, Vec.new<str>()))
+                }
+                if new_popup_hover is .Some(next) {
+                    effects.push(dispatch_selection(next, "hover_enter", .None, Vec.new<str>()))
+                }
+                state.hovered_popup = clone_option_selection(new_popup_hover)
+                record_redraw(mut redraw, old_popup_hover)
+                record_redraw(mut redraw, state.hovered_popup)
+            }
+            finish_effects(move effects, redraw)
+        },
+        .RightClick { x, y, modifiers } => {
+            if state.menu is .Some(_) {
+                state.menu = .None
+                effects.push(Effect.ClosePopup)
+                return effects
+            }
+            let hit = hit_test(panels, x, y)
+            let inside_popup = pointer_in_kind(panels, x, y, .Popup)
+            let open_info = popup_info(state.popup)
+            if open_info is .Some(info) {
+                let on_owner = owner_matches(hit, info.0, info.1)
+                if !inside_popup && !on_owner {
+                    state.popup = .None
+                    state.pressed_popup = .None
+                    state.hovered_popup = .None
+                    effects.push(Effect.ClosePopup)
+                }
+            }
+            if inside_popup {
+                let popup_selection = filter_hit(panels, hit, .Popup)
+                if popup_selection is .Some(selection) {
+                    if selection.node_id is .Some(_) {
+                        effects.push(dispatch_selection(selection, "right_click", .Some(2u32), modifiers.clone()))
+                    }
+                }
+                return finish_effects(move effects, redraw)
+            }
+            let bar_selection = filter_hit(panels, hit, .Bar)
+            if bar_selection is .Some(selection) {
+                let found = find_item(items, selection.item)
+                if found is .Some(item) {
+                    let trigger = popup_trigger_of(item)
+                    if trigger is .Some(value) && value == .RightClick {
+                        effects.push(Effect.TogglePopup(clone_selection(selection)))
+                        let same = popup_same_item(state.popup, selection.item)
+                        if same {
+                            state.popup = .None
+                        } else {
+                            state.popup = .Some(OpenPopup { panel: selection.panel, item: selection.item.clone(), trigger: .RightClick })
+                        }
+                        state.pressed_popup = .None
+                        state.hovered_popup = .None
+                    } else if !item.menu.is_empty() {
+                        effects.push(Effect.OpenMenu { panel: selection.panel, item: selection.item.clone() })
+                        state.menu = .Some(MenuOpen { panel: selection.panel, item: selection.item.clone() })
+                    } else {
+                        effects.push(dispatch_selection(selection, "right_click", .Some(2u32), modifiers.clone()))
+                    }
+                }
+            }
+            finish_effects(move effects, redraw)
+        },
+        .Key { key, modifiers: _ } => {
+            if key == "escape" || key == "esc" {
+                let menu_open = state.menu is .Some(_)
+                let popup_open = state.popup is .Some(_)
+                if menu_open || popup_open {
+                    state.menu = .None
+                    state.popup = .None
+                    state.pressed = .None
+                    state.pressed_popup = .None
+                    state.hovered_popup = .None
+                    effects.push(Effect.ClosePopup)
+                }
+            }
+            finish_effects(move effects, redraw)
+        },
+        .MenuSelect { panel: _, item, action, modifiers } => {
+            state.menu = .None
+            effects.push(Effect.Dispatch(EventSpec {
+                kind: "menu_action",
+                item: .Some(item.clone()),
+                target: .None,
+                action: .Some(action.clone()),
+                button: .Some(2u32),
+                modifiers: modifiers.clone(),
+            }))
+            finish_effects(move effects, redraw)
+        },
+    }
+}
+
+fn np(path: Vec<u64>, id: Option<str>, action: Option<str>, x: f64, top: f64, width: f64, height: f64) -> barman.content_layout.NodePlacement {
+    barman.content_layout.NodePlacement { path: path.clone(), x, top, width, height, id: id.clone(), action: action.clone() }
+}
+
+fn placed(id: str, box_x: f64, content_left: f64, content_top_inset: f64, nodes: Vec<barman.content_layout.NodePlacement>) -> PlacedItem {
+    PlacedItem { id: id.clone(), box_x, box_width: 40.0, margin_top: 0.0, margin_bottom: 0.0, content_left, content_top_inset, nodes: nodes.clone() }
+}
+
+fn bar_panel() -> Panel {
+    Panel {
+        id: 7,
+        kind: .Bar,
+        frame: barman.geometry.Rect { x: 100.0, y: 900.0, width: 400.0, height: 26.0 },
+        items: [
+            placed("clock.time", 10.0, 2.0, 1.0, [
+                np([], .Some("root"), .Some("open"), 0.0, 0.0, 36.0, 24.0),
+                np([0], .Some("child"), .Some("child_action"), 10.0, 5.0, 10.0, 10.0),
+            ]),
+            placed("music", 60.0, 0.0, 0.0, [np([], .Some("music_node"), .Some("play"), 0.0, 0.0, 40.0, 26.0)]),
+            placed("menu.item", 110.0, 0.0, 0.0, [np([], .Some("menu_root"), .Some("menu_node"), 0.0, 0.0, 40.0, 26.0)]),
+            placed("plain", 160.0, 0.0, 0.0, [np([], .Some("plain_node"), .Some("plain_action"), 0.0, 0.0, 40.0, 26.0)]),
+        ],
+    }
+}
+
+fn popup_panel() -> Panel {
+    Panel {
+        id: 8,
+        kind: .Popup,
+        frame: barman.geometry.Rect { x: 100.0, y: 800.0, width: 100.0, height: 50.0 },
+        items: [
+            placed("clock.time", 0.0, 0.0, 0.0, [
+                np([], .Some("popup_root"), .Some("popup_root_action"), 0.0, 0.0, 100.0, 50.0),
+                np([0], .Some("popup_node"), .Some("popup_action"), 20.0, 10.0, 40.0, 20.0),
+            ]),
+        ],
+    }
+}
+
+fn base_item(id: str) -> barman.content_model.Item {
+    barman.content_model.Item {
+        id: id.clone(),
+        position: .Right,
+        content: .Text { meta: barman.content_model.empty_meta(), text: "x" },
+        visible: true,
+        padding: 0,
+        foreground: .None,
+        background: .None,
+        display: .None,
+        style: barman.style_model.empty_style(),
+        states: Map.new<str, barman.style_model.Style>(),
+        state: .None,
+        menu: [],
+        popup: .None,
+    }
+}
+
+fn popup_for(trigger: barman.content_model.PopupTrigger) -> barman.content_model.Popup {
+    barman.content_model.Popup {
+        trigger,
+        placement: .Below,
+        content: .Text { meta: barman.content_model.empty_meta(), text: "popup" },
+        style: barman.style_model.empty_style(),
+        states: Map.new<str, barman.style_model.Style>(),
+        state: .None,
+    }
+}
+
+fn test_items() -> Vec<(str, barman.content_model.Item)> {
+    let clock = base_item("time")
+    clock.popup = .Some(popup_for(.Click))
+    let music = base_item("music")
+    music.popup = .Some(popup_for(.RightClick))
+    let menu = base_item("item")
+    menu.menu = [barman.content_model.MenuItemSpec { id: .Some("open"), title: .Some("Open"), separator: false, disabled: false, checked: false }]
+    let plain = base_item("plain")
+    let out: Vec<(str, barman.content_model.Item)> = []
+    out.push(("clock.time", clock.clone()))
+    out.push(("music", music.clone()))
+    out.push(("menu.item", menu.clone()))
+    out.push(("plain", plain.clone()))
+    out
+}
+
+fn has_dispatch(effects: [Effect], kind: str, item: str, target: Option<str>, action: Option<str>, button: Option<u32>) -> bool {
+    let expected_item: Option<str> = .Some(item.clone())
+    for effect in effects {
+        match effect {
+            .Dispatch(spec) => {
+                if spec.kind == kind && spec.item == expected_item && spec.target == target && spec.action == action && spec.button == button {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn has_dispatch_modifiers(effects: [Effect], kind: str, modifier: str) -> bool {
+    for effect in effects {
+        match effect {
+            .Dispatch(spec) => {
+                if spec.kind == kind && spec.modifiers.contains(modifier.clone()) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn has_toggle(effects: [Effect], item: str) -> bool {
+    for effect in effects {
+        match effect {
+            .TogglePopup(selection) => if selection.item == item { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn has_close(effects: [Effect]) -> bool {
+    for effect in effects {
+        match effect {
+            .ClosePopup => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn has_open_menu(effects: [Effect], item: str) -> bool {
+    for effect in effects {
+        match effect {
+            .OpenMenu { item: open_item, .. } => if open_item == item { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn redraw_ids(effects: [Effect]) -> Vec<str> {
+    for effect in effects {
+        match effect {
+            .Redraw(ids) => return ids.clone(),
+            _ => (),
+        }
+    }
+    []
+}
+
+fn has_dispatch_count(effects: [Effect]) -> u64 {
+    let count: u64 = 0
+    for effect in effects {
+        match effect {
+            .Dispatch(_) => count += 1,
+            _ => (),
+        }
+    }
+    count
+}
+
+fn expect_selection(value: Option<Selection>) -> Selection {
+    let .Some(selection) = value else { assert false; return Selection { panel: 0, item: "", node_id: .None, action: .None } }
+    clone_selection(selection)
+}
+
+fn expect_popup(value: Option<OpenPopup>) -> OpenPopup {
+    let .Some(popup) = value else { assert false; return OpenPopup { panel: 0, item: "", trigger: .Click } }
+    OpenPopup { panel: popup.panel, item: popup.item.clone(), trigger: popup.trigger }
+}
+
+fn expect_menu(value: Option<MenuOpen>) -> MenuOpen {
+    let .Some(menu) = value else { assert false; return MenuOpen { panel: 0, item: "" } }
+    MenuOpen { panel: menu.panel, item: menu.item.clone() }
+}
+
+test "hit test converts screen coordinates through item border box and deepest actionable node" {
+    let panels = [bar_panel()]
+    let selection = expect_selection(hit_test(panels, 127.0, 915.0))
+    assert selection.panel == 7
+    assert selection.item == "clock.time"
+    assert selection.node_id == .Some("child")
+    assert selection.action == .Some("child_action")
+    let root = expect_selection(hit_test(panels, 142.0, 905.0))
+    assert root.node_id == .Some("root") && root.action == .Some("open")
+    assert hit_test(panels, 50.0, 50.0) is .None
+    assert hit_test(panels, 155.0, 913.0) is .None
+}
+
+test "left click dispatches selection and toggles click popup" {
+    let panels = [bar_panel()]
+    let items = test_items()
+    let state = new_state()
+    let down = step(mut state, .PointerDown { x: 127.0, y: 915.0, modifiers: [] }, panels, items)
+    assert down.len() == 0 || !has_dispatch(down, "click", "clock.time", .Some("child"), .Some("child_action"), .Some(1u32))
+    let pressed = expect_selection(state.pressed)
+    assert pressed.item == "clock.time" && pressed.node_id == .Some("child")
+    let up = step(mut state, .PointerUp { x: 127.0, y: 915.0, modifiers: ["shift"] }, panels, items)
+    assert has_dispatch(up, "click", "clock.time", .Some("child"), .Some("child_action"), .Some(1u32))
+    assert has_dispatch_modifiers(up, "click", "shift")
+    assert has_toggle(up, "clock.time")
+    assert state.pressed is .None
+    let open = expect_popup(state.popup)
+    assert open.item == "clock.time" && open.trigger == .Click
+    let second_up = step(mut state, .PointerUp { x: 127.0, y: 915.0, modifiers: [] }, panels, items) // no press
+    assert has_dispatch_count(second_up) == 0
+    let _ = step(mut state, .PointerDown { x: 127.0, y: 915.0, modifiers: [] }, panels, items)
+    let toggle = step(mut state, .PointerUp { x: 127.0, y: 915.0, modifiers: [] }, panels, items)
+    assert has_toggle(toggle, "clock.time")
+    assert state.popup is .None
+    let _ = step(mut state, .PointerDown { x: 127.0, y: 915.0, modifiers: [] }, panels, items)
+    let moved = step(mut state, .PointerUp { x: 142.0, y: 905.0, modifiers: [] }, panels, items)
+    assert has_dispatch_count(moved) == 0 && state.pressed is .None
+}
+
+test "popup left click dispatches popup node selection and keeps popup open" {
+    let panels = [bar_panel(), popup_panel()]
+    let items = test_items()
+    let state = new_state()
+    state.popup = .Some(OpenPopup { panel: 7, item: "clock.time", trigger: .Click })
+    let _ = step(mut state, .PointerDown { x: 130.0, y: 835.0, modifiers: [] }, panels, items)
+    assert state.pressed is .None
+    let pressed = expect_selection(state.pressed_popup)
+    assert pressed.panel == 8 && pressed.item == "clock.time" && pressed.node_id == .Some("popup_node")
+    let up = step(mut state, .PointerUp { x: 130.0, y: 835.0, modifiers: ["ctrl"] }, panels, items)
+    assert has_dispatch(up, "click", "clock.time", .Some("popup_node"), .Some("popup_action"), .Some(1u32))
+    assert has_dispatch_modifiers(up, "click", "ctrl")
+    assert state.pressed_popup is .None
+    let open = expect_popup(state.popup)
+    assert open.item == "clock.time"
+}
+
+test "right click toggles right click popup opens menu or dispatches right_click" {
+    let panels = [bar_panel()]
+    let items = test_items()
+    let state = new_state()
+    let open = step(mut state, .RightClick { x: 180.0, y: 913.0, modifiers: [] }, panels, items)
+    assert has_toggle(open, "music")
+    assert has_dispatch_count(open) == 0
+    let open_popup = expect_popup(state.popup)
+    assert open_popup.item == "music" && open_popup.trigger == .RightClick
+    let close = step(mut state, .RightClick { x: 180.0, y: 913.0, modifiers: [] }, panels, items)
+    assert has_toggle(close, "music")
+    assert state.popup is .None
+    let menu = step(mut state, .RightClick { x: 230.0, y: 913.0, modifiers: [] }, panels, items)
+    assert has_open_menu(menu, "menu.item")
+    assert has_dispatch_count(menu) == 0
+    let open_menu = expect_menu(state.menu)
+    assert open_menu.item == "menu.item"
+    let selected = step(mut state, .MenuSelect { panel: 7, item: "menu.item", action: "open", modifiers: ["command"] }, panels, items)
+    assert has_dispatch(selected, "menu_action", "menu.item", .None, .Some("open"), .Some(2u32))
+    assert has_dispatch_modifiers(selected, "menu_action", "command")
+    assert state.menu is .None
+    let plain = step(mut state, .RightClick { x: 280.0, y: 913.0, modifiers: [] }, panels, items)
+    assert has_dispatch(plain, "right_click", "plain", .Some("plain_node"), .Some("plain_action"), .Some(2u32))
+    assert !has_toggle(plain, "plain") && !has_open_menu(plain, "plain")
+}
+
+test "outside click and escape close popup or menu" {
+    let panels = [bar_panel()]
+    let items = test_items()
+    let state = new_state()
+    state.popup = .Some(OpenPopup { panel: 7, item: "clock.time", trigger: .Click })
+    let closed = step(mut state, .PointerDown { x: 50.0, y: 50.0, modifiers: [] }, panels, items)
+    assert has_close(closed)
+    assert state.popup is .None
+    state.popup = .Some(OpenPopup { panel: 7, item: "clock.time", trigger: .Click })
+    let owner = step(mut state, .PointerDown { x: 142.0, y: 905.0, modifiers: [] }, panels, items)
+    assert !has_close(owner)
+    assert state.popup is .Some(_)
+    let pressed = expect_selection(state.pressed)
+    assert pressed.item == "clock.time"
+    state.menu = .Some(MenuOpen { panel: 7, item: "menu.item" })
+    let menu_closed = step(mut state, .PointerDown { x: 50.0, y: 50.0, modifiers: [] }, panels, items)
+    assert has_close(menu_closed)
+    assert state.menu is .None
+    state.popup = .Some(OpenPopup { panel: 7, item: "clock.time", trigger: .Click })
+    state.menu = .Some(MenuOpen { panel: 7, item: "menu.item" })
+    let escaped = step(mut state, .Key { key: "escape", modifiers: [] }, panels, items)
+    assert has_close(escaped)
+    assert state.popup is .None && state.menu is .None
+}
+
+test "hover move emits enter leave and redraw with node targets" {
+    let panels = [bar_panel()]
+    let items = test_items()
+    let state = new_state()
+    let enter = step(mut state, .PointerMove { x: 127.0, y: 915.0, modifiers: [] }, panels, items)
+    assert has_dispatch(enter, "hover_enter", "clock.time", .Some("child"), .Some("child_action"), .None)
+    assert redraw_ids(enter) == ["clock.time"]
+    let hovered = expect_selection(state.hovered)
+    assert hovered.node_id == .Some("child")
+    let same = step(mut state, .PointerMove { x: 127.0, y: 915.0, modifiers: [] }, panels, items)
+    assert same.len() == 0
+    let moved = step(mut state, .PointerMove { x: 142.0, y: 905.0, modifiers: [] }, panels, items)
+    assert has_dispatch(moved, "hover_leave", "clock.time", .Some("child"), .Some("child_action"), .None)
+    assert has_dispatch(moved, "hover_enter", "clock.time", .Some("root"), .Some("open"), .None)
+    assert redraw_ids(moved) == ["clock.time"]
+    let hovered_root = expect_selection(state.hovered)
+    assert hovered_root.node_id == .Some("root")
+    let left = step(mut state, .PointerMove { x: 50.0, y: 50.0, modifiers: [] }, panels, items)
+    assert has_dispatch(left, "hover_leave", "clock.time", .Some("root"), .Some("open"), .None)
+    assert state.hovered is .None
+    assert redraw_ids(left) == ["clock.time"]
+}
+
+test "popup hover tracks popup nodes only when popup is open" {
+    let panels = [bar_panel(), popup_panel()]
+    let items = test_items()
+    let state = new_state()
+    let closed = step(mut state, .PointerMove { x: 130.0, y: 835.0, modifiers: [] }, panels, items)
+    assert closed.len() == 0
+    assert state.hovered_popup is .None
+    state.popup = .Some(OpenPopup { panel: 7, item: "clock.time", trigger: .Click })
+    let enter = step(mut state, .PointerMove { x: 130.0, y: 835.0, modifiers: [] }, panels, items)
+    assert has_dispatch(enter, "hover_enter", "clock.time", .Some("popup_node"), .Some("popup_action"), .None)
+    assert redraw_ids(enter) == ["clock.time"]
+    let popup_hovered = expect_selection(state.hovered_popup)
+    assert popup_hovered.panel == 8
+    let leave = step(mut state, .PointerMove { x: 130.0, y: 790.0, modifiers: [] }, panels, items)
+    assert has_dispatch(leave, "hover_leave", "clock.time", .Some("popup_node"), .Some("popup_action"), .None)
+    assert state.hovered_popup is .None
+}

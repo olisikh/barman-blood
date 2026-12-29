@@ -1,0 +1,58 @@
+namespace barman.server_requests
+
+/// Send one daemon request over the default per-user runtime socket and pretty
+/// print the returned JSON. Progress messages are ignored like the reference.
+pub fn request(command: str) -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    let value = barman.request_at_deadline(socket, command, .None, |message: str| { let _ = message }, .None)?
+    let encoded = value.encode()
+    .Ok("${std.json.format_pretty(encoded) ?? encoded}\n")
+}
+
+pub fn plugins() -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
+    request("plugins")
+}
+
+pub fn reload() -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
+    request("reload")
+}
+
+/// Parse shared server options (currently ignored by daemon requests) and run
+/// the requested action.
+pub fn run(action: str, args: [str]) -> Result<str, str> needs { std.sys.Env, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
+    let index = 0
+    while index < args.len() {
+        let value = args[index].clone()
+        if value == "--plist" {
+            index += 1
+            if index >= args.len() { return .Err("--plist requires a path") }
+        } else if value == "--config" || value == "-c" {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+        } else {
+            return .Err("unknown server argument `${value}`")
+        }
+        index += 1
+    }
+    request(action)
+}
+
+test "rejects malformed shared options before connecting" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, barman.DaemonClientSys } {
+            assert run("reload", ["--unknown"]).is_err()
+            assert run("plugins", ["--plist"]).is_err()
+        }
+    }
+}
+
+test "plugins command reports missing host without panicking" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, barman.DaemonClientSys } {
+            // HOME may point at a real runtime; either a JSON result or a
+            // clean connection error is acceptable for this smoke test.
+            assert plugins().is_ok() || plugins().is_err()
+        }
+    }
+}

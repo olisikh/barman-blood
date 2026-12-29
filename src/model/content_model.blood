@@ -1,0 +1,564 @@
+namespace barman.content_model
+
+pub const MAX_CONTENT_DEPTH: u64 = 8
+pub const MAX_CONTENT_LEAVES: u64 = 64
+pub const MAX_CONTENT_NODES: u64 = 256
+
+@derive(Copy, std.Eq)
+pub enum Position { Left, Center, Right }
+@derive(Copy, std.Eq)
+pub enum PopupTrigger { Hover, Click, RightClick }
+@derive(Copy, std.Eq)
+pub enum PopupPlacement { Below, Above }
+@derive(Copy, std.Eq)
+pub enum ContentAlign { Start, Center, End }
+@derive(std.Eq)
+pub enum Icon { Text(str), Structured(IconSpec) }
+@derive(Copy, std.Eq)
+pub enum IconKind { Glyph, SfSymbol }
+@derive(Copy, std.Eq)
+pub enum ImageFit { Contain, Cover, Fill, None, ScaleDown }
+
+@derive(std.Eq)
+pub struct IconSpec { pub kind: IconKind, pub value: str }
+@derive(std.Eq)
+pub struct NodeMeta {
+    pub id: Option<str>
+    pub action: Option<str>
+    pub style: barman.style_model.Style
+    pub states: Map<str, barman.style_model.Style>
+    pub state: Option<str>
+}
+@derive(std.Eq)
+pub enum Content {
+    Row { meta: NodeMeta, gap: Option<u32>, align: Option<ContentAlign>, children: Vec<Content> }
+    Column { meta: NodeMeta, gap: Option<u32>, align: Option<ContentAlign>, children: Vec<Content> }
+    Text { meta: NodeMeta, text: str }
+    Icon { meta: NodeMeta, icon: Icon }
+    Image { meta: NodeMeta, source: str, width: u32, height: u32, fit: ImageFit, template: bool }
+}
+@derive(std.Eq)
+pub struct MenuItemSpec { pub id: Option<str>, pub title: Option<str>, pub separator: bool, pub disabled: bool, pub checked: bool }
+@derive(std.Eq)
+pub struct Popup { pub trigger: PopupTrigger, pub placement: PopupPlacement, pub content: Content, pub style: barman.style_model.Style, pub states: Map<str, barman.style_model.Style>, pub state: Option<str> }
+@derive(std.Eq)
+pub struct Item {
+    pub id: str, pub position: Position, pub content: Content, pub visible: bool, pub padding: u32,
+    pub foreground: Option<str>, pub background: Option<str>, pub display: Option<str>, pub style: barman.style_model.Style,
+    pub states: Map<str, barman.style_model.Style>, pub state: Option<str>, pub menu: Vec<MenuItemSpec>, pub popup: Option<Popup>
+}
+
+pub fn empty_meta() -> NodeMeta { NodeMeta { id: .None, action: .None, style: barman.style_model.empty_style(), states: Map.new(), state: .None } }
+pub fn content_node_ids(content: Content) -> std.BTreeMap<str, bool> {
+    let ids = std.BTreeMap.new<str, bool>()
+    collect_node_ids(content, mut ids)
+    ids
+}
+
+fn collect_node_ids(content: Content, mut ids: std.BTreeMap<str, bool>) {
+    let meta = match content { .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta }
+    if meta.id is .Some(id) { ids.insert(id.clone(), true) }
+    match content {
+        .Row { children, .. } | .Column { children, .. } => for child in children { collect_node_ids(child, mut ids) },
+        _ => (),
+    }
+}
+
+pub fn validate_content(content: Content) -> Result<(), str> {
+    let ids = std.BTreeMap.new<str, bool>()
+    let leaves: u64 = 0
+    let nodes: u64 = 0
+    validate_node(content, 1, mut leaves, mut nodes, mut ids)
+}
+fn validate_node(content: Content, depth: u64, mut leaves: u64, mut nodes: u64, mut ids: std.BTreeMap<str, bool>) -> Result<(), str> {
+    if depth > MAX_CONTENT_DEPTH { return .Err("content nesting exceeds maximum depth 8") }
+    nodes += 1
+    if nodes > MAX_CONTENT_NODES { return .Err("content has more than 256 nodes") }
+    let meta = match content { .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta }
+    if meta.id is .Some(id) {
+        if id.trim().is_empty() { return .Err("node id must not be empty") }
+        if ids.contains(id) { return .Err("duplicate node id `${id}`") }
+        ids.insert(id.clone(), true)
+    }
+    if meta.action is .Some(v) && v.trim().is_empty() { return .Err("node action must not be empty") }
+    if meta.state is .Some(v) && v.trim().is_empty() { return .Err("node state must not be empty") }
+    if barman.style_model.validate_style(meta.style) is .Err(e) { return .Err(e) }
+    for name in meta.states.keys_view() {
+        if name.trim().is_empty() { return .Err("node state name must not be empty") }
+        if meta.states.get_view(name) is .Some(state) { if barman.style_model.validate_style(state) is .Err(e) { return .Err(e) } }
+    }
+    match content {
+        .Row { children, .. } | .Column { children, .. } => for child in children { validate_node(child, depth + 1, mut leaves, mut nodes, mut ids)? },
+        .Text { .. } => { leaves += 1; if leaves > MAX_CONTENT_LEAVES { return .Err("content has more than 64 leaves") } },
+        .Icon { icon, .. } => {
+            leaves += 1
+            if leaves > MAX_CONTENT_LEAVES { return .Err("content has more than 64 leaves") }
+            if icon is .Structured(spec) && spec.value.is_empty() { return .Err("content icon value is empty") }
+        },
+        .Image { source, width, height, .. } => {
+            leaves += 1
+            if leaves > MAX_CONTENT_LEAVES { return .Err("content has more than 64 leaves") }
+            if source.trim().is_empty() { return .Err("content image source is empty") }
+            if source.contains("://") { return .Err("content image source must be a local file path") }
+            if width == 0 { return .Err("content image width must be greater than 0") }
+            if height == 0 { return .Err("content image height must be greater than 0") }
+        }
+    }
+    .Ok(())
+}
+
+pub fn parse_content(value: toml.Value) -> Result<Content, str> {
+    if !is_table(value) { return .Err("content must be a table") }
+    check_fields(value.clone(), "content", ["type", "gap", "align", "children", "text", "icon", "source", "width", "height", "fit", "template", "id", "action", "style", "states", "state"])?
+    let kind = value.get_str("type") ?? return .Err("content.type is required")
+    let meta = match parse_meta(value.clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match kind {
+        "row" | "column" => {
+            if has_any(value, ["text", "icon", "source", "width", "height", "fit", "template"]) { return .Err("content `${kind}` only accepts gap, align and children") }
+            let gap = match optional_u32(value.clone(), "gap", "content.gap") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let align: Option<ContentAlign> = .None
+            if value.get("align") is .Some(v) { let .Str(s) = v else { return .Err("content.align must be a string") }; align = .Some(match parse_content_align(s) { .Ok(x) => x, .Err(e) => return .Err(e) }) }
+            let children = match parse_children(value.clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            if kind == "row" { .Ok(.Row { meta, gap, align, children }) } else { .Ok(.Column { meta, gap, align, children }) }
+        },
+        "text" => {
+            if has_any(value, ["gap", "align", "children", "icon", "source", "width", "height", "fit", "template"]) { return .Err("content `text` only accepts text and style") }
+            let text = value.get_str("text") ?? return .Err("content `text` requires `text`")
+            .Ok(.Text { meta, text })
+        },
+        "icon" => {
+            if has_any(value, ["gap", "align", "children", "text", "source", "width", "height", "fit", "template"]) { return .Err("content `icon` only accepts icon and style") }
+            let raw = value.get("icon") ?? return .Err("content `icon` requires `icon`")
+            let icon = match parse_icon(raw) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            .Ok(.Icon { meta, icon })
+        },
+        "image" => {
+            if has_any(value, ["gap", "align", "children", "text", "icon"]) { return .Err("content `image` only accepts source, width, height, fit, template and style") }
+            let source = value.get_str("source") ?? return .Err("content `image` requires `source`")
+            let width = match required_u32(value.clone(), "width", "image") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let height = match required_u32(value.clone(), "height", "image") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let fit = match parse_fit(value.clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let template = value.get_bool("template") ?? false
+            if value.get("template") is .Some(v) && value.get_bool("template").is_none() { return .Err("content.template must be a boolean") }
+            .Ok(.Image { meta, source, width, height, fit, template })
+        },
+        _ => .Err("unknown content type `${kind}`; expected row, column, text, icon or image"),
+    }
+}
+fn parse_meta(v: toml.Value) -> Result<NodeMeta, str> {
+    let meta = empty_meta()
+    meta.id = match optional_string(v.clone(), "id", "content.id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    meta.action = match optional_string(v.clone(), "action", "content.action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    meta.state = match optional_string(v.clone(), "state", "content.state") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if v.get("style") is .Some(x) { meta.style = match parse_style(x) { .Ok(style) => style, .Err(e) => return .Err("content.style: ${e}") } }
+    if v.get("states") is .Some(x) {
+        let .Table(entries) = x else { return .Err("content.states must be a table") }
+        for entry in entries { let style = match parse_style(entry.value) { .Ok(x) => x, .Err(e) => return .Err("content.states.${entry.key}: ${e}") }; meta.states.insert(entry.key.clone(), style) }
+    }
+    .Ok(meta)
+}
+fn parse_children(v: toml.Value) -> Result<Vec<Content>, str> {
+    let children: Vec<Content> = []
+    if v.get("children") is .Some(raw) {
+        let .Array(items) = raw else { return .Err("content.children must be an array") }
+        for child in items { children.push(parse_content(child)?) }
+    }
+    .Ok(children)
+}
+fn parse_icon(v: toml.Value) -> Result<Icon, str> {
+    if v is .Str(s) { return .Ok(.Text(s.clone())) }
+    if !is_table(v) { return .Err("content.icon must be a string or table") }
+    check_fields(v.clone(), "icon", ["kind", "value"])?
+    let value = v.get_str("value") ?? return .Err("content icon requires `value`")
+    let kind = IconKind.Glyph
+    if v.get("kind") is .Some(raw) { let .Str(s) = raw else { return .Err("content.icon.kind must be a string") }; kind = if s == "glyph" { .Glyph } else if s == "sf_symbol" { .SfSymbol } else { return .Err("content.icon.kind has an invalid variant") } }
+    .Ok(.Structured(IconSpec { kind, value }))
+}
+fn parse_content_align(s: str) -> Result<ContentAlign, str> { if s == "start" { .Ok(.Start) } else if s == "center" { .Ok(.Center) } else if s == "end" { .Ok(.End) } else { .Err("content.align has an invalid variant") } }
+fn parse_fit(v: toml.Value) -> Result<ImageFit, str> {
+    if v.get("fit") is .None { return .Ok(.Contain) }
+    let .Str(s) = v.get("fit").unwrap_or(.Bool(false)) else { return .Err("content.fit must be a string") }
+    if s == "contain" { .Ok(.Contain) } else if s == "cover" { .Ok(.Cover) } else if s == "fill" { .Ok(.Fill) } else if s == "none" { .Ok(.None) } else if s == "scale_down" { .Ok(.ScaleDown) } else { .Err("content.fit has an invalid variant") }
+}
+fn parse_style(v: toml.Value) -> Result<barman.style_model.Style, str> {
+    if !is_table(v) { return .Err("style must be a table") }
+    if check_fields(v.clone(), "style", ["font", "icon", "foreground", "background", "padding", "margin", "corner_radius", "border", "width", "height", "align", "gap"]) is .Err(e) { return .Err(e) }
+    let out = barman.style_model.empty_style()
+    if v.get("font") is .Some(x) { out.font = .Some(parse_font(x)?) }
+    if v.get("icon") is .Some(x) {
+        if !is_table(x.clone()) { return .Err("style.icon must be a table") }
+        check_fields(x.clone(), "style.icon", ["color", "font", "size"])?
+        let icon = barman.style_model.IconStyle { color: .None, font: .None, size: .None }
+        if x.get("color") is .Some(c) { let .Str(s) = c else { return .Err("style.icon.color must be a string") }; icon.color = .Some(s.clone()) }
+        if x.get("font") is .Some(f) { icon.font = .Some(parse_font(f)?) }
+        if x.get("size") is .Some(n) { match parse_u32_value(n, "style.icon.size") { .Ok(val) => icon.size = .Some(val), .Err(e) => return .Err(e) } }
+        out.icon = .Some(icon)
+    }
+    out.foreground = match optional_string(v.clone(), "foreground", "style.foreground") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    out.background = match optional_string(v.clone(), "background", "style.background") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if v.get("padding") is .Some(x) { out.padding = .Some(parse_insets(x, "style.padding")?) }
+    if v.get("margin") is .Some(x) { out.margin = .Some(parse_insets(x, "style.margin")?) }
+    out.width = match optional_u32(v.clone(), "width", "style.width") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    out.height = match optional_u32(v.clone(), "height", "style.height") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    out.gap = match optional_u32(v.clone(), "gap", "style.gap") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    out.corner_radius = match optional_u32(v.clone(), "corner_radius", "style.corner_radius") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if v.get("border") is .Some(x) {
+        if !is_table(x.clone()) { return .Err("style.border must be a table") }
+        check_fields(x.clone(), "style.border", ["color", "width"])?
+        let color = x.get_str("color") ?? return .Err("style.border.color is required")
+        let width = if x.get("width") is .Some(n) { match parse_u32_value(n, "style.border.width") { .Ok(v) => v, .Err(e) => return .Err(e) } } else { 1u32 }
+        out.border = .Some(barman.style_model.Border { color, width })
+    }
+    if v.get("align") is .Some(x) { let .Str(s) = x else { return .Err("style.align must be a string") }; out.align = .Some(if s == "left" { .Left } else if s == "center" { .Center } else if s == "right" { .Right } else { return .Err("style.align has an invalid variant") }) }
+    .Ok(out)
+}
+
+fn parse_u32_value(v: toml.Value, path: str) -> Result<u32, str> {
+    match v {
+        .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => .Ok(n.to_u32()),
+        .Int(_) => .Err("${path} must be an unsigned 32-bit integer"),
+        _ => .Err("${path} must be an integer"),
+    }
+}
+
+fn parse_font(v: toml.Value) -> Result<barman.style_model.FontSpec, str> {
+    if v is .Str(s) { return .Ok(.Name(s.clone())) }
+    if !is_table(v.clone()) { return .Err("font must be a string or table") }
+    check_fields(v.clone(), "font", ["family", "name", "size", "weight"])?
+    let out = barman.style_model.FontDetails { family: .None, name: .None, size: .None, weight: .None }
+    if v.get("family") is .Some(x) { let .Str(s) = x else { return .Err("font.family must be a string") }; out.family = .Some(s.clone()) }
+    if v.get("name") is .Some(x) { let .Str(s) = x else { return .Err("font.name must be a string") }; out.name = .Some(s.clone()) }
+    if v.get("weight") is .Some(x) { let .Str(s) = x else { return .Err("font.weight must be a string") }; out.weight = .Some(s.clone()) }
+    if v.get("size") is .Some(x) { match parse_u32_value(x, "font.size") { .Ok(n) => out.size = .Some(n), .Err(e) => return .Err(e) } }
+    .Ok(.Detailed(out))
+}
+
+fn parse_insets(v: toml.Value, path: str) -> Result<barman.style_model.Insets, str> {
+    if v is .Int(n) { let val = match parse_u32_value(v, path) { .Ok(x) => x, .Err(e) => return .Err(e) }; return .Ok(.Uniform(val)) }
+    if !is_table(v.clone()) { return .Err("${path} must be a nonnegative integer or table") }
+    check_fields(v.clone(), "insets", ["left", "right", "top", "bottom"])?
+    let out = barman.style_model.InsetEdges { left: .None, right: .None, top: .None, bottom: .None }
+    if v.get("left") is .Some(x) { match parse_u32_value(x, "${path}.left") { .Ok(n) => out.left = .Some(n), .Err(e) => return .Err(e) } }
+    if v.get("right") is .Some(x) { match parse_u32_value(x, "${path}.right") { .Ok(n) => out.right = .Some(n), .Err(e) => return .Err(e) } }
+    if v.get("top") is .Some(x) { match parse_u32_value(x, "${path}.top") { .Ok(n) => out.top = .Some(n), .Err(e) => return .Err(e) } }
+    if v.get("bottom") is .Some(x) { match parse_u32_value(x, "${path}.bottom") { .Ok(n) => out.bottom = .Some(n), .Err(e) => return .Err(e) } }
+    .Ok(.Edges(out))
+}
+
+pub fn parse_item(value: toml.Value) -> Result<barman.style_model.ItemConfig, str> {
+    if !is_table(value) { return .Err("item config must be a table") }
+    check_fields(value.clone(), "item", ["style", "states", "nodes", "popup"])?
+    let out = barman.style_model.empty_item()
+    if value.get("style") is .Some(v) { out.style = match parse_style(v) { .Ok(x) => x, .Err(e) => return .Err("item.style: ${e}") } }
+    if value.get("states") is .Some(v) { out.states = match parse_states(v) { .Ok(x) => x, .Err(e) => return .Err("item.states: ${e}") } }
+    if value.get("nodes") is .Some(v) { out.nodes = match parse_nodes(v) { .Ok(x) => x, .Err(e) => return .Err("item.nodes: ${e}") } }
+    if value.get("popup") is .Some(v) { out.popup = .Some(match parse_popup_config(v) { .Ok(x) => x, .Err(e) => return .Err("item.popup: ${e}") }) }
+    validate_item_config(out.clone())?
+    .Ok(out)
+}
+fn parse_popup_config(v: toml.Value) -> Result<barman.style_model.PopupConfig, str> {
+    check_fields(v.clone(), "popup", ["style", "states", "nodes"])?
+    let out = barman.style_model.empty_popup()
+    if v.get("style") is .Some(x) { out.style = parse_style(x)? }
+    if v.get("states") is .Some(x) { out.states = parse_states(x)? }
+    if v.get("nodes") is .Some(x) { out.nodes = parse_nodes(x)? }
+    validate_popup_config(out.clone())?
+    .Ok(out)
+}
+fn parse_states(v: toml.Value) -> Result<Map<str, barman.style_model.StateConfig>, str> {
+    let .Table(entries) = v else { return .Err("states must be a table") }
+    let out = Map.new<str, barman.style_model.StateConfig>()
+    for entry in entries {
+        check_fields(entry.value.clone(), "state", ["style"])?
+        let style = if entry.value.get("style") is .Some(x) { parse_style(x)? } else { barman.style_model.empty_style() }
+        out.insert(entry.key.clone(), barman.style_model.state(style))
+    }
+    .Ok(out)
+}
+fn parse_nodes(v: toml.Value) -> Result<Map<str, barman.style_model.NodeConfig>, str> {
+    let .Table(entries) = v else { return .Err("nodes must be a table") }
+    let out = Map.new<str, barman.style_model.NodeConfig>()
+    for entry in entries {
+        check_fields(entry.value.clone(), "node", ["style", "states"])?
+        let node = barman.style_model.empty_node()
+        if entry.value.get("style") is .Some(x) { node.style = parse_style(x)? }
+        if entry.value.get("states") is .Some(x) { node.states = parse_states(x)? }
+        validate_node_config(node.clone())?
+        out.insert(entry.key.clone(), node)
+    }
+    .Ok(out)
+}
+pub fn validate_item_config(c: barman.style_model.ItemConfig) -> Result<(), str> {
+    if barman.style_model.validate_style(c.style) is .Err(e) { return .Err(e) }
+    for name in c.states.keys_view() { if name.trim().is_empty() { return .Err("item state name must not be empty") }; if c.states.get_view(name) is .Some(state) && barman.style_model.validate_style(state.style) is .Err(e) { return .Err(e) } }
+    for key in c.nodes.keys_view() { if c.nodes.get_view(key) is .Some(node) { validate_node_config(node.clone())? } }
+    if c.popup is .Some(p) { validate_popup_config(p)? }
+    .Ok(())
+}
+pub fn validate_node_config(c: barman.style_model.NodeConfig) -> Result<(), str> {
+    if barman.style_model.validate_style(c.style) is .Err(e) { return .Err(e) }
+    for name in c.states.keys_view() { if name.trim().is_empty() { return .Err("node state name must not be empty") }; if c.states.get_view(name) is .Some(state) && barman.style_model.validate_style(state.style) is .Err(e) { return .Err(e) } }
+    .Ok(())
+}
+pub fn validate_popup_config(c: barman.style_model.PopupConfig) -> Result<(), str> {
+    if barman.style_model.validate_style(c.style) is .Err(e) { return .Err(e) }
+    for name in c.states.keys_view() { if name.trim().is_empty() { return .Err("popup state name must not be empty") }; if c.states.get_view(name) is .Some(state) && barman.style_model.validate_style(state.style) is .Err(e) { return .Err(e) } }
+    for key in c.nodes.keys_view() { if c.nodes.get_view(key) is .Some(node) { validate_node_config(node.clone())? } }
+    .Ok(())
+}
+
+fn is_table(v: toml.Value) -> bool { v is .Table(_) }
+fn has_any(v: toml.Value, names: [str]) -> bool { for n in names { if v.get(n) is .Some(_) { return true } }; false }
+fn check_fields(v: toml.Value, name: str, allowed: [str]) -> Result<(), str> {
+    let .Table(entries) = v else { return .Err("${name} must be a table") }
+    for entry in entries { let found = false; for a in allowed { if a == entry.key { found = true } }; if !found { return .Err("unknown field `${entry.key}` in ${name}") } }
+    .Ok(())
+}
+fn optional_string(v: toml.Value, key: str, path: str) -> Result<Option<str>, str> { if v.get(key) is .None { .Ok(.None) } else if v.get_str(key) is .Some(s) { .Ok(.Some(s)) } else { .Err("${path} must be a string") } }
+fn optional_u32(v: toml.Value, key: str, path: str) -> Result<Option<u32>, str> {
+    if v.get(key) is .None { return .Ok(.None) }
+    match v.get(key).unwrap_or(.Bool(false)) { .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => .Ok(.Some(n.to_u32())), .Int(_) => .Err("${path} must be an unsigned 32-bit integer"), _ => .Err("${path} must be an integer") }
+}
+fn required_u32(v: toml.Value, key: str, kind: str) -> Result<u32, str> {
+    if v.get(key) is .None { return .Err("content `${kind}` requires `${key}`") }
+    match optional_u32(v.clone(), key, "content.${key}") { .Ok(.Some(n)) => .Ok(n), .Ok(.None) => .Err("content `${kind}` requires `${key}`"), .Err(e) => .Err(e.clone()) }
+}
+
+fn parse_position(v: toml.Value) -> Result<Position, str> {
+    let .Str(s) = v else { return .Err("position must be a string") }
+    if s == "left" { .Ok(.Left) } else if s == "center" { .Ok(.Center) } else if s == "right" { .Ok(.Right) } else { .Err("position has an invalid variant") }
+}
+
+fn parse_menu(v: toml.Value) -> Result<Vec<MenuItemSpec>, str> {
+    let .Array { items } = v else { return .Err("menu must be an array") }
+    let out: Vec<MenuItemSpec> = []
+    for item in items {
+        if !is_table(item.clone()) { return .Err("menu entries must be tables") }
+        check_fields(item.clone(), "menu item", ["id", "title", "separator", "disabled", "checked"])?
+        let spec = MenuItemSpec { id: .None, title: .None, separator: false, disabled: false, checked: false }
+        spec.id = match optional_string(item.clone(), "id", "menu.id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        spec.title = match optional_string(item.clone(), "title", "menu.title") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        for key in ["separator", "disabled", "checked"] {
+            if item.get(key) is .Some(raw) {
+                let .Bool(flag) = raw else { return .Err("menu.${key} must be a boolean") }
+                if key == "separator" { spec.separator = flag } else if key == "disabled" { spec.disabled = flag } else { spec.checked = flag }
+            }
+        }
+        out.push(spec)
+    }
+    .Ok(out)
+}
+
+fn parse_popup(v: toml.Value) -> Result<Popup, str> {
+    if !is_table(v.clone()) { return .Err("popup must be a table") }
+    check_fields(v.clone(), "popup", ["trigger", "placement", "content", "style", "states", "state"])?
+    let trigger = PopupTrigger.Hover
+    if v.get("trigger") is .Some(x) { let .Str(s) = x else { return .Err("popup.trigger must be a string") }; trigger = if s == "hover" { .Hover } else if s == "click" { .Click } else if s == "right_click" { .RightClick } else { return .Err("popup.trigger has an invalid variant") } }
+    let placement = PopupPlacement.Below
+    if v.get("placement") is .Some(x) { let .Str(s) = x else { return .Err("popup.placement must be a string") }; placement = if s == "below" { .Below } else if s == "above" { .Above } else { return .Err("popup.placement has an invalid variant") } }
+    let content = if v.get("content") is .Some(x) { parse_content(x)? } else { Content.Row { meta: empty_meta(), gap: .None, align: .None, children: [] } }
+    let style = if v.get("style") is .Some(x) { parse_style(x)? } else { barman.style_model.empty_style() }
+    let states = Map.new<str, barman.style_model.Style>()
+    if v.get("states") is .Some(x) {
+        let .Table(entries) = x else { return .Err("popup.states must be a table") }
+        for entry in entries { states.insert(entry.key.clone(), parse_style(entry.value)?) }
+    }
+    let state = match optional_string(v.clone(), "state", "popup.state") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let out = Popup { trigger, placement, content, style, states, state }
+    validate_popup(out.clone())?
+    .Ok(out)
+}
+
+pub fn validate_popup(p: Popup) -> Result<(), str> {
+    validate_content(p.content.clone())?
+    barman.style_model.validate_style(p.style.clone())?
+    for name in p.states.keys_view() {
+        if name.trim().is_empty() { return .Err("popup state name must not be empty") }
+        if p.states.get_view(name) is .Some(style) { barman.style_model.validate_style(style.clone())? }
+    }
+    .Ok(())
+}
+
+/// Decode an item exported by a plugin or declared in a manifest fixture.
+pub fn parse_item_declaration(value: toml.Value) -> Result<Item, str> {
+    if !is_table(value.clone()) { return .Err("item must be a table") }
+    check_fields(value.clone(), "item", ["id", "position", "content", "visible", "padding", "foreground", "background", "display", "style", "states", "state", "menu", "popup"])?
+    let id = value.get_str("id") ?? return .Err("missing field `id`")
+    if id.is_empty() { return .Err("item id must not be empty") }
+    let position = if value.get("position") is .Some(x) { parse_position(x)? } else { Position.Right }
+    let content = match value.get("content") {
+        .Some(x) => parse_content(x)?,
+        .None => return .Err("missing field `content`"),
+    }
+    let visible = value.get_bool("visible") ?? true
+    if value.get("visible") is .Some(_) && value.get_bool("visible").is_none() { return .Err("item.visible must be a boolean") }
+    let padding = match optional_u32(value.clone(), "padding", "item.padding") { .Ok(x) => x ?? 0, .Err(e) => return .Err(e) }
+    let foreground = match optional_string(value.clone(), "foreground", "item.foreground") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let background = match optional_string(value.clone(), "background", "item.background") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let display = match optional_string(value.clone(), "display", "item.display") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let style = if value.get("style") is .Some(x) { parse_style(x)? } else { barman.style_model.empty_style() }
+    if barman.style_model.validate_style(style.clone()) is .Err(e) { return .Err(e) }
+    let states = Map.new<str, barman.style_model.Style>()
+    if value.get("states") is .Some(x) {
+        let .Table(entries) = x else { return .Err("item.states must be a table") }
+        for entry in entries { states.insert(entry.key.clone(), parse_style(entry.value)?) }
+    }
+    for name in states.keys_view() {
+        if name.trim().is_empty() { return .Err("item state name must not be empty") }
+        if states.get_view(name) is .Some(st) { barman.style_model.validate_style(st.clone())? }
+    }
+    let state = match optional_string(value.clone(), "state", "item.state") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let menu = if value.get("menu") is .Some(x) { parse_menu(x)? } else { [] }
+    let popup: Option<Popup> = .None
+    if value.get("popup") is .Some(x) { popup = .Some(parse_popup(x)?) }
+    let item = Item { id: id.clone(), position, content, visible, padding, foreground, background, display, style, states, state, menu, popup }
+    validate_content(item.content.clone())?
+    .Ok(item)
+}
+
+pub fn parse_item_declarations(value: toml.Value) -> Result<Vec<Item>, str> {
+    let .Array { items } = value else { return .Err("items must be an array") }
+    let out: Vec<Item> = []
+    let ids = std.BTreeMap.new<str, bool>()
+    for raw in items {
+        let item = parse_item_declaration(raw)?
+        if ids.contains(item.id) { return .Err("duplicate item id `${item.id}`") }
+        ids.insert(item.id.clone(), true)
+        out.push(item)
+    }
+    .Ok(out)
+}
+
+test "decode nested TOML content and preserve icon image options" {
+    let doc = toml.parse("type='row'
+gap=4
+children=[{type='text', text='hello', id='label'}, {type='icon', icon={kind='sf_symbol', value='star'}}]
+") ?? .Bool(false)
+    let parsed = parse_content(doc)
+    assert parsed.is_ok()
+    assert validate_content(parsed.unwrap_or(.Text { meta: empty_meta(), text: "" })).is_ok()
+}
+test "content deserialization applies shape required and unknown-field rules" {
+    let missing = toml.parse("type='text'\n") ?? .Bool(false)
+    assert parse_content(missing) == .Err("content `text` requires `text`")
+    let invalid = toml.parse("type='text'\ntext='x'\nextra=1\n") ?? .Bool(false)
+    assert parse_content(invalid) == .Err("unknown field `extra` in content")
+    let invalid = toml.parse("type='image'\nsource='x'\nwidth=1\nheight=1\ntext='x'\n") ?? .Bool(false)
+    assert parse_content(invalid) == .Err("content `image` only accepts source, width, height, fit, template and style")
+}
+@derive(std.Eq)
+pub enum DisplayUpdate {
+    Set(str)
+    Clear
+}
+
+@derive(std.Eq)
+pub struct ItemUpdate {
+    pub id: str,
+    pub position: Option<Position>,
+    pub content: Option<Content>,
+    pub visible: Option<bool>,
+    pub padding: Option<u32>,
+    pub foreground: Option<str>,
+    pub background: Option<str>,
+    pub display: Option<DisplayUpdate>,
+    pub style: Option<barman.style_model.Style>,
+    pub states: Option<Map<str, barman.style_model.Style>>,
+    pub state: Option<str>,
+    pub menu: Option<Vec<MenuItemSpec>>,
+    pub popup: Option<Popup>,
+}
+
+pub fn parse_update(value: toml.Value) -> Result<ItemUpdate, str> {
+    if !is_table(value.clone()) { return .Err("event update must be a table") }
+    check_fields(value.clone(), "item update", ["id", "position", "content", "visible", "padding", "foreground", "background", "display", "style", "states", "state", "menu", "popup"])?
+    let id = value.get_str("id") ?? return .Err("missing field `id`")
+    let position: Option<Position> = .None
+    if value.get("position") is .Some(x) { position = .Some(parse_position(x)?) }
+    let content: Option<Content> = .None
+    if value.get("content") is .Some(x) { content = .Some(parse_content(x)?) }
+    let visible: Option<bool> = .None
+    if value.get("visible") is .Some(x) {
+        let .Bool(flag) = x else { return .Err("item.visible must be a boolean") }
+        visible = .Some(flag)
+    }
+    let padding = match optional_u32(value.clone(), "padding", "item.padding") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let foreground = match optional_string(value.clone(), "foreground", "item.foreground") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let background = match optional_string(value.clone(), "background", "item.background") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let display: Option<DisplayUpdate> = .None
+    if value.get("display") is .Some(x) {
+        if x is .Bool { let .Bool(false) = x else { return .Err("display must be a selector or false") }; display = .Some(.Clear) }
+        else if x is .Str(_) { let .Str(s) = x else { return .Err("display must be a selector or false") }; display = .Some(.Set(s.clone())) }
+        else { return .Err("display must be a selector or false") }
+    }
+    let style: Option<barman.style_model.Style> = .None
+    if value.get("style") is .Some(x) { style = .Some(parse_style(x)?) }
+    let states: Option<Map<str, barman.style_model.Style>> = .None
+    if value.get("states") is .Some(x) {
+        let .Table(entries) = x else { return .Err("states must be a table") }
+        let map = Map.new<str, barman.style_model.Style>()
+        for entry in entries { map.insert(entry.key.clone(), parse_style(entry.value)?) }
+        states = .Some(map)
+    }
+    let state = match optional_string(value.clone(), "state", "item.state") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let menu: Option<Vec<MenuItemSpec>> = .None
+    if value.get("menu") is .Some(x) { menu = .Some(parse_menu(x)?) }
+    let popup: Option<Popup> = .None
+    if value.get("popup") is .Some(x) { popup = .Some(parse_popup(x)?) }
+    .Ok(ItemUpdate { id: id.clone(), position, content, visible, padding, foreground, background, display, style, states, state, menu, popup })
+}
+
+pub fn parse_updates(value: toml.Value) -> Result<Vec<ItemUpdate>, str> {
+    let .Array { items } = value else { return .Err("event updates must be an array") }
+    let out: Vec<ItemUpdate> = []
+    for item in items { out.push(parse_update(item)?) }
+    .Ok(out)
+}
+
+test "decodes item updates including display clear and selector" {
+    let update = toml.parse("id='time'\ndisplay='calendar'\ncontent={type='text',text='x'}\nstyle={foreground='#fff'}") ?? .Bool(false)
+    let parsed = parse_update(update)
+    assert parsed.is_ok()
+    let .Ok(value) = parsed else { return }
+    assert value.id == "time"
+    assert value.display is .Some(.Set(_))
+    let clear = toml.parse("id='time'\ndisplay=false\n") ?? .Bool(false)
+    assert parse_update(clear).is_ok()
+    let bad = toml.parse("id='time'\ndisplay=true\n") ?? .Bool(false)
+    assert parse_update(bad).is_err()
+    let invalid = toml.parse("id='time'\nextra=1\n") ?? .Bool(false)
+    assert parse_update(invalid).is_err()
+}
+
+test "decodes item declarations with style menu popup and visible defaults" {
+    let doc = toml.parse("id='clock'\n[content]\ntype='text'\ntext='12:00'\n[[menu]]\nseparator=true\n[[menu]]\nid='open'\ntitle='Open'\nchecked=true\n[popup]\ntrigger='click'\nplacement='above'\n[popup.content]\ntype='text'\ntext='details'\n") ?? .Bool(false)
+    let item = parse_item_declaration(doc)
+    assert item.is_ok()
+    let .Ok(value) = item else { return }
+    assert value.visible
+    assert value.position == Position.Right
+    assert value.menu.len() == 2
+    assert value.menu[0].separator
+    assert value.menu[1].title == .Some("Open")
+    assert value.popup is .Some(_)
+    let bad = toml.parse("id='x'\ncontent={type='text',text='x'}\nposition='top'\n") ?? .Bool(false)
+    assert parse_item_declaration(bad).is_err()
+}
+
+test "style decoder parses nested font icon insets and border" {
+    let value = toml.parse("font={family='SF',size=12}\nicon={color='#fff',size=10}\npadding={left=1,bottom=2}\nmargin=3\nborder={color='#000'}\n") ?? .Bool(false)
+    let parsed = parse_style(value)
+    assert parsed.is_ok()
+    let .Ok(style) = parsed else { return }
+    assert style.font is .Some(.Detailed(_))
+    assert style.padding is .Some(.Edges(_))
+    assert style.margin is .Some(.Uniform(3))
+    assert style.border is .Some(_)
+}
+
+test "item configuration decoder validates real TOML style and state patterns" {
+    let value = toml.parse("[style]\nforeground='#ffffff'\n[states.active.style]\nwidth=20\n[nodes.label.style]\nheight=12\n") ?? .Bool(false)
+    assert parse_item(value).is_ok()
+    let bad = toml.parse("[style]\nforeground='red'\n") ?? .Bool(false)
+    assert parse_item(bad).is_err()
+}

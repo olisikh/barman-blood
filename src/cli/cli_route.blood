@@ -1,0 +1,130 @@
+namespace barman
+
+/// CLI output before the entry point writes it to stdout or stderr.
+pub struct CommandResult {
+    pub message: str
+    pub exit_code: u8
+}
+
+priv fn error(message: str) -> CommandResult {
+    CommandResult { message: message.clone(), exit_code: 1 }
+}
+
+priv fn success(message: str) -> CommandResult {
+    CommandResult { message: message.clone(), exit_code: 0 }
+}
+
+@derive(Copy)
+enum ConfigAction { Path, Show, Check, View, Edit, LayoutShow, LayoutMove, LayoutSelect }
+
+@derive(Copy)
+enum PluginAction { Check, Install, Remove, Update }
+
+@derive(Copy)
+enum ServerAction { Start, Stop, Restart, Run, Reload, Plugins, Status, Install }
+
+@derive(Copy)
+enum Command {
+    Config(ConfigAction)
+    Plugin(PluginAction)
+    Server(ServerAction)
+}
+
+@derive(Copy)
+struct Route {
+    command: Command
+    options_start: u64
+}
+
+enum Routing { Execute(Route), Output(CommandResult) }
+
+/// Resolve the command path without reading config or acquiring OS/Lua services.
+/// Non-executing routes carry their final output (including successful help).
+fn route(args: [str]) -> Routing {
+    if args.is_empty() {
+        return .Output(error("usage: barman <config|plugin|server> [options]"))
+    }
+    let command = args[0]
+    match command {
+        "config" => {
+            if args.len() < 2 {
+                return .Output(error("usage: barman config <path|show|check|view|edit|layout> [options]"))
+            }
+            let action = args[1]
+            let parsed: ConfigAction = match action {
+                "path" => .Path,
+                "show" => .Show,
+                "check" => .Check,
+                "view" => .View,
+                "edit" => .Edit,
+                "layout" => {
+                    let layout: ConfigAction = if args.len() < 3 {
+                        return .Output(error("config `layout` is not implemented yet"))
+                    } else {
+                        match args[2] {
+                            "show" => .LayoutShow,
+                            "move" => .LayoutMove,
+                            "select" => .LayoutSelect,
+                            _ => return .Output(error("config `layout` is not implemented yet")),
+                        }
+                    }
+                    return .Execute(Route { command: .Config(layout), options_start: 3 })
+                },
+                _ => return .Output(error("unknown config action `$action`")),
+            }
+            .Execute(Route { command: .Config(parsed), options_start: 2 })
+        },
+        "plugin" | "plugins" => {
+            if args.len() < 2 {
+                return .Output(error("usage: barman plugin <install SOURCE|remove ID|update [ID] [--verbose]|check> [options]"))
+            }
+            let parsed: PluginAction = match args[1] {
+                "check" => .Check,
+                "install" => .Install,
+                "remove" => .Remove,
+                "update" => .Update,
+                _ => return .Output(error("plugin commands are not implemented yet")),
+            }
+            // Package commands consume their own verb along with the options.
+            .Execute(Route { command: .Plugin(parsed), options_start: 1 })
+        },
+        "server" => {
+            if args.len() < 2 {
+                return .Output(error("usage: barman server <run|start|status|plugins|reload|restart|stop|install> [options]"))
+            }
+            let parsed: ServerAction = match args[1] {
+                "help" | "--help" | "-h" => return .Output(success("usage: barman server <run|start|status|plugins|reload|restart|stop|install> [options]\nstart runs directly if no plist is installed; install writes the login LaunchAgent; start after install loads it\n")),
+                "start" => .Start,
+                "stop" => .Stop,
+                "restart" => .Restart,
+                "run" => .Run,
+                "reload" => .Reload,
+                "plugins" => .Plugins,
+                "status" => .Status,
+                "install" => .Install,
+                _ => return .Output(error("server commands are not implemented yet")),
+            }
+            .Execute(Route { command: .Server(parsed), options_start: 2 })
+        },
+        _ => .Output(error("unknown command `$command`")),
+    }
+}
+
+test "routing recognizes command paths and preserves each option offset" {
+    assert route(["config", "path", "-c", "file"]) is .Execute(Route { command: .Config(.Path), options_start: 2 })
+    assert route(["config", "layout", "select", "work"]) is .Execute(Route { command: .Config(.LayoutSelect), options_start: 3 })
+    assert route(["plugin", "install", "./clock"]) is .Execute(Route { command: .Plugin(.Install), options_start: 1 })
+    assert route(["plugins", "update", "clock"]) is .Execute(Route { command: .Plugin(.Update), options_start: 1 })
+    assert route(["server", "plugins"]) is .Execute(Route { command: .Server(.Plugins), options_start: 2 })
+}
+
+test "routing preserves help, missing command, and unknown command output" {
+    assert route([]) is .Output(CommandResult { message: "usage: barman <config|plugin|server> [options]", exit_code: 1 })
+    assert route(["nope"]) is .Output(CommandResult { message: "unknown command `nope`", exit_code: 1 })
+    assert route(["config", "bad"]) is .Output(CommandResult { message: "unknown config action `bad`", exit_code: 1 })
+    assert route(["config", "layout"]) is .Output(CommandResult { message: "config `layout` is not implemented yet", exit_code: 1 })
+    let .Output(help) = route(["server", "--help"]) else { assert false; return }
+    assert help.exit_code == 0
+    assert help.message.starts_with("usage: barman server")
+    assert help.message.ends_with("\n")
+}

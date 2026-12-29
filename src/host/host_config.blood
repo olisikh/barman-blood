@@ -1,0 +1,44 @@
+namespace barman.host_config
+
+pub struct PreparedConfig {
+    pub report: barman.local_inspection.Inspection
+    pub bar: barman.bar_config.BarConfig
+    pub theme: barman.style_model.Theme
+    pub item_configs: Vec<(str, barman.style_model.ItemConfig)>
+    pub entries: Vec<(str, Option<toml.Value>)>
+}
+
+/// Resolve a layered configuration and inspect its packages without opening
+/// native windows or retaining a live plugin runtime.
+pub fn load(config_path: str) -> Result<PreparedConfig, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let snapshot = barman.config_snapshot.snapshot_layered(config_path.clone())?
+    let user = match snapshot.user { .Some(text) => text, .None => "" }
+    let layered = barman.config_layers.parse_at(user, snapshot.defaults, config_path.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
+    let report = barman.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+    let bar = match barman.config_parse.parse_value(layered.value.get("bar")) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message.clone()),
+    }
+    let theme = match layered.value.get("theme") {
+        .Some(value) => barman.style_model.parse_theme(value)?,
+        .None => barman.style_model.empty_theme(),
+    }
+    let item_configs: Vec<(str, barman.style_model.ItemConfig)> = []
+    if layered.value.get("items") is .Some(raw_items) {
+        let .Table(entries) = raw_items else { return .Err("items must be a TOML table") }
+        for entry in entries {
+            let config = barman.content_model.parse_item(entry.value.clone())?
+            item_configs.push((entry.key.clone(), config))
+        }
+    }
+    let entries: Vec<(str, Option<toml.Value>)> = []
+    for report_pkg in report.package_reports.clone() {
+        if report_pkg.id is .Some(id) {
+            if report_pkg.error is .None {
+                entries.push((report_pkg.path.clone(), barman.local_inspection.plugin_settings(layered.value.clone(), id)))
+            }
+        }
+    }
+    .Ok(PreparedConfig { report, bar, theme, item_configs, entries })
+}

@@ -1,0 +1,393 @@
+namespace barman.plugin_install
+
+struct InstallArgs {
+    source: str
+    widgets: Vec<(str, str)>
+    config: Option<str>
+}
+
+fn parse_widget(value: str) -> Result<(str, str), str> {
+    let split: Option<u64> = .None
+    for i in 0..value.len() {
+        if std.text.byte(value, i) == '=' { split = .Some(i) }
+    }
+    let .Some(index) = split else { return .Err("--widget requires ITEM=SECTION") }
+    let id = value[0..index]
+    let section = value[index + 1..value.len()]
+    if id.is_empty() || (section != "left" && section != "center" && section != "right") {
+        return .Err("--widget requires a nonempty ITEM and left, center, or right SECTION")
+    }
+    .Ok((id.clone(), section.clone()))
+}
+
+fn parse_args(args: [str]) -> Result<InstallArgs, str> needs { std.sys.Env } {
+    let argument: Option<str> = .None
+    let config: Option<str> = .None
+    let widgets: Vec<(str, str)> = []
+    let verbose = false
+    let positional_only = false
+    let index = 1
+    while index < args.len() {
+        let value = args[index].clone()
+        if value == "--" && !positional_only {
+            positional_only = true
+        } else if (value == "--config" || value == "-c") && !positional_only {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+            config = .Some(args[index].clone())
+        } else if value == "--widget" && !positional_only {
+            index += 1
+            if index >= args.len() { return .Err("--widget requires ITEM=SECTION") }
+            widgets.push(parse_widget(args[index].clone())?)
+        } else if value == "--verbose" && !positional_only {
+            verbose = true
+        } else if (!value.starts_with("-") || positional_only) && argument.is_none() {
+            argument = .Some(value)
+        } else {
+            return .Err("unknown argument `${value}`")
+        }
+        index += 1
+    }
+    if verbose { return .Err("--verbose is only supported for `plugin update`") }
+    let .Some(source) = argument else { return .Err("plugin command requires a source or ID") }
+    .Ok(InstallArgs { source, widgets, config })
+}
+
+fn raw_value(value: toml.Value) -> str {
+    let out = ""
+    match value {
+        .Str { v } => out.push(toml.format_toml_string(v)),
+        .Int { v } => out.push("${v}"),
+        .Float { v } => out.push("${v}"),
+        .Bool { v } => out.push(if v { "true" } else { "false" }),
+        .DateTime { raw, .. } => out.push(raw),
+        .Array { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(raw_value(items[i].clone()))
+            }
+            out.push("]")
+        },
+        .Table { entries } => {
+            out.push("{ ")
+            for i in 0..entries.len() {
+                if i > 0 { out.push(", ") }
+                out.push(toml.format_toml_string(entries[i].key))
+                out.push(" = ")
+                out.push(raw_value(entries[i].value.clone()))
+            }
+            out.push(" }")
+        },
+    }
+    out
+}
+
+fn raw_array(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+
+fn trim_slash(source: str) -> str {
+    let end = source.len()
+    while end > 0 && std.text.byte(source, end - 1) == 47 { end -= 1 }
+    source[0..end].clone()
+}
+fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return false }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    let fd = std.os.unix_connect(socket) catch { _ => return false }
+    std.os.close_quiet(move fd)
+    true
+}
+
+fn resolve_source(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env } {
+    if source.starts_with("github:") || source.starts_with("git:") {
+        return .Err("Git package sources are not implemented yet")
+    }
+    if source == "~" || source.starts_with("~/") {
+        let .Some(home) = std.sys.Env.var("HOME") else { return .Err("cannot expand `~` because HOME is not set") }
+        if source == "~" { return .Ok(home) }
+        return .Ok(std.path.join(home, source[2..source.len()].clone()))
+    }
+    if source.starts_with("/") { return .Ok(source.clone()) }
+    let parent = std.path.parent(config_path) catch { NotFound => "." }
+    .Ok(std.path.join(parent, source))
+}
+
+fn unique(items: [str], needle: str) -> bool {
+    for item in items { if item == needle { return false } }
+    true
+}
+
+fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let config_path = match opts.config.clone() {
+        .Some(value) => value,
+        .None => barman.default_config_path()?,
+    }
+    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
+    let user_text = match snap.user { .Some(text) => text, .None => "" }
+    let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
+    // Parse existing package specs and reject duplicate declarations.
+    let specs: Vec<barman.package_spec.PackageSpec> = []
+    if layered.value.get("packages") is .Some(raw) {
+        let .Array { items } = raw else { return .Err("packages must be an array") }
+        for item in items {
+            match item {
+                .Str { v } => {
+                    if v == opts.source { return .Err("package `${opts.source}` is already declared") }
+                    specs.push(.Single(v.clone()))
+                },
+                .Table { .. } => {
+                    let source = item.get_str("source") ?? return .Err("missing field `source` in package")
+                    let .Some(plugin_values) = item.get("plugins") else { return .Err("missing field `plugins` in package") }
+                    let .Array { items: plist } = plugin_values else { return .Err("package.plugins must be an array") }
+                    let plugins: Vec<str> = []
+                    for p in plist {
+                        let .Str { v } = p else { return .Err("package.plugins entries must be strings") }
+                        plugins.push(v.clone())
+                    }
+                    specs.push(.Collection { source, plugins })
+                },
+                _ => return .Err("package must be a string or table"),
+            }
+        }
+    }
+    let git_prepared: Option<barman.git_packages.GitPrepared> = .None
+    let resolved = if opts.source.starts_with("github:") || opts.source.starts_with("git:") {
+        let prepared = barman.git_packages.prepare_install(config_path.clone(), opts.source.clone())?
+        let path = prepared.plugin_path.clone()
+        git_prepared = .Some(prepared)
+        match barman.package_sources.classify_install_source(opts.source.clone()) {
+            .Ok(.Single(value)) => {
+                for spec in specs {
+                    if spec is .Single { let .Single(existing) = spec else { continue }; if existing == value { return .Err("package `${value}` is already declared") } }
+                }
+                specs.push(.Single(value))
+            },
+            .Ok(.Collection { source: root, plugin_id }) => {
+                let root_trim = trim_slash(root.clone())
+                let found: Option<u64> = .None
+                for i in 0..specs.len() {
+                    if specs[i] is .Collection {
+                        let .Collection { source: existing, plugins: _ } = specs[i].clone() else { continue }
+                        if trim_slash(existing.clone()) == root_trim { found = .Some(i); break }
+                    }
+                }
+                match found {
+                    .Some(index) => {
+                        let .Collection { source: existing, plugins } = specs[index].clone() else { return .Err("invalid package spec") }
+                        if plugins.contains(plugin_id.clone()) { return .Err("collection `${root}` already selects plugin `${plugin_id}`") }
+                        plugins.push(plugin_id.clone())
+                        specs[index] = .Collection { source: existing, plugins }
+                    },
+                    .None => specs.push(.Collection { source: root, plugins: [plugin_id] }),
+                }
+            },
+            .Err(e) => return .Err(e.message),
+        }
+        path
+    } else {
+        let local = resolve_source(config_path.clone(), opts.source.clone())?
+        for spec in specs.clone() {
+            if spec is .Single {
+                let .Single(existing) = spec else { continue }
+                if existing == opts.source { return .Err("package `${opts.source}` is already declared") }
+            }
+        }
+        specs.push(.Single(opts.source.clone()))
+        local
+    }
+    let (_, manifest) = match barman.plugin_manifest.load(resolved.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot load plugin manifest in `${resolved}`"),
+    }
+    // Read optional plugin suggestion file config.toml.
+    let suggestion_path = std.path.join(resolved.clone(), "config.toml")
+    let suggestion_text: Option<str> = .None
+    if std.sys.Fs.exists(suggestion_path.clone()) ?? false {
+        suggestion_text = .Some(std.sys.Fs.read_text(suggestion_path.clone()) catch { _ => return .Err("cannot read `${suggestion_path}`") })
+    }
+    let settings = match manifest.defaults.clone() {
+        .None => toml.Value.Table { entries: [] },
+        .Some(.Table { .. }) => manifest.defaults.clone() ?? toml.Value.Table { entries: [] },
+        .Some(_) => return .Err("manifest defaults must be a table for seeding"),
+    }
+    let suggestion_layout: Option<toml.Value> = .None
+    if suggestion_text is .Some(text) {
+        let parsed = try { toml.parse(text.clone())? } catch { _ => return .Err("cannot read `${suggestion_path}`: invalid TOML") }
+        if !(parsed is .Table(_)) { return .Err("cannot read `${suggestion_path}`: expected a table") }
+        if parsed.get("plugins") is .Some(raw_plugins) {
+            let .Table(entries) = raw_plugins else { return .Err("suggested plugin settings must be a table") }
+            for entry in entries {
+                if entry.key != manifest.id { return .Err("suggestions cannot configure plugin `${entry.key}`") }
+                if !(entry.value is .Table(_)) { return .Err("suggested plugin settings must be a table") }
+                settings = barman.plugin_manifest.merge_settings(.Some(settings.clone()), .Some(entry.value.clone()))
+            }
+        }
+        if parsed.get("layout") is .Some(raw_layout) {
+            let .Table(entries) = raw_layout else { return .Err("invalid suggested layout") }
+            for entry in entries {
+                if entry.key != "left" && entry.key != "center" && entry.key != "right" { return .Err("invalid suggested layout") }
+            }
+            let (left, center, right) = (barman.config_layout.section(raw_layout.clone(), "left")?, barman.config_layout.section(raw_layout.clone(), "center")?, barman.config_layout.section(raw_layout.clone(), "right")?)
+            let prefix = "${manifest.id}."
+            let seen: Vec<str> = []
+            for items in [left.clone(), center.clone(), right.clone()] {
+                for item in items {
+                    if !item.starts_with(prefix) || item.len() == prefix.len() { return .Err("suggested layout item `${item}` does not belong to this plugin") }
+                    if !unique(seen, item) { return .Err("duplicate suggested layout item `${item}`") }
+                    seen.push(item.clone())
+                }
+            }
+            suggestion_layout = .Some(raw_layout.clone())
+        }
+    }
+    if layered.value.get("plugins") is .Some(raw_plugins) {
+        let .Table(entries) = raw_plugins else { return .Err("`plugins` must be a table") }
+        for entry in entries {
+            if entry.key == manifest.id {
+                if !(entry.value is .Table(_)) { return .Err("existing plugin settings must be a table") }
+                settings = barman.plugin_manifest.merge_settings(.Some(settings.clone()), .Some(entry.value.clone()))
+            }
+        }
+    }
+    // Validate plugin declaration after init with effective settings.
+    let declaration = barman.plugin_runtime.load_declaration(resolved, .Some(settings.clone()))?
+    let owned: Vec<str> = []
+    for item in declaration.items.clone() {
+        owned.push("${manifest.id}.${item.id}")
+    }
+    let placements: Vec<(str, str)> = []
+    if !opts.widgets.is_empty() {
+        for (raw_id, section) in opts.widgets {
+            let prefix = "${manifest.id}."
+            let qualified = if raw_id.starts_with(prefix) { raw_id.clone() } else { "${prefix}${raw_id}" }
+            if !owned.contains(qualified.clone()) { return .Err("widget `${qualified}` does not belong to plugin `${manifest.id}`") }
+            let seen = false
+            for (existing_id, _) in placements { if existing_id == qualified { seen = true } }
+            if seen { return .Err("widget `${qualified}` was selected more than once") }
+            placements.push((qualified.clone(), section.clone()))
+        }
+    } else if suggestion_layout is .Some(layout) {
+        let prefix = "${manifest.id}."
+        for section in ["left", "center", "right"] {
+            let items = barman.config_layout.section(layout.clone(), section)?
+            for item in items {
+                if !owned.contains(item.clone()) { return .Err("widget `${item}` does not belong to plugin `${manifest.id}`") }
+                placements.push((item.clone(), section.clone()))
+            }
+        }
+    } else {
+        for item in declaration.items {
+            let section = match item.position { .Left => "left", .Center => "center", .Right => "right" }
+            placements.push(("${manifest.id}.${item.id}", section.clone()))
+        }
+    }
+    // Append package spec.
+    let packages_raw = "["
+    for i in 0..specs.len() {
+        if i > 0 { packages_raw.push(", ") }
+        match specs[i] {
+            .Single(source) => packages_raw.push(toml.format_toml_string(source)),
+            .Collection { source, plugins } => {
+                packages_raw.push("{ source = ")
+                packages_raw.push(toml.format_toml_string(source))
+                packages_raw.push(", plugins = ")
+                packages_raw.push(raw_array(plugins))
+                packages_raw.push(" }")
+            },
+        }
+    }
+    packages_raw.push("]")
+    let edited = try { toml.set_value(user_text, "packages", packages_raw)? } catch { _ => return .Err("update packages failed") }
+    // Seed settings if table is non-empty.
+    let existing_settings: Option<toml.Value> = match layered.value.get("plugins") {
+        .Some(plugins) => match plugins.get(manifest.id.clone()) { .Some(value) => .Some(value.clone()), .None => .None },
+        .None => .None,
+    }
+    let edited = seed_table(edited, "plugins.\"${manifest.id}\"", settings, existing_settings)?
+    // Replace layout entries owned by this plugin with computed placements.
+    let old_left: Vec<str> = []
+    let old_center: Vec<str> = []
+    let old_right: Vec<str> = []
+    if layered.value.get("layout") is .Some(layout) {
+        old_left = barman.config_layout.section(layout.clone(), "left")?
+        old_center = barman.config_layout.section(layout.clone(), "center")?
+        old_right = barman.config_layout.section(layout, "right")?
+    }
+    let left: Vec<str> = []
+    let center: Vec<str> = []
+    let right: Vec<str> = []
+    for item in old_left { if !owned.contains(item.clone()) { left.push(item.clone()) } }
+    for item in old_center { if !owned.contains(item.clone()) { center.push(item.clone()) } }
+    for item in old_right { if !owned.contains(item.clone()) { right.push(item.clone()) } }
+    for (item, section) in placements {
+        if section == "left" { left.push(item.clone()) } else if section == "center" { center.push(item.clone()) } else { right.push(item.clone()) }
+    }
+    let edited = try { toml.set_value(edited, "layout.left", raw_array(left))? } catch { _ => return .Err("update layout.left failed") }
+    let edited = try { toml.set_value(edited, "layout.center", raw_array(center))? } catch { _ => return .Err("update layout.center failed") }
+    let edited = try { toml.set_value(edited, "layout.right", raw_array(right))? } catch { _ => return .Err("update layout.right failed") }
+    let new_layers = barman.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
+    if git_prepared is .None {
+        let _ = barman.local_inspection.inspect_config(config_path.clone(), new_layers.value)?
+    }
+    let mode = if snap.user is .Some(_) { let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }; 0o777 & std.sys.stat_mode(stat).to_u32() } else { 0o600 }
+    barman.config_layout_edit.publish_user_text(config_path, edited, mode)?
+    if git_prepared is .Some(prepared) {
+        let .Some(git) = git_prepared else { return .Err("missing git preparation") }
+        barman.git_packages.write_lock_file(git.lock_path, git.lock)?
+    }
+    if barman.host_reload.reload_if_running()? {
+        return .Ok("plugin installed and active host reloaded\n")
+    }
+    .Ok("plugin installed; Barman is not running\n")
+}
+
+
+fn seed_table(move mut_text: str, base_path: str, settings: toml.Value, existing: Option<toml.Value>) -> Result<str, str> {
+    let .Table { entries } = settings else { return .Ok(mut_text) }
+    for entry in entries.clone() {
+        let existing_value: Option<toml.Value> = match existing.clone() {
+            .Some(existing_table) => existing_table.get(entry.key.clone()),
+            .None => .None,
+        }
+        let path = "${base_path}.${toml.format_toml_string(entry.key.clone())}"
+        if existing_value is .Some(_) {
+            if entry.value is .Table(_) && existing_value is .Some(.Table { .. }) {
+                mut_text = seed_table(mut_text, path, entry.value.clone(), existing_value)?
+            }
+        } else if entry.value is .Table(_) {
+            mut_text = seed_table(mut_text, path, entry.value.clone(), .None)?
+        } else {
+            mut_text = try { toml.set_value(mut_text, path, raw_value(entry.value.clone()))? } catch { _ => return .Err("seed plugin settings failed") }
+        }
+    }
+    .Ok(mut_text)
+}
+
+
+pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let opts = parse_args(args)?
+    let running = barman.host_reload.is_running()
+    let result = install_command_impl(opts)
+    match result {
+        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
+        .Ok(value) => .Ok(value),
+    }
+}
+test "install argument parser rejects invalid options" {
+    provide { std.sys.Host } {
+        assert parse_args(["install"]).is_err()
+        assert parse_args(["install", "--widget", "bad", "x"]).is_err()
+        assert parse_args(["install", "--verbose", "x"]).is_err()
+        assert parse_args(["install", "--unknown"]).is_err()
+    }
+}

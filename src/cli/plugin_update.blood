@@ -1,0 +1,255 @@
+namespace barman.plugin_update
+
+struct UpdateArgs {
+    id: Option<str>
+    config: Option<str>
+    verbose: bool
+}
+
+fn parse_args(args: [str]) -> Result<UpdateArgs, str> needs { std.sys.Env } {
+    let argument: Option<str> = .None
+    let config: Option<str> = .None
+    let verbose = false
+    let widgets: u64 = 0
+    let positional_only = false
+    let index = 1
+    while index < args.len() {
+        let value = args[index].clone()
+        if value == "--" && !positional_only {
+            positional_only = true
+        } else if (value == "--config" || value == "-c") && !positional_only {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+            config = .Some(args[index].clone())
+        } else if value == "--widget" && !positional_only {
+            index += 1
+            if index >= args.len() { return .Err("--widget requires ITEM=SECTION") }
+            widgets += 1
+        } else if value == "--verbose" && !positional_only {
+            verbose = true
+        } else if (!value.starts_with("-") || positional_only) && argument.is_none() {
+            argument = .Some(value)
+        } else {
+            return .Err("unknown argument `${value}`")
+        }
+        index += 1
+    }
+    if widgets > 0 { return .Err("invalid plugin action or options") }
+    .Ok(UpdateArgs { id: argument, config, verbose })
+}
+
+fn parse_specs(value: toml.Value) -> Result<Vec<barman.package_spec.PackageSpec>, str> {
+    let specs: Vec<barman.package_spec.PackageSpec> = []
+    if value.get("packages") is .Some(raw) {
+        let .Array { items } = raw else { return .Err("packages must be an array") }
+        for item in items {
+            match item {
+                .Str { v } => specs.push(.Single(v.clone())),
+                .Table { .. } => {
+                    let source = item.get_str("source") ?? return .Err("missing field `source` in package")
+                    let .Some(plugins) = item.get("plugins") else { return .Err("missing field `plugins` in package") }
+                    let .Array { items: plist } = plugins else { return .Err("package.plugins must be an array") }
+                    let selected: Vec<str> = []
+                    for p in plist {
+                        let .Str { v } = p else { return .Err("package.plugins entries must be strings") }
+                        selected.push(v.clone())
+                    }
+                    specs.push(.Collection { source, plugins: selected })
+                },
+                _ => return .Err("package must be a string or table"),
+            }
+        }
+    }
+    .Ok(specs)
+}
+
+fn has_git_packages(specs: [barman.package_spec.PackageSpec]) -> bool {
+    let effective = barman.package_spec.effective_packages(specs)
+    for pkg in effective {
+        if pkg.source.starts_with("github:") || pkg.source.starts_with("git:") { return true }
+    }
+    false
+}
+
+
+fn short_rev(rev: str) -> str {
+    if rev.len() <= 7 { return rev.clone() }
+    rev[0..7].clone()
+}
+
+fn read_lock_revisions(config_path: str) -> std.Map<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let out = std.Map.new<str, str>()
+    let paths = match barman.package_sources.paths_for_config(config_path) {
+        .Ok(value) => value,
+        .Err(_) => return out,
+    }
+    if std.sys.Fs.exists(paths.lock.clone()) ?? false {
+        let text = std.sys.Fs.read_text(paths.lock.clone()) catch { _ => return out }
+        let parsed = barman.package_lock.parse(text)
+        if parsed is .Ok(lock) {
+            let .Ok(value) = parsed else { return out }
+            for entry in value.packages { out.insert(entry.0.clone(), entry.1.clone()) }
+        }
+    }
+    out
+}
+
+fn old_lock_rev(lock: std.Map<str, str>, repo_key: str) -> Option<str> {
+    if lock.lookup(repo_key.clone()) is .Some(rev) { return .Some(rev.clone()) }
+    if lock.lookup("${repo_key}.git") is .Some(rev) { return .Some(rev.clone()) }
+    .None
+}
+
+fn plugin_ids_for_repo(report: barman.local_inspection.Inspection, effective: [barman.package_spec.EffectivePackage], repo_key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..effective.len() {
+        if i >= report.plugin_ids.len() { continue }
+        match barman.package_sources.source(effective[i].source.clone()) {
+            .Ok(.Git { repo_key: key, .. }) => if key == repo_key { out.push(report.plugin_ids[i].clone()) },
+            _ => (),
+        }
+    }
+    out
+}
+
+fn progress_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { _ => () }
+}
+
+fn update_command_impl(opts: UpdateArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let config_path = match opts.config {
+        .Some(value) => value,
+        .None => barman.default_config_path()?,
+    }
+    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
+    let user_text = match snap.user { .Some(text) => text, .None => "" }
+    let layered = barman.config_layers.parse_at(user_text, snap.defaults.clone(), config_path.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
+    let specs = parse_specs(layered.value.clone())?
+    let effective = barman.package_spec.effective_packages(specs.view_of())
+    if opts.id is .Some(id) {
+        std.sys.Stdio.write_out("Preparing plugin update...\n") catch { _ => () }
+        let report = barman.local_inspection.inspect_config(config_path.clone(), layered.value)?
+        let plugin_index: Option<u64> = .None
+        for i in 0..report.plugin_ids.len() {
+            if report.plugin_ids[i] == id { plugin_index = .Some(i) }
+        }
+        let .Some(index) = plugin_index else {
+            return .Err("plugin `${id}` is not declared or its manifest cannot be read; run `barman plugin update` to refresh all Git packages")
+        }
+        std.sys.Stdio.write_out("Updating plugin `${id}`...\n") catch { _ => () }
+        if index >= effective.len() { return .Err("plugin `${id}` is not declared") }
+        let source = effective[index].source.clone()
+        let parsed = match barman.package_sources.source(source.clone()) {
+            .Ok(value) => value,
+            .Err(e) => return .Err(e.message),
+        }
+        match parsed {
+            .Local(_) => return .Err("package `${id}` is local and cannot be Git-updated"),
+            .Git { .. } => {
+                let old = old_lock_rev(read_lock_revisions(config_path.clone()), match barman.package_sources.source(source.clone()) { .Ok(.Git { repo_key, .. }) => repo_key, _ => "" })
+                let updated = barman.git_packages.prepare_update(config_path.clone(), source)?
+                if updated.cloned {
+                    progress_line("Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+                } else {
+                    progress_line("Using cached checkout for ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+                }
+                match old {
+                    .Some(prev) => if prev == updated.revision {
+                        progress_line("  `${id}` is up to date (${short_rev(prev)})\n")
+                    } else {
+                        progress_line("  `${id}` updated ${short_rev(prev)} -> ${short_rev(updated.revision.clone())}\n")
+                    },
+                    .None => progress_line("  `${id}` pinned at ${short_rev(updated.revision.clone())}\n"),
+                }
+                barman.git_packages.write_lock_file(updated.lock_path, updated.lock)?
+                progress_line("Validating updated configuration...\nPublishing updated plugin state...\n")
+                if barman.host_reload.reload_if_running()? {
+                    return .Ok("plugin updated and active host reloaded\n")
+                }
+                .Ok("plugin updated; Barman is not running\n")
+            },
+        }
+    } else {
+        if !has_git_packages(specs.view_of()) {
+            let _ = barman.local_inspection.inspect_config(config_path, layered.value)?
+            if barman.host_reload.reload_if_running()? {
+                return .Ok("Preparing plugin update...\nNo Git plugins to update; reloading configuration...\nValidating updated configuration...\nPublishing updated plugin state...\nplugin update sweep completed and active host reloaded\n")
+            }
+            return .Ok("Preparing plugin update...\nNo Git plugins to update; reloading configuration...\nValidating updated configuration...\nPublishing updated plugin state...\nplugin update sweep completed; Barman is not running\n")
+        }
+        let repos: Vec<(str, str)> = []
+        for pkg in effective {
+            let parsed = match barman.package_sources.source(pkg.source.clone()) {
+                .Ok(value) => value,
+                .Err(e) => return .Err(e.message),
+            }
+            match parsed {
+                .Local(_) => (),
+                .Git { repo_key, .. } => {
+                    let exists = false
+                    for (key, _) in repos { if key == repo_key { exists = true } }
+                    if !exists { repos.push((repo_key, pkg.source.clone())) }
+                },
+            }
+        }
+        progress_line("Preparing plugin update...\n")
+        for i in 0..repos.len() {
+            let (key, source) = repos[i].clone()
+            let latest = barman.git_packages.latest_revision(source.clone())?
+            let _ = latest
+        }
+        let before_report = barman.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+        let old_revs = read_lock_revisions(config_path.clone())
+        for i in 0..repos.len() {
+            let (key, source) = repos[i].clone()
+            let ids = plugin_ids_for_repo(before_report.clone(), effective.view_of(), key.clone())
+            if ids.len() == 1 {
+                progress_line("[${i + 1}/${repos.len()}] Updating plugin `${ids[0]}`...\n")
+            } else {
+                progress_line("[${i + 1}/${repos.len()}] Updating source `${key}` (${ids.len()} plugins)...\n")
+            }
+            let updated = barman.git_packages.prepare_update(config_path.clone(), source)?
+            if updated.cloned {
+                progress_line("Cloning ${updated.repo_key} at ${short_rev(updated.revision.clone())}...\nCached ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+            } else {
+                progress_line("Using cached checkout for ${updated.repo_key} at ${short_rev(updated.revision.clone())}\n")
+            }
+            let old = old_lock_rev(old_revs.clone(), updated.repo_key.clone())
+            for id in ids {
+                match old.clone() {
+                    .Some(prev) => if prev == updated.revision {
+                        progress_line("  `${id}` is up to date (${short_rev(prev)})\n")
+                    } else {
+                        progress_line("  `${id}` updated ${short_rev(prev)} -> ${short_rev(updated.revision.clone())}\n")
+                    },
+                    .None => progress_line("  `${id}` pinned at ${short_rev(updated.revision.clone())}\n"),
+                }
+            }
+            barman.git_packages.write_lock_file(updated.lock_path, updated.lock)?
+        }
+        progress_line("Validating updated configuration...\nPublishing updated plugin state...\n")
+        if barman.host_reload.reload_if_running()? {
+            return .Ok("plugin update sweep completed and active host reloaded\n")
+        }
+        .Ok("plugin update sweep completed; Barman is not running\n")
+    }
+}
+
+
+pub fn update_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let opts = parse_args(args)?
+    let running = barman.host_reload.is_running()
+    let result = update_command_impl(opts)
+    match result {
+        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
+        .Ok(value) => .Ok(value),
+    }
+}
+test "update parser accepts optional id and verbose" {
+    provide { std.sys.Host } {
+        assert parse_args(["update"]).is_ok()
+        assert parse_args(["update", "clock", "--verbose"]).is_ok()
+        assert parse_args(["update", "--unknown"]).is_err()
+    }
+}

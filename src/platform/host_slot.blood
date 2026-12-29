@@ -1,0 +1,177 @@
+namespace barman
+
+/// Holds the process-wide host lock without creating an IPC endpoint.
+pub linear enum HostSlot {
+    Held { fd: std.os.Fd }
+}
+
+/// Acquire the secure host slot under an isolated runtime directory.
+/// The caller supplies the path so tests and alternate state roots never touch HOME.
+/// The caller must ensure all parent path components are trusted; this primitive
+/// checks the final directory, but does not yet securely walk its ancestors.
+pub fn try_acquire_at(dir: str) -> Option<HostSlot> needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir_all(dir)?
+    let dir_stat = std.os.lstat(dir)?
+    let owner = std.os.current_euid() ?? { return fail std.os.Errno { code: std.os.EPERM } }
+    let dir_mode = std.sys.stat_mode(dir_stat)
+    if dir_mode & 0o170000 != 0o040000 || std.sys.stat_uid(dir_stat) != owner {
+        return fail std.os.Errno { code: std.os.EPERM }
+    }
+    let dir_fd = std.os.DirFd.open_dir_nofollow(dir)?
+    let opened = dir_fd.fstatat(".", 0) catch {
+        e => {
+            std.os.DirFd.close_quiet(move dir_fd)
+            fail e
+        }
+    }
+    if std.sys.stat_mode(opened) & 0o170000 != 0o040000 || std.sys.stat_uid(opened) != owner {
+        std.os.DirFd.close_quiet(move dir_fd)
+        return fail std.os.Errno { code: std.os.EPERM }
+    }
+    let dir_raw = std.os.DirFd.raw_fd(dir_fd)
+    std.os.fchmod(dir_raw, 0o700) catch {
+        e => {
+            std.os.DirFd.close_quiet(move dir_fd)
+            fail e
+        }
+    }
+    // Open relative to the verified directory descriptor so a path replacement
+    // cannot redirect the lock-file open to a different directory.
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let name = std.bytes.of_str("barman.lock")
+    let fd = dir_fd.open_at_bytes(name.view_of(), flags, 0o600) catch {
+        e => {
+            std.os.DirFd.close_quiet(move dir_fd)
+            fail e
+        }
+    }
+    std.os.DirFd.close_quiet(move dir_fd)
+    let metadata = fd.fstat() catch {
+        e => {
+            std.os.close_quiet(move fd)
+            fail e
+        }
+    }
+    let mode = std.sys.stat_mode(metadata)
+    if mode & 0o170000 != 0o100000 || std.sys.stat_uid(metadata) != owner {
+        std.os.close_quiet(move fd)
+        return fail std.os.Errno { code: std.os.EPERM }
+    }
+    std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), 0o600) catch {
+        e => {
+            std.os.close_quiet(move fd)
+            fail e
+        }
+    }
+    std.os.flock(fd, .ExclusiveNonBlocking) catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => {
+            std.os.close_quiet(move fd)
+            return .None
+        }
+        e => {
+            std.os.close_quiet(move fd)
+            fail e
+        }
+    }
+    .Some(.Held { fd })
+}
+
+/// Unlock explicitly before closing; the lock descriptor is close-on-exec.
+pub fn release(move slot: HostSlot) needs { std.os.Libc } fails { std.os.Errno } {
+    match move slot {
+        .Held { fd } => {
+            std.os.flock(fd, .Unlock) catch {
+                e => {
+                    std.os.close_quiet(move fd)
+                    fail e
+                }
+            }
+            std.os.close(move fd)?
+        },
+    }
+}
+
+test "contention does not create an endpoint and release permits reacquire" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let temp = std.r#test.TempDir.with_prefix("barman-slot")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.join("run")?
+            let .Some(first) = try_acquire_at(dir)? else { fail std.os.Errno { code: std.os.EAGAIN } }
+            let busy = try_acquire_at(dir) catch {
+                e => {
+                    release(move first)?
+                    fail e
+                }
+            }
+            release(move first) catch {
+                e => {
+                    match move busy {
+                        .None => (),
+                        .Some(extra) => release(move extra)?,
+                    }
+                    fail e
+                }
+            }
+            match move busy {
+                .None => (),
+                .Some(extra) => {
+                    release(move extra)?
+                    assert false
+                },
+            }
+            let dir_stat = std.os.lstat(dir)?
+            let lock_stat = std.os.lstat("${dir}/barman.lock")?
+            assert std.sys.stat_mode(dir_stat) & 0o777 == 0o700
+            assert std.sys.stat_mode(lock_stat) & 0o777 == 0o600
+            assert !std.os.exists("${dir}/barman.sock")?
+            let .Some(second) = try_acquire_at(dir)? else { fail std.os.Errno { code: std.os.EAGAIN } }
+            release(move second)?
+        }
+    }
+}
+
+test "lock symlink is rejected without following its target" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let temp = std.r#test.TempDir.with_prefix("barman-slot")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.join("run")?
+            let target = temp.join("target")?
+            std.os.mkdir_all(dir)?
+            let target_fd = std.os.open(target, std.os.O_WRONLY | std.os.O_CREAT, 0o600)?
+            std.os.close(move target_fd)?
+            std.os.symlink(target, "${dir}/barman.lock")?
+            let acquired = try_acquire_at(dir) catch { std.os.Errno { .. } => .None }
+            match move acquired {
+                .None => (),
+                .Some(extra) => {
+                    release(move extra)?
+                    assert false
+                },
+            }
+            assert std.os.exists(target)?
+        }
+    }
+}
+
+test "runtime directory symlink is rejected" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let temp = std.r#test.TempDir.with_prefix("barman-slot")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.join("link")?
+            let real = temp.join("real")?
+            std.os.mkdir_all(real)?
+            std.os.symlink(real, dir)?
+            let acquired = try_acquire_at(dir) catch { std.os.Errno { .. } => .None }
+            match move acquired {
+                .None => (),
+                .Some(extra) => {
+                    release(move extra)?
+                    assert false
+                },
+            }
+        }
+    }
+}

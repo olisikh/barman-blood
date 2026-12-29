@@ -1,0 +1,273 @@
+namespace barman.git_packages
+
+pub struct GitPrepared {
+    pub plugin_path: str,
+    pub repo_key: str,
+    pub revision: str,
+    pub cloned: bool,
+    pub lock_path: str,
+    pub lock: barman.package_lock.LockFile,
+}
+
+fn valid_revision(text: str) -> bool {
+    if text.len() != 40 { return false }
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+fn lock_revision(lock: barman.package_lock.LockFile, canonical: str) -> Result<(Option<str>, str), str> {
+    let legacy = "${canonical}.git"
+    let canonical_rev: Option<str> = .None
+    let legacy_rev: Option<str> = .None
+    for (key, revision) in lock.packages {
+        if key == canonical { canonical_rev = .Some(revision.clone()) }
+        if key == legacy { legacy_rev = .Some(revision.clone()) }
+    }
+    if canonical_rev is .Some(a) && legacy_rev is .Some(b) && a != b {
+        return .Err("lockfile pins conflicting revisions for `${canonical}` and `${legacy}`")
+    }
+    if canonical_rev is .Some(value) { return .Ok((.Some(value.clone()), canonical.clone())) }
+    if legacy_rev is .Some(value) { return .Ok((.Some(value.clone()), legacy.clone())) }
+    .Ok((.None, canonical.clone()))
+}
+
+fn read_lock(path: str) -> Result<(barman.package_lock.LockFile, bool), str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false {
+        let text = std.sys.Fs.read_text(path) catch { _ => return .Err("read ${path}: failed") }
+        let parsed = barman.package_lock.parse(text)?
+        if parsed.version != 1 { return .Err("unsupported package lock version ${parsed.version}") }
+        return .Ok((parsed, true))
+    }
+    .Ok((barman.package_lock.LockFile { version: 1, packages: [] }, false))
+}
+
+fn lock_with(lock: barman.package_lock.LockFile, key: str, revision: str) -> barman.package_lock.LockFile {
+    let packages: Vec<(str, str)> = []
+    let replaced = false
+    for entry in lock.packages {
+        if entry.0 == key { packages.push((key.clone(), revision.clone())); replaced = true }
+        else { packages.push(entry.clone()) }
+    }
+    if !replaced { packages.push((key.clone(), revision.clone())) }
+    barman.package_lock.LockFile { version: lock.version, packages }
+}
+
+fn was_success(output: std.sys.Output) -> bool {
+    match output.status { std.sys.Exit.Code { code } => code == 0, _ => false }
+}
+
+fn git_shell(move script: str, args: [str]) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    command.args.push("-c")
+    command.args.push(script)
+    command.args.push("barman-git")
+    for arg in args { command.args.push(arg.clone()) }
+    let output = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => return .Ok(output),
+        std.sys.IoError { .. } => return .Err("cannot execute git"),
+    }
+    .Ok(output)
+}
+
+fn remote_head(declaration: str, owner: str, repo: str) -> Result<str, str> needs { std.sys.Process } {
+    let url = "https://github.com/${owner}/${repo}.git"
+    let output = git_shell("GIT_TERMINAL_PROMPT=0 exec git ls-remote \"$1\" HEAD", [url])?
+    if !was_success(output) { return .Err("fetch ${declaration}: ${output.stderr.trim()}") }
+    let parts = output.stdout.trim().split("\t")
+    if parts.is_empty() { return .Err("Git source ${declaration} returned an invalid HEAD revision") }
+    let revision = parts[0].clone()
+    if !valid_revision(revision) { return .Err("Git source ${declaration} returned an invalid HEAD revision") }
+    .Ok(revision)
+}
+
+fn verify_checkout(root: str, revision: str, declaration: str) -> Result<(), str> needs { std.sys.Fs } {
+    let head_path = std.path.join(root, ".git/HEAD")
+    let head = std.sys.Fs.read_text(head_path) catch { _ => return .Err("verify checkout for ${declaration} failed") }
+    if head.trim() != revision { return .Err("verify checkout for ${declaration} failed") }
+    .Ok(())
+}
+
+fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let parsed = match barman.package_sources.source(declaration.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let .Git { repo_key, owner, repo, subdir, .. } = parsed else {
+        return .Err("package `${declaration}` is not a Git source")
+    }
+    let paths = match barman.package_sources.paths_for_config(config_path) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let (lock, _) = read_lock(paths.lock.clone())?
+    let (locked, lock_key) = lock_revision(lock.clone(), repo_key.clone())?
+    let revision = if !force_refresh {
+        match locked.clone() {
+            .Some(rev_value) => {
+                if !valid_revision(rev_value.clone()) { return .Err("invalid locked revision for ${declaration}") }
+                rev_value
+            },
+            .None => remote_head(repo_key.clone(), owner, repo)?,
+        }
+    } else {
+        remote_head(repo_key.clone(), owner, repo)?
+    }
+    let key = if locked is .Some(_) && !force_refresh { lock_key.clone() } else { repo_key.clone() }
+    let root = barman.package_sources.checkout_path(paths.cache.clone(), key.clone(), revision.clone())
+    let cloned = false
+    if std.sys.Fs.exists(root.clone()) ?? false {
+        verify_checkout(root.clone(), revision.clone(), declaration.clone())?
+    } else {
+        let _ = barman.launchd_install.ensure_owned_directory(paths.cache.clone())?
+        let parent = std.path.parent(root.clone()) catch { NotFound => return .Err("invalid checkout parent") }
+        let _ = barman.launchd_install.ensure_owned_directory(parent.clone())?
+        let tmp = std.path.join(parent.clone(), "stage-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+        std.os.mkdir(tmp.clone(), 0o700) catch { _ => return .Err("create staging directory `${tmp}` failed") }
+        let url = "https://github.com/${owner}/${repo}.git"
+        let clone = git_shell("GIT_TERMINAL_PROMPT=0 exec git clone --quiet --no-checkout -- \"$1\" \"$2\"", [url, tmp.clone()])?
+        if !was_success(clone) {
+            let _ = git_shell("/bin/rm -rf -- \"$1\"", [tmp])
+            return .Err("clone ${repo_key}: ${clone.stderr.trim()}")
+        }
+        let checkout = git_shell("GIT_TERMINAL_PROMPT=0 exec git -C \"$1\" checkout --quiet --detach \"$2\"", [tmp.clone(), revision.clone()])?
+        if !was_success(checkout) {
+            let _ = git_shell("/bin/rm -rf -- \"$1\"", [tmp])
+            return .Err("checkout ${declaration}: ${checkout.stderr.trim()}")
+        }
+        let verify = git_shell("GIT_TERMINAL_PROMPT=0 exec git -C \"$1\" rev-parse HEAD", [tmp.clone()])?
+        if !was_success(verify) || verify.stdout.trim() != revision {
+            let _ = git_shell("/bin/rm -rf -- \"$1\"", [tmp])
+            return .Err("verify staged revision for ${declaration} failed")
+        }
+        let _ = git_shell("/bin/chmod -R a-w \"$1\"", [tmp.clone()])
+        std.os.rename(tmp.clone(), root.clone()) catch {
+            _ => { let _ = git_shell("/bin/rm -rf -- \"$1\"", [tmp]); return .Err("publish checkout failed") },
+        }
+        cloned = true
+    }
+    let plugin_path = match barman.package_sources.plugin_path(root.clone(), declaration.clone(), subdir.view_of(), false) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let updated_lock = lock_with(lock, key, revision.clone())
+    .Ok(GitPrepared { plugin_path, repo_key: key, revision, cloned, lock_path: paths.lock, lock: updated_lock })
+}
+
+pub fn prepare_install(config_path: str, declaration: str) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    prepare_checkout(config_path, declaration, false)
+}
+
+pub fn prepare_update(config_path: str, declaration: str) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    prepare_checkout(config_path, declaration, true)
+}
+
+pub fn latest_revision(declaration: str) -> Result<str, str> needs { std.sys.Process } {
+    let parsed = match barman.package_sources.source(declaration.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let .Git { repo_key, owner, repo, .. } = parsed else { return .Err("package `${declaration}` is not a Git source") }
+    remote_head(repo_key, owner, repo)
+}
+
+pub fn write_lock_file(path: str, lock: barman.package_lock.LockFile) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let text = barman.package_lock.encode(lock)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch { _ => return .Err("write package lockfile `${path}` failed") }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = std.os.open(path, flags, 0) catch { _ => return .Err("open package lockfile `${path}` failed") }
+    std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), 0o600) catch {
+        _ => { std.os.close_quiet(move fd); return .Err("secure package lockfile `${path}` failed") }
+    }
+    std.os.close_quiet(move fd)
+    .Ok(())
+}
+
+/// Resolve a locked Git package to its cached checkout/plugin directory without
+/// network or cache mutation.
+pub fn resolve_readonly(config_path: str, declaration: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let parsed = match barman.package_sources.source(declaration.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let .Git { repo_key, owner: _, repo: _, subdir, .. } = parsed else {
+        return .Err("package `${declaration}` is not a Git source")
+    }
+    let paths = match barman.package_sources.paths_for_config(config_path) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    let lock = if std.sys.Fs.exists(paths.lock.clone()) ?? false {
+        let text = std.sys.Fs.read_text(paths.lock.clone()) catch { _ => return .Err("read ${paths.lock}: failed") }
+        let parsed_lock = barman.package_lock.parse(text)?
+        if parsed_lock.version != 1 { return .Err("unsupported package lock version ${parsed_lock.version}") }
+        parsed_lock
+    } else {
+        barman.package_lock.LockFile { version: 1, packages: [] }
+    }
+    let (revision, key) = lock_revision(lock, repo_key)?
+    let .Some(rev) = revision else { return .Err("Git source ${declaration} is not locked") }
+    if !valid_revision(rev) { return .Err("invalid locked revision for ${declaration}") }
+    let root = barman.package_sources.checkout_path(paths.cache, key, rev.clone())
+    let head_path = std.path.join(root.clone(), ".git/HEAD")
+    let head = std.sys.Fs.read_text(head_path) catch { _ => return .Err("verify checkout for ${declaration} failed") }
+    if head.trim() != rev { return .Err("verify checkout for ${declaration} failed") }
+    match barman.package_sources.plugin_path(root, declaration, subdir.view_of(), false) {
+        .Ok(value) => .Ok(value),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+/// Resolve either a local or locked Git package declaration.
+pub fn resolve_package(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let parsed = match barman.package_sources.source(source.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e.message),
+    }
+    match parsed {
+        .Local(_) => {
+            if source == "~" || source.starts_with("~/") {
+                let .Some(home) = std.sys.Env.var("HOME") else { return .Err("cannot expand `~` because HOME is not set") }
+                if source == "~" { return .Ok(home) }
+                return .Ok(std.path.join(home, source[2..source.len()].clone()))
+            }
+            if source.starts_with("/") { return .Ok(source.clone()) }
+            let parent = std.path.parent(config_path) catch { NotFound => "." }
+            .Ok(std.path.join(parent, source))
+        },
+        .Git { .. } => resolve_readonly(config_path, source),
+    }
+}
+
+test "locked checkout resolves verified git plugin path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("barman-git-locked")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = temp.join("config.toml")?
+        std.sys.write_text(config.clone(), "")?
+        let paths = barman.package_sources.paths_for_config(config.clone()) catch { _ => { assert false; return } }
+        let rev = "0123456789abcdef0123456789abcdef01234567"
+        let root = barman.package_sources.checkout_path(paths.cache.clone(), "git:github.com/owner/repo", rev)
+        std.os.mkdir_all(std.path.join(root.clone(), ".git"))?
+        std.os.mkdir_all(std.path.join(root.clone(), "plugin"))?
+        std.sys.write_text(std.path.join(root.clone(), ".git/HEAD"), rev)?
+        std.sys.write_text(paths.lock.clone(), "version = 1\n[packages.\"git:github.com/owner/repo\"]\nrevision = \"${rev}\"\n")?
+        let resolved = resolve_readonly(config, "github:owner/repo/plugin")
+        let expected = std.path.resolve(std.path.join(root, "plugin")) catch { _ => "" }
+        assert resolved == .Ok(expected)
+    }
+}
+
+test "missing git lock pin is reported" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("barman-git")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = temp.join("config.toml")?
+        std.sys.write_text(config.clone(), "")?
+        let result = resolve_readonly(config, "github:owner/repo/plugin")
+        assert result == .Err("Git source github:owner/repo/plugin is not locked")
+    }
+}

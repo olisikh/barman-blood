@@ -1,0 +1,196 @@
+namespace barman
+
+pub const PROTOCOL_VERSION: u64 = 1
+pub const MAX_FRAME: u64 = 4096
+
+pub struct Request {
+    pub version: u64
+    pub command: str
+    pub management_json: Option<str>
+}
+
+pub struct DecodeResult {
+    pub request: Option<Request>
+    pub error: Option<str>
+}
+
+// Encode one JSON request in the daemon protocol's four-byte big-endian frame.
+pub fn encode_request(command: str, management_json: Option<str>) -> Result<Vec<u8>, str> {
+    let json = std.json.Writer.new()
+    json.begin_object()
+    json.field_u64("version", PROTOCOL_VERSION)
+    json.field_str("command", command)
+    if management_json is .Some(raw) {
+        json.key("management")
+        json.raw(raw) catch { std.json.Bad { .. } => { return .Err("invalid management JSON") } }
+    }
+    json.end_object()
+    let body = json.finish()
+    let bytes = std.bytes.of_str(body)
+    if bytes.len() > MAX_FRAME {
+        return .Err("request exceeds 4096-byte frame limit")
+    }
+    let framed = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    framed.push_u32_be(bytes.len().to_u32())
+    framed.push_bytes(bytes.view_of())
+    .Ok(framed.into_vec())
+}
+
+// Decode one complete request frame. Extra bytes are rejected rather than silently
+// interpreted as another request. Management payloads are not yet schema-validated;
+// do not dispatch them until the typed management protocol has been implemented.
+pub fn decode_request_frame(frame: [u8]) -> DecodeResult {
+    if frame.len() < 4 {
+        return failure("read frame length: truncated frame prefix")
+    }
+    let length = (frame[0].to_u64() << 24) | (frame[1].to_u64() << 16) | (frame[2].to_u64() << 8) | frame[3].to_u64()
+    if length == 0 || length > MAX_FRAME {
+        return failure("request frame length is outside 1..=4096 bytes")
+    }
+    if frame.len() - 4 < length {
+        return failure("read request frame: truncated frame body")
+    }
+    if frame.len() - 4 > length {
+        return failure("request frame contains trailing bytes")
+    }
+    let body_bytes = frame[4..frame.len()]
+    let body = std.text.from_utf8_slice(body_bytes) catch {
+        std.Malformed { .. } => { return failure("invalid request JSON") }
+    }
+    let value = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => { return failure("invalid request JSON") }
+    }
+    if !value.is_object() {
+        return failure("invalid request JSON")
+    }
+    let version = value.get("version") catch { NotFound { .. } => { return failure("invalid request JSON") } }
+    let version = version.as_u64() ?? return failure("invalid request JSON")
+    if version > 4294967295 {
+        return failure("invalid request JSON")
+    }
+    let command = value.get("command") catch { NotFound { .. } => { return failure("invalid request JSON") } }
+    let command = command.as_str() ?? return failure("invalid request JSON")
+    // serde's deny_unknown_fields and duplicate-field checks are part of the wire contract.
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => { return failure("invalid request JSON") } }
+    let root = doc.root()
+    let saw_version = false
+    let saw_command = false
+    let saw_management = false
+    let fields = root.fields()
+    loop {
+        let .Some(field) = fields.next(root) else { break }
+        if field.key_eq("version") {
+            if saw_version { return failure("invalid request JSON") }
+            saw_version = true
+        } else if field.key_eq("command") {
+            if saw_command { return failure("invalid request JSON") }
+            saw_command = true
+        } else if field.key_eq("management") {
+            if saw_management { return failure("invalid request JSON") }
+            saw_management = true
+        } else {
+            return failure("invalid request JSON")
+        }
+    }
+    if !saw_version || !saw_command {
+        return failure("invalid request JSON")
+    }
+    let management: Option<str> = try {
+        let v = value.get("management")?
+        if v.is_null() { .None } else { .Some(v.encode()) }
+    } catch { NotFound { .. } => .None }
+    DecodeResult {
+        request: .Some(Request { version, command, management_json: management }),
+        error: .None,
+    }
+}
+
+pub fn validate_protocol(move request: Request) -> Result<Request, str> {
+    if request.version != PROTOCOL_VERSION {
+        return .Err("unsupported protocol version")
+    }
+    .Ok(request)
+}
+
+priv fn failure(move message: str) -> DecodeResult {
+    DecodeResult { request: .None, error: .Some(message) }
+}
+
+test "request frame uses four-byte big-endian length and protocol version one" {
+    let encoded = match encode_request("status", .None) {
+        .Ok(bytes) => bytes,
+        .Err(_) => { assert false; return },
+    }
+    assert encoded[0] == 0
+    assert encoded[1] == 0
+    assert encoded[2] == 0
+    assert encoded[3] == 32
+    let decoded = decode_request_frame(encoded.view_of())
+    let .Some(request) = decoded.request else { assert false; return }
+    assert request.version == 1
+    assert request.command == "status"
+    assert match validate_protocol(request) { .Ok(_) => true, .Err(_) => false }
+}
+
+test "reference oversized and unknown-field request cases are rejected" {
+    let oversized = std.bytes.Bytes.new()
+    oversized.push_u32_be(4097)
+    let rejected = decode_request_frame(oversized.view_of())
+    assert rejected.error == .Some("request frame length is outside 1..=4096 bytes")
+    let body = "{\"version\":1,\"command\":\"status\",\"extra\":1}"
+    let unknown = std.bytes.Bytes.new()
+    unknown.push_u32_be(body.len().to_u32())
+    unknown.push_str(body)
+    assert decode_request_frame(unknown.view_of()).error == .Some("invalid request JSON")
+}
+
+test "empty, truncated, malformed, and unsupported-version frames fail distinctly" {
+    assert decode_request_frame([]).error == .Some("read frame length: truncated frame prefix")
+    let truncated = std.bytes.Bytes.new()
+    truncated.push_u32_be(5)
+    truncated.push_str("{}")
+    assert decode_request_frame(truncated.view_of()).error == .Some("read request frame: truncated frame body")
+    let malformed = "{"
+    let invalid = std.bytes.Bytes.new()
+    invalid.push_u32_be(1)
+    invalid.push_str(malformed)
+    assert decode_request_frame(invalid.view_of()).error == .Some("invalid request JSON")
+    let wrong_version = std.bytes.Bytes.new()
+    let wrong_version_body = "{\"version\":2,\"command\":\"status\"}"
+    wrong_version.push_u32_be(wrong_version_body.len().to_u32())
+    wrong_version.push_str(wrong_version_body)
+    let decoded = decode_request_frame(wrong_version.view_of())
+    let .Some(request) = decoded.request else { assert false; return }
+    assert match validate_protocol(request) { .Ok(_) => false, .Err(_) => true }
+}
+
+test "decoder requires exactly one complete frame" {
+    let encoded = match encode_request("status", .None) {
+        .Ok(bytes) => bytes,
+        .Err(_) => { assert false; return },
+    }
+    let two = std.bytes.Bytes.new()
+    two.push_bytes(encoded.view_of())
+    two.push_bytes(encoded.view_of())
+    assert decode_request_frame(two.view_of()).error == .Some("request frame contains trailing bytes")
+}
+
+test "null management payload is treated as absent" {
+    let body = "{\"version\":1,\"command\":\"status\",\"management\":null}"
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(body.len().to_u32())
+    frame.push_str(body)
+    let decoded = decode_request_frame(frame.view_of())
+    let .Some(request) = decoded.request else { assert false; return }
+    assert request.management_json.is_none()
+}
+
+test "unknown command is structurally valid and preserves server-level handling" {
+    let body = "{\"version\":1,\"command\":\"unknown\"}"
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(body.len().to_u32())
+    frame.push_str(body)
+    let decoded = decode_request_frame(frame.view_of())
+    let .Some(request) = decoded.request else { assert false; return }
+    assert request.command == "unknown"
+}

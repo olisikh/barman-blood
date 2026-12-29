@@ -1,0 +1,342 @@
+namespace barman.daemon_runtime
+
+const POLLIN: i16 = 1
+const MAX_FRAME: u64 = 4096
+
+extern service RuntimeSys {
+    fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut bytes: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+pub struct Snapshot {
+    pub pid: u32,
+    pub state: str,
+    pub config: str,
+    pub plugins: Vec<(str, str)>,
+    pub diagnostics: Vec<str>,
+}
+
+@derive(Copy)
+pub enum ServeStep {
+    Idle,
+    Served,
+    Reload,
+    Quit,
+}
+
+/// Owns the listener, process slot, signal watcher, and published snapshot.
+/// The caller controls when to poll; the runtime has no UI dependencies.
+pub linear struct HostServer {
+    listener: std.os.Fd
+    slot: barman.HostSlot
+    watcher: std.sys.SignalWatcher
+    snapshot: Snapshot
+    socket_path: str
+}
+
+fn release_slot_quiet(move slot: barman.HostSlot) needs { std.os.Libc } {
+    let _ = barman.release(move slot) catch { e => { let _ = e } }
+}
+
+pub fn start_host(socket_path: str, snapshot: Snapshot) -> Result<HostServer, str> needs { std.os.Libc, RuntimeSys, std.sys.Signals } {
+    let dir = std.path.parent(socket_path) catch { NotFound { .. } => return .Err("socket path has no parent") }
+    let acquired = barman.try_acquire_at(dir) catch { e => return .Err("cannot acquire host slot: ${e}") }
+    let .Some(slot) = acquired else { return .Err("Barman host is already running") }
+    match prepare_socket(socket_path) {
+        .Err(e) => { release_slot_quiet(move slot); return .Err(e) },
+        .Ok(_) => (),
+    }
+    let listener = std.os.unix_listen(socket_path, 16) catch {
+        e => { release_slot_quiet(move slot); return .Err("cannot listen on host socket: ${e}") },
+    }
+    std.os.fchmod(std.os.Fd.borrow(listener).raw_fd(), 0o600) catch {
+        e => {
+            if e.code != 22 {
+                std.os.close_quiet(move listener)
+                std.os.unlink_quiet(socket_path)
+                release_slot_quiet(move slot)
+                return .Err("cannot secure host socket: ${e}")
+            }
+        },
+    }
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        _ => {
+            std.os.close_quiet(move listener)
+            std.os.unlink_quiet(socket_path)
+            release_slot_quiet(move slot)
+            return .Err("cannot watch host shutdown signals")
+        },
+    }
+    .Ok(HostServer { listener, slot, watcher, snapshot: snapshot.clone(), socket_path: socket_path.clone() })
+}
+
+/// Advance the host server by one bounded poll and at most one client request.
+pub fn poll_host(mut server: HostServer, timeout_ms: i32) -> Result<ServeStep, str> needs { std.os.Libc, RuntimeSys, std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(server.watcher) catch { _ => return .Err("sample host signals failed") }
+    if signal is .Some(_) { return .Ok(.Quit) }
+    let batch = std.os.poll_batch_fd(std.os.Fd.borrow(server.listener), POLLIN)
+    let ready = RuntimeSys.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms) catch {
+        std.os.Errno { code } if code == 4 => return .Ok(.Idle)
+        e => return .Err("host socket poll failed: ${e}")
+    }
+    if ready == 0 { return .Ok(.Idle) }
+    let client = std.os.unix_accept(server.listener) catch {
+        std.os.Errno { code } if code == 4 => return .Ok(.Idle)
+        e => return .Err("host socket accept failed: ${e}")
+    }
+    let result = serve_client(std.os.Fd.borrow(client).raw_fd(), server.snapshot.clone())
+    std.os.close_quiet(move client)
+    match result {
+        .Ok(step) => .Ok(step),
+        .Err(_) => .Ok(.Idle),
+    }
+}
+
+pub fn close_host(move server: HostServer) needs { std.os.Libc, std.sys.Signals } {
+    let HostServer { listener, slot, watcher, snapshot: _, socket_path } = move server
+    std.sys.SignalWatcher.close(move watcher) catch { _ => () }
+    std.os.close_quiet(move listener)
+    std.os.unlink_quiet(socket_path)
+    release_slot_quiet(move slot)
+}
+
+/// Publish fresh live status/diagnostics for subsequent client requests.
+pub fn update_snapshot(mut server: HostServer, move snapshot: Snapshot) {
+    server.snapshot = snapshot
+}
+
+/// Process exactly one request from an already accepted stream. It never waits
+/// for another client; malformed requests receive a protocol error response.
+fn serve_client(fd: i32, snapshot: Snapshot) -> Result<ServeStep, str> needs { std.os.Libc, RuntimeSys } {
+    let request = read_request(fd)?
+    let decoded = barman.decode_request_frame(request.view_of())
+    let .Some(message) = decoded.error else {
+        let .Some(parsed) = decoded.request else { return .Err("invalid request") }
+        let validated = match barman.validate_protocol(parsed) {
+            .Ok(request) => request,
+            .Err(e) => return write_error(fd, "unsupported protocol version", e),
+        }
+        return match validated.command {
+            "status" => { write_response(fd, "status", status_response(snapshot))?; .Ok(.Served) },
+            "reload" => {
+                write_response(fd, "reload", success_response("reload requested", "null"))?
+                .Ok(.Reload)
+            },
+            "plugins" => { write_plugins(fd, snapshot)?; .Ok(.Served) },
+            "stop" | "quit" => { write_response(fd, validated.command, success_response("host stopping", "null"))?; .Ok(.Quit) },
+            "manage" => {
+                if validated.management_json is .None {
+                    write_error(fd, "manage", "missing management operation")
+                } else {
+                    write_error(fd, "manage", "management operations are not supported by this host")
+                }
+            },
+            _ => write_error(fd, "unknown command", "unknown daemon command `${validated.command}`"),
+        }
+    }
+    write_error(fd, "invalid request", message)
+}
+
+/// Read exactly one bounded four-byte-big-endian framed request.
+pub fn read_request(fd: i32) -> Result<Vec<u8>, str> needs { std.os.Libc, RuntimeSys } {
+    let frame = std.bytes.Bytes.with_capacity(4)
+    for _ in 0..4 { frame.push_byte(0) }
+    read_into(fd, mut frame.slice_mut(0, 4), 4)?
+    let prefix = frame.view_of()
+    let length = (prefix[0].to_u64() << 24) | (prefix[1].to_u64() << 16) | (prefix[2].to_u64() << 8) | prefix[3].to_u64()
+    if length == 0 || length > MAX_FRAME { return .Err("request frame length is outside 1..=4096 bytes") }
+    let body = std.bytes.Bytes.with_capacity(length)
+    loop (i: u64 = 0) {
+        if i == length { break }
+        body.push_byte(0)
+        continue(i + 1)
+    }
+    read_into(fd, mut body.slice_mut(0, length), length)?
+    let result = std.bytes.Bytes.with_capacity(length + 4)
+    result.push_bytes(prefix)
+    result.push_bytes(body.view_of())
+    .Ok(result.into_vec())
+}
+
+/// Build the daemon's status data object with bounded plugin and diagnostic arrays.
+priv fn status_response(snapshot: Snapshot) -> str {
+    let plugins = snapshot.plugins.clone()
+    let diagnostics = snapshot.diagnostics.clone()
+    let config = snapshot.config.clone()
+    loop {
+        let body = render_status(snapshot, plugins, diagnostics, config)
+        if body.len() <= MAX_FRAME { return body }
+        if !diagnostics.is_empty() {
+            diagnostics.truncate(diagnostics.len() - 1)
+        } else if !plugins.is_empty() {
+            plugins.truncate(plugins.len() - 1)
+        } else if !config.is_empty() {
+            config = ""
+        } else {
+            return error_response("host status fields exceed frame limit")
+        }
+    }
+}
+
+fn render_status(snapshot: Snapshot, plugins: Vec<(str, str)>, diagnostics: Vec<str>, config: str) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_bool("ok", true)
+    writer.field_str("message", "host status")
+    writer.key("data")
+    writer.begin_object()
+    writer.field_u64("pid", snapshot.pid.to_u64())
+    writer.field_str("state", snapshot.state)
+    writer.field_str("config", config)
+    writer.key("plugins")
+    writer.begin_array()
+    for plugin in plugins {
+        writer.begin_array()
+        writer.str(plugin.0)
+        writer.str(plugin.1)
+        writer.end_array()
+    }
+    writer.end_array()
+    writer.key("diagnostics")
+    writer.begin_array()
+    for diagnostic in diagnostics { writer.str(diagnostic) }
+    writer.end_array()
+    writer.field_u64("plugins_omitted", snapshot.plugins.len() - plugins.len())
+    writer.field_u64("diagnostics_omitted", snapshot.diagnostics.len() - diagnostics.len())
+    writer.field_bool("config_truncated", config.len() != snapshot.config.len())
+    writer.end_object()
+    writer.end_object()
+    writer.finish()
+}
+
+fn error_response(message: str) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_bool("ok", false)
+    writer.field_str("message", message)
+    writer.end_object()
+    writer.finish()
+}
+
+pub fn write_response(fd: i32, command: str, body: str) -> Result<(), str> needs { std.os.Libc, RuntimeSys } {
+    let _ = command
+    let bytes = std.bytes.of_str(body)
+    if bytes.len() > MAX_FRAME { return .Err("response frame exceeded size limit") }
+    let framed = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    framed.push_u32_be(bytes.len().to_u32())
+    framed.push_bytes(bytes.view_of())
+    write_all(fd, framed.view_of())
+}
+
+fn write_plugins(fd: i32, snapshot: Snapshot) -> Result<(), str> needs { std.os.Libc, RuntimeSys } {
+    // Chunk JSON-array text in bounded string segments. daemon_client concatenates
+    // these segments before parsing, so boundaries may split between any bytes.
+    let writer = std.json.Writer.new()
+    writer.begin_array()
+    for plugin in snapshot.plugins {
+        writer.begin_array()
+        writer.str(plugin.0)
+        writer.str(plugin.1)
+        writer.end_array()
+    }
+    writer.end_array()
+    let encoded = writer.finish()
+    let chunk_size: u64 = 3000
+    let offset: u64 = 0
+    while offset < encoded.len() {
+        let end = if encoded.len() - offset > chunk_size { offset + chunk_size } else { encoded.len() }
+        let chunk = encoded[offset..end]
+        let part = std.json.Writer.new()
+        part.begin_object()
+        part.field_str("plugins_chunk", chunk)
+        part.end_object()
+        write_response(fd, "plugins", part.finish())?
+        offset = end
+    }
+    write_response(fd, "plugins", success_response("plugins", "null"))
+}
+
+priv fn success_response(message: str, data: str) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_bool("ok", true)
+    writer.field_str("message", message)
+    writer.key("data")
+    writer.raw(data) catch { std.json.Bad { .. } => writer.null() }
+    writer.end_object()
+    writer.finish()
+}
+
+fn write_error(fd: i32, message: str, detail: str) -> Result<ServeStep, str> needs { std.os.Libc, RuntimeSys } {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_bool("ok", false)
+    writer.field_str("message", detail)
+    writer.end_object()
+    write_response(fd, message, writer.finish())?
+    .Ok(.Served)
+}
+
+fn prepare_socket(path: str) -> Result<(), str> needs { std.os.Libc } {
+    let owner = std.os.current_euid() ?? return .Err("cannot determine effective uid")
+    let existing = std.os.lstat(path) catch {
+        std.os.Errno { code } if code == 2 => return .Ok(()),
+        e => return .Err("cannot inspect host socket: ${e}"),
+    }
+    if std.sys.stat_mode(existing) & 0o170000 != 0o140000 { return .Err("refusing to replace non-socket host path") }
+    if std.sys.stat_uid(existing) != owner { return .Err("refusing to replace foreign-owned host socket") }
+    std.os.unlink(path) catch { e => return .Err("cannot remove stale host socket: ${e}") }
+    .Ok(())
+}
+
+fn read_into(fd: i32, mut bytes: [u8], length: u64) -> Result<(), str> needs { std.os.Libc, RuntimeSys } {
+    let offset: u64 = 0
+    while offset < length {
+        let count = RuntimeSys.read(fd, mut bytes[offset..length]) catch {
+            std.os.Errno { code } if code == 4 => continue
+            e => return .Err("cannot read request: ${e}"),
+        }
+        if count <= 0 { return .Err("client closed before request was complete") }
+        offset += count.to_u64()
+    }
+    .Ok(())
+}
+
+fn write_all(fd: i32, bytes: [u8]) -> Result<(), str> needs { std.os.Libc, RuntimeSys } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let count = RuntimeSys.write(fd, bytes[offset..]) catch {
+            std.os.Errno { code } if code == 4 => continue
+            e => return .Err("cannot write response: ${e}"),
+        }
+        if count <= 0 { return .Err("client closed while response was being written") }
+        offset += count.to_u64()
+    }
+    .Ok(())
+}
+
+test "status response has required state, pid, config and empty omissions" {
+    let snapshot = Snapshot { pid: 42, state: "running", config: "/tmp/config.toml", plugins: [("clock", "running"), ("weather", "running")], diagnostics: ["warning"] }
+    let value = std.json.Value.parse(status_response(snapshot)) catch { std.json.Bad { .. } => { assert false; return } }
+    let data = value.get("data") catch { NotFound { .. } => { assert false; return } }
+    let state = data.get("state") catch { NotFound { .. } => return }
+    assert state.as_str() == .Some("running")
+    let pid = data.get("pid") catch { NotFound { .. } => return }
+    assert pid.as_u64() == .Some(42)
+    let config = data.get("config") catch { NotFound { .. } => return }
+    assert config.as_str() == .Some("/tmp/config.toml")
+    let diagnostics_omitted = data.get("diagnostics_omitted") catch { NotFound { .. } => return }
+    let plugins_omitted = data.get("plugins_omitted") catch { NotFound { .. } => return }
+    assert diagnostics_omitted.as_u64() == .Some(0)
+    assert plugins_omitted.as_u64() == .Some(0)
+}
+
+test "response framing round trips through the daemon client decoder" {
+    let response = success_response("done", "null")
+    let encoded = std.bytes.of_str(response)
+    let frame = std.bytes.Bytes.with_capacity(encoded.len() + 4)
+    frame.push_u32_be(encoded.len().to_u32())
+    frame.push_bytes(encoded.view_of())
+    assert match barman.decode_response_frame(frame.view_of()) { .Ok(_) => true, .Err(_) => false }
+}

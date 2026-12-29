@@ -1,0 +1,73 @@
+namespace barman.server_status_command
+
+fn plist_installed(path: str) -> Result<bool, str> needs { std.sys.Fs, std.os.Libc } {
+    let stat = std.os.lstat(path) catch {
+        e => {
+            if e.code == std.os.ENOENT { return .Ok(false) }
+            return .Err("inspect LaunchAgent plist ${path} failed")
+        },
+    }
+    let owner = std.os.current_euid() ?? { return .Err("inspect LaunchAgent plist ${path} failed") }
+    if std.sys.stat_mode(stat) & 0o170000 != 0o100000 || std.sys.stat_uid(stat) != owner {
+        return .Err("refusing unsafe LaunchAgent plist ${path}")
+    }
+    .Ok(true)
+}
+
+fn convert_launchctl(move result: barman.server_launchctl.LaunchctlResult) -> barman.server_status.LaunchctlResult {
+    barman.server_status.LaunchctlResult { success: result.success, stdout: result.stdout, stderr: result.stderr }
+}
+
+fn host_status(socket: str) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    match barman.request_at_deadline(socket, "status", .None, |message: str| { let _ = message }, .Some(deadline)) {
+        .Ok(value) => .Ok(.Some(value.encode())),
+        .Err(message) => {
+            // A missing file or refused stale socket means no host is listening.
+            if message.contains("os error 2") || message.contains("os error 61") || message.contains("code: 2 }") || message.contains("code: 61 }") { return .Ok(.None) }
+            .Err(message)
+        },
+    }
+}
+
+/// `server status` command implementation.
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys } {
+    let plist: Option<str> = .None
+    let index = 0
+    while index < args.len() {
+        let value = args[index].clone()
+        if value == "--plist" {
+            index += 1
+            if index >= args.len() { return .Err("--plist requires a path") }
+            plist = .Some(args[index].clone())
+        } else if value == "--config" || value == "-c" {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+        } else {
+            return .Err("unknown server argument `${value}`")
+        }
+        index += 1
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
+    let plist_path = match plist {
+        .Some(value) => value,
+        .None => std.path.join(home.clone(), "Library/LaunchAgents/com.barman.agent.plist"),
+    }
+    let installed = plist_installed(plist_path)?
+    let euid = std.os.current_euid() ?? { return .Err("current user unavailable") }
+    let target = "gui/${euid}/com.barman.agent"
+    let launch = barman.server_launchctl.execute(["print", target])?
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    let host = host_status(socket)?
+    let status = barman.server_status.project(installed, convert_launchctl(move launch), host)?
+    .Ok("${barman.server_status.pretty_json(status)}\n")
+}
+
+test "rejects unknown server arguments" {
+    provide { std.sys.Host } {
+        provide { std.sys.SystemProcess, std.os.Libc, barman.DaemonClientSys } {
+            assert command(["--unknown"]).is_err()
+            assert command(["--plist"]).is_err()
+        }
+    }
+}

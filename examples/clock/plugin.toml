@@ -1,0 +1,6 @@
+id = "clock"
+version = "1"
+api_version = 1
+
+[defaults]
+format = "%H:%M:%S"

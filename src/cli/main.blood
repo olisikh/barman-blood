@@ -1,0 +1,33 @@
+namespace barman
+
+/// Bind host services, execute one invocation, and own its process output.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let result = match route(args.view_of()) {
+            .Output(output) => output,
+            .Execute(invocation) => {
+                let options = args.slice(invocation.options_start, args.len())
+                provide { std.os.Libc, DaemonClientSys, barman.flock_service.Flock, std.sys.SystemProcess, std.Unsafe } {
+                    provide { Lua54, LuaTrampolines, MonotonicSys } {
+                        match invocation.command {
+                            .Config(action) => run_config(action, options.view_of()),
+                            .Plugin(action) => run_plugin(action, options.view_of()),
+                            .Server(action) => provide { barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena } {
+                                run_server(action, options.view_of())
+                            },
+                        }
+                    }
+                }
+            },
+        }
+        if result.exit_code == 0 {
+            std.sys.Stdio.write_out(result.message) catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+        } else {
+            std.sys.Stdio.eprintln("barman: ${result.message}")
+        }
+        result.exit_code
+    }
+}

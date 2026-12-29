@@ -1,0 +1,44 @@
+namespace barman.server_install
+
+/// Install the login LaunchAgent file without loading or starting it.
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let config: Option<str> = .None
+    let plist: Option<str> = .None
+    let index = 0
+    while index < args.len() {
+        let value = args[index].clone()
+        if value == "--config" || value == "-c" {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+            config = .Some(args[index].clone())
+        } else if value == "--plist" {
+            index += 1
+            if index >= args.len() { return .Err("--plist requires a path") }
+            plist = .Some(args[index].clone())
+        } else {
+            return .Err("unknown argument `${value}`")
+        }
+        index += 1
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
+    let config_path = match config {
+        .Some(value) => value,
+        .None => barman.default_config_path()?,
+    }
+    let executable = std.os.self_path() catch { _ => return .Err("resolve barman executable") }
+    let logs = std.path.join(home, "Library/Logs/Barman")
+    let destination = match plist {
+        .Some(value) => value,
+        .None => std.path.join(home, "Library/LaunchAgents/com.barman.agent.plist"),
+    }
+    let installed = barman.launchd_install.install(executable, config_path, logs, destination)?
+    .Ok("wrote ${installed}. Use `barman server start` to load the LaunchAgent.")
+}
+
+test "rejects unknown install arguments" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert command(["--unknown"]).is_err()
+        assert command(["--config"]).is_err()
+        assert command(["--plist"]).is_err()
+    }
+}

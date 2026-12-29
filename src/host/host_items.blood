@@ -1,0 +1,85 @@
+namespace barman.host_items
+
+pub struct ItemChanges {
+    pub changed: Vec<str>
+    pub errors: Vec<str>
+}
+
+fn find_item_index(items: [(str, barman.content_model.Item)], id: str) -> Option<u64> {
+    let index: u64 = 0
+    for (qualified, _) in items {
+        if qualified == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+/// Remove items of runtimes lost during dispatch, then apply updates to the
+/// remaining qualified item IDs. Return first-seen redraw IDs and update errors
+/// without touching Lua, windows, or the IPC snapshot.
+pub fn apply(mut items: Vec<(str, barman.content_model.Item)>, before_ids: [str], after_ids: Vec<str>, move updates: Vec<(str, barman.content_model.ItemUpdate)>) -> ItemChanges {
+    let changed: Vec<str> = []
+    let errors: Vec<str> = []
+    for failed_id in before_ids {
+        if !after_ids.contains(failed_id.clone()) {
+            let prefix = "${failed_id}."
+            let remaining = Vec.new<(str, barman.content_model.Item)>()
+            for (qualified, item) in items.view_of() {
+                if qualified.starts_with(prefix.clone()) {
+                    if !changed.contains(qualified.clone()) { changed.push(qualified.clone()) }
+                } else {
+                    remaining.push((qualified.clone(), item.clone()))
+                }
+            }
+            items = remaining
+        }
+    }
+    for (plugin_id, update) in move updates {
+        let qualified = "${plugin_id}.${update.id}"
+        if find_item_index(items.view_of(), qualified.clone()) is .Some(index) {
+            let current = items[index].1.clone()
+            match barman.content_apply.apply_item_update(current, update) {
+                .Ok(updated) => {
+                    items[index].1 = updated
+                    if !changed.contains(qualified.clone()) { changed.push(qualified.clone()) }
+                },
+                .Err(message) => {
+                    errors.push(message.clone())
+                },
+            }
+        }
+    }
+    ItemChanges { changed, errors }
+}
+
+test "failed runtimes remove only their own items and ignore later updates to them" {
+    let item_value = toml.parse("id='time'\ncontent={type='text',text='12:00'}") ?? .Bool(false)
+    let .Ok(item) = barman.content_model.parse_item_declarations(toml.Value.Array { items: [item_value] }) else { assert false; return }
+    let hide_value = toml.parse("id='time'\nvisible=false") ?? .Bool(false)
+    let .Ok(hide) = barman.content_model.parse_update(hide_value) else { assert false; return }
+    let items: Vec<(str, barman.content_model.Item)> = [("clock.time".clone(), item[0].clone()), ("clockwork.time".clone(), item[0].clone())]
+    let active: Vec<str> = ["clockwork"]
+    let updates: Vec<(str, barman.content_model.ItemUpdate)> = [("clock".clone(), hide.clone()), ("clockwork".clone(), hide)]
+    let changes = apply(mut items, ["clock", "clockwork"], active, move updates)
+    assert changes.changed == ["clock.time", "clockwork.time"]
+    assert changes.errors.is_empty()
+    assert items.len() == 1
+    assert items[0].0 == "clockwork.time"
+    assert !items[0].1.visible
+}
+
+test "repeated updates redraw once and the last update wins" {
+    let item_value = toml.parse("id='time'\ncontent={type='text',text='12:00'}") ?? .Bool(false)
+    let .Ok(item) = barman.content_model.parse_item_declarations(toml.Value.Array { items: [item_value] }) else { assert false; return }
+    let hide_value = toml.parse("id='time'\nvisible=false") ?? .Bool(false)
+    let show_value = toml.parse("id='time'\nvisible=true") ?? .Bool(false)
+    let .Ok(hide) = barman.content_model.parse_update(hide_value) else { assert false; return }
+    let .Ok(show) = barman.content_model.parse_update(show_value) else { assert false; return }
+    let items: Vec<(str, barman.content_model.Item)> = [("clock.time".clone(), item[0].clone())]
+    let active: Vec<str> = ["clock"]
+    let updates: Vec<(str, barman.content_model.ItemUpdate)> = [("clock".clone(), hide), ("clock".clone(), show)]
+    let changes = apply(mut items, ["clock"], active, move updates)
+    assert changes.changed == ["clock.time"]
+    assert changes.errors.is_empty()
+    assert items[0].1.visible
+}

@@ -1,0 +1,162 @@
+namespace barman.package_spec
+
+pub enum PackageSpec {
+    Single(str),
+    Collection { source: str, plugins: Vec<str> },
+}
+
+pub struct EffectivePackage {
+    pub spec_index: u64,
+    pub source: str,
+    pub plugin_id: Option<str>,
+}
+
+pub enum PackageSpecError {
+    EmptySource,
+    EmptySelection,
+    InvalidPluginId(str),
+    DuplicatePluginId(str),
+}
+
+fn valid_plugin_component(value: str) -> bool {
+    if value.is_empty() || value == "." || value == ".." || value.starts_with("-") {
+        return false
+    }
+    for c in value.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_collection(source: str, plugins: [str]) fails { PackageSpecError } {
+    if source.trim().is_empty() {
+        fail .EmptySource
+    }
+    if plugins.len() == 0 {
+        fail .EmptySelection
+    }
+    let seen = std.BTreeMap.new<str, bool>()
+    for plugin in plugins {
+        if !valid_plugin_component(plugin) {
+            fail .InvalidPluginId(plugin.clone())
+        }
+        if seen.contains(plugin) {
+            fail .DuplicatePluginId(plugin.clone())
+        }
+        seen.insert(plugin.clone(), true)
+    }
+}
+
+fn collection_root(source: str) -> str {
+    let end = source.len()
+    while end > 0 && source.byte(end - 1) == 47 {
+        end -= 1
+    }
+    source[0..end]
+}
+
+pub fn effective_packages(specs: [PackageSpec]) -> Vec<EffectivePackage> {
+    let effective = Vec.new<EffectivePackage>()
+    let index: u64 = 0
+    for spec in specs {
+        let spec_index = index
+        index += 1
+        match spec {
+            .Single(source) => effective.push(EffectivePackage {
+                spec_index,
+                source: source.clone(),
+                plugin_id: .None,
+            }),
+            .Collection { source, plugins } => {
+                let root = collection_root(source)
+                for plugin in plugins {
+                    let expanded = "$root/$plugin"
+                    effective.push(EffectivePackage {
+                        spec_index,
+                        source: expanded.clone(),
+                        plugin_id: .Some(plugin.clone()),
+                    })
+                }
+            },
+        }
+    }
+    effective
+}
+
+test "package specs expand in input and selection order" {
+    let plugins = Vec.new<str>()
+    plugins.push("calendar")
+    plugins.push("spotify")
+    let specs = Vec.new<PackageSpec>()
+    specs.push(.Single("~/local"))
+    specs.push(.Collection { source: "github:olisikh/barman-plugins///", plugins })
+    let effective = effective_packages(specs.view_of())
+    assert effective.len() == 3
+    assert effective[0].spec_index == 0
+    assert effective[0].source == "~/local"
+    assert effective[0].plugin_id.is_none()
+    assert effective[1].spec_index == 1
+    assert effective[1].source == "github:olisikh/barman-plugins/calendar"
+    assert effective[1].plugin_id == .Some("calendar")
+    assert effective[2].source == "github:olisikh/barman-plugins/spotify"
+}
+
+test "collection validation rejects empty source and selection" {
+    let empty = Vec.new<str>()
+    let source_rejected = try {
+        validate_collection("  ", ["a"])?
+        false
+    } catch {
+        PackageSpecError.EmptySource => true,
+        PackageSpecError.EmptySelection | PackageSpecError.InvalidPluginId { .. } |
+        PackageSpecError.DuplicatePluginId { .. } => false,
+    }
+    let selection_rejected = try {
+        validate_collection("github:x/y", empty.view_of())?
+        false
+    } catch {
+        PackageSpecError.EmptySelection => true,
+        PackageSpecError.EmptySource | PackageSpecError.InvalidPluginId { .. } |
+        PackageSpecError.DuplicatePluginId { .. } => false,
+    }
+    assert source_rejected
+    assert selection_rejected
+}
+
+test "collection validation rejects invalid and duplicate plugin IDs" {
+    let invalid_path = try {
+        validate_collection("github:x/y", ["../a"])?
+        false
+    } catch {
+        PackageSpecError.InvalidPluginId { .. } => true,
+        PackageSpecError.EmptySource | PackageSpecError.EmptySelection |
+        PackageSpecError.DuplicatePluginId { .. } => false,
+    }
+    let invalid_prefix = try {
+        validate_collection("github:x/y", ["-bad"])?
+        false
+    } catch {
+        PackageSpecError.InvalidPluginId { .. } => true,
+        PackageSpecError.EmptySource | PackageSpecError.EmptySelection |
+        PackageSpecError.DuplicatePluginId { .. } => false,
+    }
+    let duplicate = try {
+        validate_collection("github:x/y", ["a", "a"])?
+        false
+    } catch {
+        PackageSpecError.DuplicatePluginId { .. } => true,
+        PackageSpecError.EmptySource | PackageSpecError.EmptySelection |
+        PackageSpecError.InvalidPluginId { .. } => false,
+    }
+    assert invalid_path
+    assert invalid_prefix
+    assert duplicate
+}
+
+test "collection validation accepts simple plugin IDs" {
+    validate_collection("github:x/y", ["calendar", "plugin_2.v1"])?
+    assert true
+}

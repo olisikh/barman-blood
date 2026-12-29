@@ -1,0 +1,1295 @@
+namespace barman.bar_render
+
+@derive(Copy)
+pub struct LeafView {
+    pub handle: u64
+    pub width: f64
+    pub height: f64
+}
+
+priv struct ItemViews {
+    content: barman.content_model.Content
+    leaves: Vec<LeafView>
+    metrics: Vec<barman.content_layout.ContentMetrics>
+    box_width: f64
+    total_width: f64
+    margin_left: f64
+    margin_right: f64
+    margin_top: f64
+    margin_bottom: f64
+    padding_left: f64
+    padding_right: f64
+    padding_top: f64
+    padding_bottom: f64
+    border_width: f64
+    align: barman.style_model.TextAlign
+    rect_handle: u64
+    rect_background: Option<str>
+    rect_border_color: Option<str>
+    rect_border_width: f64
+    rect_corner_radius: f64
+}
+
+/// Hover/pressed state passed into a panel render/refresh so item and node
+/// `states.hover` / `states.pressed` styles resolve against live interaction.
+pub struct InteractionSpec {
+    pub hovered_item: Option<str>
+    pub pressed_item: Option<str>
+    pub hovered_path: Option<Vec<u64>>
+    pub pressed_path: Option<Vec<u64>>
+}
+
+pub struct StyleContext {
+    pub theme: barman.style_model.Theme
+    pub item_configs: Vec<(str, barman.style_model.ItemConfig)>
+}
+
+fn find_user_item_config(context: StyleContext, id: str) -> Option<barman.style_model.ItemConfig> {
+    for (key, config) in context.item_configs {
+        if key == id { return .Some(config.clone()) }
+    }
+    .None
+}
+
+priv struct ItemInteraction {
+    hovered: bool
+    pressed: bool
+    hovered_path: Option<Vec<u64>>
+    pressed_path: Option<Vec<u64>>
+}
+
+/// One placed item inside a retained panel view. Geometry uses panel-local
+/// AppKit coordinates for boxes and content-local top-down coordinates for
+/// `node_hits`, matching `bar_interaction` hit testing.
+pub struct PlacedItemView {
+    pub id: str
+    pub box_x: f64
+    pub box_width: f64
+    pub margin_left: f64
+    pub margin_right: f64
+    pub margin_top: f64
+    pub margin_bottom: f64
+    pub content_left: f64
+    pub content_top_inset: f64
+    pub box_height: f64
+    pub leaves: Vec<LeafView>
+    pub metrics: Vec<barman.content_layout.ContentMetrics>
+    pub content: barman.content_model.Content
+    pub node_hits: Vec<barman.content_layout.NodePlacement>
+    priv total_width: f64
+    priv padding_left: f64
+    priv padding_right: f64
+    priv padding_top: f64
+    priv padding_bottom: f64
+    priv border_width: f64
+    priv align: barman.style_model.TextAlign
+    priv rect_handle: u64
+    priv rect_background: Option<str>
+    priv rect_border_color: Option<str>
+    priv rect_border_width: f64
+    priv rect_corner_radius: f64
+}
+
+/// Retained AppKit panel state for selective redraw and interaction hit tests.
+pub struct PanelView {
+    pub window: u64
+    pub frame: barman.geometry.Rect
+    pub visible: barman.geometry.Rect
+    pub screen_frame: barman.geometry.Rect
+    pub screen_name: str
+    pub screen_number: u64
+    pub items: Vec<PlacedItemView>
+    pub width: f64
+    pub height: f64
+    pub padding: f64
+    pub groups: Vec<Vec<str>>
+}
+
+pub struct MenuEntryView {
+    pub id: Option<str>
+    pub title: str
+    pub separator: bool
+    pub disabled: bool
+    pub checked: bool
+    pub top: f64
+    pub height: f64
+    pub leaf: u64
+}
+
+pub struct MenuPanelView {
+    pub window: u64
+    pub owner_panel: u64
+    pub owner_item: str
+    pub frame: barman.geometry.Rect
+    pub visible: Option<barman.geometry.Rect>
+    pub entries: Vec<MenuEntryView>
+    pub foreground: str
+    pub background: str
+    pub width: f64
+    pub height: f64
+}
+
+fn clone_opt_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+fn clone_opt_path(value: Option<Vec<u64>>) -> Option<Vec<u64>> {
+    match value {
+        .Some(path) => .Some(path.clone()),
+        .None => .None,
+    }
+}
+
+pub fn no_interaction() -> InteractionSpec {
+    InteractionSpec { hovered_item: .None, pressed_item: .None, hovered_path: .None, pressed_path: .None }
+}
+
+fn clone_interaction(spec: InteractionSpec) -> InteractionSpec {
+    InteractionSpec {
+        hovered_item: clone_opt_str(spec.hovered_item),
+        pressed_item: clone_opt_str(spec.pressed_item),
+        hovered_path: clone_opt_path(spec.hovered_path),
+        pressed_path: clone_opt_path(spec.pressed_path),
+    }
+}
+
+fn option_str_matches(value: Option<str>, expected: str) -> bool {
+    if value is .Some(found) { return found == expected }
+    false
+}
+
+fn path_matches(path: Vec<u64>, expected: Option<Vec<u64>>) -> bool {
+    if expected is .Some(target) { return path == target }
+    false
+}
+
+fn contains_str(values: [str], needle: str) -> bool {
+    for value in values {
+        if value == needle { return true }
+    }
+    false
+}
+
+fn rect_contains(rect: barman.geometry.Rect, x: f64, y: f64) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+fn appkit_rect(frame: barman.geometry.Rect) -> barman.appkit_bar.Rect {
+    barman.appkit_bar.Rect {
+        origin: barman.appkit_bar.Point { x: frame.x, y: frame.y },
+        size: barman.appkit_bar.Size { width: frame.width, height: frame.height },
+    }
+}
+
+fn geometry_rect(frame: barman.appkit_bar.Rect) -> barman.geometry.Rect {
+    barman.geometry.Rect { x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height }
+}
+
+fn flatten_text(content: barman.content_model.Content) -> str {
+    match content {
+        .Text { text, .. } => text.clone(),
+        .Icon { icon, .. } => match icon {
+            .Text(value) => value.clone(),
+            .Structured(spec) => spec.value.clone(),
+        },
+        .Row { children, .. } | .Column { children, .. } => {
+            let out = ""
+            for child in children {
+                let piece = flatten_text(child)
+                if !piece.is_empty() {
+                    if !out.is_empty() { out.push(" ") }
+                    out.push(piece)
+                }
+            }
+            out
+        },
+        .Image { .. } => "",
+    }
+}
+
+fn find_item(items: [(str, barman.content_model.Item)], id: str) -> Option<barman.content_model.Item> {
+    for (qualified, item) in items {
+        if qualified == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+fn find_placed(placed: [PlacedItemView], id: str) -> Option<PlacedItemView> {
+    for entry in placed {
+        if entry.id == id { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+fn item_views_from_placed(placed: PlacedItemView) -> ItemViews {
+    ItemViews {
+        content: placed.content.clone(),
+        leaves: placed.leaves.clone(),
+        metrics: placed.metrics.clone(),
+        box_width: placed.box_width,
+        total_width: placed.total_width,
+        margin_left: placed.margin_left,
+        margin_right: placed.margin_right,
+        margin_top: placed.margin_top,
+        margin_bottom: placed.margin_bottom,
+        padding_left: placed.padding_left,
+        padding_right: placed.padding_right,
+        padding_top: placed.padding_top,
+        padding_bottom: placed.padding_bottom,
+        border_width: placed.border_width,
+        align: placed.align,
+        rect_handle: placed.rect_handle,
+        rect_background: placed.rect_background.clone(),
+        rect_border_color: placed.rect_border_color.clone(),
+        rect_border_width: placed.rect_border_width,
+        rect_corner_radius: placed.rect_corner_radius,
+    }
+}
+
+fn font_px(spec: Option<barman.style_model.FontSpec>, default_size: f64) -> f64 {
+    match spec.clone() {
+        .Some(font) => match barman.style_model.font_size(font) {
+            .Some(size) => size.to_f64(),
+            .None => default_size,
+        },
+        .None => default_size,
+    }
+}
+
+fn icon_font_spec(font: Option<barman.style_model.FontSpec>, icon_font: Option<barman.style_model.FontSpec>) -> Option<barman.style_model.FontSpec> {
+    match icon_font.clone() {
+        .Some(spec) => .Some(spec),
+        .None => font.clone(),
+    }
+}
+
+fn icon_px(style: barman.style_model.ResolvedStyle) -> f64 {
+    match style.icon_size {
+        .Some(size) => size.to_f64(),
+        .None => font_px(icon_font_spec(style.font.clone(), style.icon_font.clone()), 13.0),
+    }
+}
+
+fn resolve_item_style_with(move foreground: str, item: barman.content_model.Item, hovered: bool, pressed: bool, theme: barman.style_model.Theme, user: Option<barman.style_model.ItemConfig>) -> barman.style_model.ResolvedStyle {
+    let resolved = barman.style_model.initial(foreground)
+    if item.foreground is .Some(value) { resolved.foreground = value.clone() }
+    if item.background is .Some(value) { resolved.background = .Some(value.clone()) }
+    if item.padding > 0 {
+        resolved.padding_left = item.padding
+        resolved.padding_right = item.padding
+        resolved.padding_top = item.padding
+        resolved.padding_bottom = item.padding
+    }
+    barman.style_model.apply_theme(mut resolved, theme)
+    barman.style_model.apply_style(mut resolved, item.style.clone())
+    if hovered {
+        if item.states.lookup("hover") is .Some(state_style) {
+            barman.style_model.apply_style(mut resolved, state_style)
+        }
+    }
+    if pressed {
+        if item.states.lookup("pressed") is .Some(state_style) {
+            barman.style_model.apply_style(mut resolved, state_style)
+        }
+    }
+    if item.state is .Some(name) {
+        if item.states.lookup(name) is .Some(state_style) {
+            barman.style_model.apply_style(mut resolved, state_style)
+        }
+    }
+    if user is .Some(config) {
+        barman.style_model.apply_style(mut resolved, config.style.clone())
+        if hovered {
+            if config.states.lookup("hover") is .Some(state_config) {
+                barman.style_model.apply_style(mut resolved, state_config.style.clone())
+            }
+        }
+        if pressed {
+            if config.states.lookup("pressed") is .Some(state_config) {
+                barman.style_model.apply_style(mut resolved, state_config.style.clone())
+            }
+        }
+        if item.state is .Some(name) {
+            if config.states.lookup(name) is .Some(state_config) {
+                barman.style_model.apply_style(mut resolved, state_config.style.clone())
+            }
+        }
+    }
+    resolved
+}
+
+fn resolve_item_style(move foreground: str, item: barman.content_model.Item, hovered: bool, pressed: bool) -> barman.style_model.ResolvedStyle {
+    resolve_item_style_with(foreground, item, hovered, pressed, barman.style_model.empty_theme(), .None)
+}
+
+fn resolve_node_style_with_config(parent: barman.style_model.ResolvedStyle, meta: barman.content_model.NodeMeta, hovered: bool, pressed: bool, config: Option<barman.style_model.NodeConfig>) -> barman.style_model.ResolvedStyle {
+    let fallback = parent.clone()
+    let active: Vec<str> = []
+    if hovered { active.push("hover") }
+    if pressed { active.push("pressed") }
+    match barman.style_model.resolve_node_style(move parent.clone(), meta.style, meta.states, meta.state, config, active.view_of()) {
+        .Ok(resolved) => resolved,
+        .Err(_) => barman.style_model.inherited_resolved(move fallback),
+    }
+}
+
+fn resolve_node_style_for(parent: barman.style_model.ResolvedStyle, meta: barman.content_model.NodeMeta, hovered: bool, pressed: bool) -> barman.style_model.ResolvedStyle {
+    resolve_node_style_with_config(parent, meta, hovered, pressed, .None)
+}
+
+fn resolve_popup_resolved(foreground: str, popup: barman.content_model.Popup, hovered_root: bool, pressed_root: bool, style_context: StyleContext, item_id: str) -> barman.style_model.ResolvedStyle {
+    let active: Vec<str> = []
+    if hovered_root { active.push("hover") }
+    if pressed_root { active.push("pressed") }
+    let states = Map.new<str, barman.style_model.StateConfig>()
+    for key in popup.states.keys_view() {
+        if popup.states.get_view(key) is .Some(style) {
+            states.insert(key.clone(), barman.style_model.state(style.to_owned()))
+        }
+    }
+    let user_popup: Option<barman.style_model.PopupConfig> = match find_user_item_config(style_context.clone(), item_id) {
+        .Some(config) => config.popup,
+        .None => .None,
+    }
+    let resolved = barman.style_model.resolve_popup_style(
+        foreground.clone(),
+        style_context.theme.clone(),
+        .Some((popup.style.clone(), states, popup.state.clone())),
+        user_popup,
+        active.view_of(),
+    )
+    match resolved {
+        .Ok(style) => style,
+        .Err(_) => barman.style_model.initial(foreground.clone()),
+    }
+}
+
+/// Locate a nested content node path by its `id`, using the same indices as
+/// `content_layout` placement.
+fn find_node_path_in(content: barman.content_model.Content, node_id: str, move path: Vec<u64>) -> Option<Vec<u64>> {
+    let meta = match content.clone() {
+        .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta,
+    }
+    if meta.id is .Some(found) {
+        if found == node_id { return .Some(path.clone()) }
+    }
+    match content {
+        .Row { children, .. } | .Column { children, .. } => {
+            let index: u64 = 0
+            for child in children {
+                let child_path = path.clone()
+                child_path.push(index)
+                let found = find_node_path_in(child.clone(), node_id, move child_path)
+                if found is .Some(found_path) { return .Some(found_path) }
+                index += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn node_path(content: barman.content_model.Content, node_id: str) -> Option<Vec<u64>> {
+    find_node_path_in(content, node_id, Vec.new<u64>())
+}
+
+fn selection_node_path(selection: Option<barman.bar_interaction.Selection>, items: [(str, barman.content_model.Item)]) -> Option<Vec<u64>> {
+    if selection is .Some(found) {
+        if found.node_id is .Some(node_id) {
+            if find_item(items, found.item) is .Some(item) {
+                return node_path(item.content, node_id)
+            }
+        }
+    }
+    .None
+}
+
+/// Build an item/node interaction spec from the live state machine so active
+/// hover/pressed styles flow into rendered views.
+pub fn interaction_from_selection(state: barman.bar_interaction.State, items: [(str, barman.content_model.Item)]) -> InteractionSpec {
+    let hovered_item: Option<str> = .None
+    if state.hovered is .Some(found) { hovered_item = .Some(found.item.clone()) }
+    let pressed_item: Option<str> = .None
+    if state.pressed is .Some(found) { pressed_item = .Some(found.item.clone()) }
+    InteractionSpec {
+        hovered_item,
+        pressed_item,
+        hovered_path: selection_node_path(state.hovered, items),
+        pressed_path: selection_node_path(state.pressed, items),
+    }
+}
+
+fn ascii_lower(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = std.text.byte(value, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+fn font_name_for(spec: Option<barman.style_model.FontSpec>) -> str {
+    match spec {
+        .Some(value) => match barman.style_model.font_name(value.clone()) {
+            .Some(name) => name.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+fn font_bold_for(spec: Option<barman.style_model.FontSpec>) -> bool {
+    match spec {
+        .Some(.Detailed(details)) => match details.weight {
+            .Some(weight) => ascii_lower(weight) == "bold",
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+fn add_glyph_leaf(window: u64, text: str, color: str, font_name: str, bold: bool, font_size: f64, mut views: Vec<LeafView>, mut metrics: Vec<barman.content_layout.ContentMetrics>) -> () needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+    if text.is_empty() {
+        views.push(LeafView { handle: 0, width: 0.0, height: 0.0 })
+        metrics.push(barman.content_layout.ContentMetrics { width: 0.0, height: 0.0 })
+    } else {
+        let label = barman.appkit_bar.add_label_font(window, text, color, font_name.clone(), bold, font_size, 0.0, 0.0)?
+        barman.appkit_bar.set_hidden(label, true)
+        let size = barman.appkit_bar.label_size(label)
+        let width = size.width + 2.0
+        let height = size.height
+        views.push(LeafView { handle: label, width, height })
+        metrics.push(barman.content_layout.ContentMetrics { width, height })
+    }
+}
+
+fn add_leaf(window: u64, content: barman.content_model.Content, parent: barman.style_model.ResolvedStyle, path: Vec<u64>, hovered_path: Option<Vec<u64>>, pressed_path: Option<Vec<u64>>, node_configs: Map<str, barman.style_model.NodeConfig>, mut views: Vec<LeafView>, mut metrics: Vec<barman.content_layout.ContentMetrics>) -> () needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+    let meta = match content.clone() {
+        .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta,
+    }
+    let node_hovered = path_matches(path, hovered_path)
+    let node_pressed = path_matches(path, pressed_path)
+    let node_config: Option<barman.style_model.NodeConfig> = match meta.id {
+        .Some(node_id) => node_configs.lookup(node_id),
+        .None => .None,
+    }
+    let style = resolve_node_style_with_config(parent, meta, node_hovered, node_pressed, node_config)
+    match content {
+        .Row { children, .. } | .Column { children, .. } => {
+            let child_index: u64 = 0
+            for child in children {
+                let child_path = path.clone()
+                child_path.push(child_index)
+                add_leaf(window, child, style.clone(), child_path, clone_opt_path(hovered_path), clone_opt_path(pressed_path), node_configs.clone(), mut views, mut metrics)?
+                child_index += 1
+            }
+        },
+        .Text { text, .. } => {
+            let font = style.font.clone()
+            let size = font_px(font.clone(), 13.0)
+            add_glyph_leaf(window, text, style.foreground.clone(), font_name_for(font.clone()), font_bold_for(font), size, mut views, mut metrics)?
+        },
+        .Icon { icon, .. } => {
+            let icon_color = match style.icon_color.clone() {
+                .Some(value) => value,
+                .None => style.foreground.clone(),
+            }
+            let icon_font = icon_font_spec(style.font.clone(), style.icon_font.clone())
+            let glyph_size = font_px(icon_font.clone(), 13.0)
+            let glyph_font_name = font_name_for(icon_font.clone())
+            let glyph_bold = font_bold_for(icon_font.clone())
+            match icon {
+                .Text(value) => {
+                    if value.is_empty() {
+                        views.push(LeafView { handle: 0, width: 0.0, height: 0.0 })
+                        metrics.push(barman.content_layout.ContentMetrics { width: 0.0, height: 0.0 })
+                    } else {
+                        add_glyph_leaf(window, value, icon_color, glyph_font_name.clone(), glyph_bold, glyph_size, mut views, mut metrics)?
+                    }
+                },
+                .Structured(spec) => match spec.kind {
+                    .Glyph => add_glyph_leaf(window, spec.value, icon_color, glyph_font_name.clone(), glyph_bold, glyph_size, mut views, mut metrics)?,
+                    .SfSymbol => {
+                        let size = icon_px(style)
+                        let view = barman.appkit_bar.add_symbol(window, spec.value.clone(), icon_color.clone(), size, 0.0, 0.0)
+                        let handle = if view != 0 {
+                            barman.appkit_bar.set_hidden(view, true)
+                            view
+                        } else {
+                            let label = barman.appkit_bar.add_label_font(window, spec.value, icon_color, glyph_font_name.clone(), glyph_bold, glyph_size, 0.0, 0.0)?
+                            barman.appkit_bar.set_hidden(label, true)
+                            label
+                        }
+                        views.push(LeafView { handle, width: size, height: size })
+                        metrics.push(barman.content_layout.ContentMetrics { width: size, height: size })
+                    },
+                },
+            }
+        },
+        .Image { source, width, height, fit, template, .. } => {
+            let w = width.to_f64()
+            let h = height.to_f64()
+            let view = barman.appkit_bar.add_image(window, source, w, h, fit, style.foreground, template, 0.0, 0.0)
+            if view != 0 { barman.appkit_bar.set_hidden(view, true) }
+            views.push(LeafView { handle: view, width: w, height: h })
+            metrics.push(barman.content_layout.ContentMetrics { width: w, height: h })
+        },
+    }
+}
+
+fn build_item_views(window: u64, foreground: str, item: barman.content_model.Item, item_id: str, interaction: ItemInteraction, style_context: StyleContext) -> ItemViews needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+    let user = find_user_item_config(style_context.clone(), item_id)
+    let node_configs = match user.clone() {
+        .Some(config) => config.nodes.clone(),
+        .None => Map.new<str, barman.style_model.NodeConfig>(),
+    }
+    let style = resolve_item_style_with(foreground.clone(), item.clone(), interaction.hovered, interaction.pressed, style_context.theme.clone(), user.clone())
+    let border = match style.border.clone() {
+        .Some(value) => value.width.to_f64(),
+        .None => 0.0,
+    }
+    let rect_background = style.background.clone()
+    let rect_border_color: Option<str> = match style.border.clone() {
+        .Some(value) => .Some(value.color.clone()),
+        .None => .None,
+    }
+    let rect_corner_radius = style.corner_radius.to_f64()
+    let rect_handle = if rect_background is .Some(_) || rect_border_color is .Some(_) || rect_corner_radius > 0.0 {
+        barman.appkit_bar.add_rect_view(window, 0.0, 0.0, 1.0, 1.0, rect_background.clone() ?? "", rect_border_color.clone() ?? "", border, rect_corner_radius)
+    } else { 0 }
+    let views: Vec<LeafView> = []
+    let metrics: Vec<barman.content_layout.ContentMetrics> = []
+    add_leaf(window, item.content.clone(), style.clone(), Vec.new<u64>(), clone_opt_path(interaction.hovered_path), clone_opt_path(interaction.pressed_path), node_configs, mut views, mut metrics)?
+    let content_size = barman.content_layout.measure_content(item.content.clone(), metrics.view_of())
+    let natural = style.padding_left.to_f64() + style.padding_right.to_f64() + content_size.width + border * 2.0
+    let box_width = match style.width {
+        .Some(width) => width.to_f64(),
+        .None => natural,
+    }
+    let width = std.f64.max(box_width, 1.0)
+    let margin_left = style.margin_left.to_f64()
+    let margin_right = style.margin_right.to_f64()
+    let margin_top = style.margin_top.to_f64()
+    let margin_bottom = style.margin_bottom.to_f64()
+    ItemViews {
+        content: item.content.clone(),
+        leaves: views,
+        metrics,
+        box_width: width,
+        total_width: width + margin_left + margin_right,
+        margin_left,
+        margin_right,
+        margin_top,
+        margin_bottom,
+        padding_left: style.padding_left.to_f64(),
+        padding_right: style.padding_right.to_f64(),
+        padding_top: style.padding_top.to_f64(),
+        padding_bottom: style.padding_bottom.to_f64(),
+        border_width: border,
+        align: style.align,
+        rect_handle,
+        rect_background,
+        rect_border_color,
+        rect_border_width: border,
+        rect_corner_radius,
+    }
+}
+
+/// Match an item display selector against a screen identity: plain names match
+/// localized display names, and `id:` matches numeric display IDs (or UUIDs
+/// when available).
+pub fn display_matches(selector: str, name: str, number: u64) -> bool {
+    if selector.starts_with("id:") {
+        let value = selector[3..].clone()
+        let parsed = std.num.parse_u64(value) catch { _ => return false }
+        parsed == number
+    } else {
+        selector == name
+    }
+}
+
+/// Recompute panel item placement. Unchanged items reuse their existing leaf
+/// views; only `changed` or newly visible items have leaves created. The
+/// returned handle list contains stale leaves to remove after success.
+priv fn compute_placed(window: u64, screen_width: f64, height: f64, padding: f64, foreground: str, screen_name: str, screen_number: u64, groups: [Vec<str>], items: [(str, barman.content_model.Item)], existing: [PlacedItemView], changed: [str], interaction: InteractionSpec, style_context: StyleContext) -> (Vec<PlacedItemView>, Vec<u64>) needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+    let group_ids: Vec<Vec<str>> = []
+    let group_views: Vec<Vec<ItemViews>> = []
+    let reused_ids: Vec<str> = []
+    for group in groups {
+        let ids: Vec<str> = []
+        let views: Vec<ItemViews> = []
+        for id in group {
+            let item_id = id.clone()
+            let .Some(item) = find_item(items, item_id.clone()) else { continue }
+            if !item.visible { continue }
+            match item.display.clone() {
+                .Some(selector) => if !display_matches(selector, screen_name, screen_number) { continue },
+                .None => (),
+            }
+            let changed_flag = contains_str(changed, item_id)
+            let old = find_placed(existing, item_id.clone())
+            if !changed_flag && old is .Some(previous) {
+                views.push(item_views_from_placed(previous))
+                ids.push(item_id.clone())
+                reused_ids.push(item_id)
+            } else {
+                let hovered = option_str_matches(interaction.hovered_item, item_id.clone())
+                let pressed = option_str_matches(interaction.pressed_item, item_id.clone())
+                let hovered_path: Option<Vec<u64>> = if hovered { clone_opt_path(interaction.hovered_path) } else { .None }
+                let pressed_path: Option<Vec<u64>> = if pressed { clone_opt_path(interaction.pressed_path) } else { .None }
+                let built = build_item_views(window, foreground.clone(), item.clone(), item_id.clone(), ItemInteraction { hovered, pressed, hovered_path, pressed_path }, style_context.clone())?
+                views.push(built)
+                ids.push(item_id)
+            }
+        }
+        group_ids.push(ids)
+        group_views.push(views)
+    }
+    let totals: [f64; 3] = [0.0, 0.0, 0.0]
+    for g in 0..3 {
+        if g < group_views.len() {
+            let total = 0.0
+            for view in group_views[g] { total += view.total_width }
+            totals[g] = total
+        }
+    }
+    let bounds = barman.geometry.group_bounds(screen_width, padding, totals)
+    let placed: Vec<PlacedItemView> = []
+    let discarded_handles: Vec<u64> = []
+    for g in 0..3 {
+        if g >= group_views.len() { continue }
+        let capacity = std.f64.max(bounds[g].end - bounds[g].start, 0.0)
+        let content_width = std.f64.min(totals[g], capacity)
+        let x_start = match g {
+            0 => bounds[g].start,
+            1 => bounds[g].start + (capacity - content_width) / 2.0,
+            _ => bounds[g].end - content_width,
+        }
+        let x = x_start
+        let remaining = content_width
+        let count = group_views[g].len()
+        let index = 0
+        while index < count {
+            if remaining <= 0.0 {
+                for leaf in group_views[g][index].leaves {
+                    if leaf.handle != 0 { discarded_handles.push(leaf.handle) }
+                }
+                if group_views[g][index].rect_handle != 0 { discarded_handles.push(group_views[g][index].rect_handle) }
+                index += 1
+                continue
+            }
+            let view = group_views[g][index].clone()
+            let item_id = group_ids[g][index].clone()
+            let item_total = view.total_width
+            let width = std.f64.min(item_total, remaining)
+            let box_x = x + view.margin_left
+            let box_width = std.f64.min(std.f64.max(width - view.margin_left - view.margin_right, 0.0), view.box_width)
+            let border = view.border_width
+            let box_height = std.f64.max(height - view.margin_top - view.margin_bottom, 0.0)
+            let inner_width = std.f64.max(box_width - view.padding_left - view.padding_right - border * 2.0, 0.0)
+            let inner_height = std.f64.max(box_height - view.padding_top - view.padding_bottom - border * 2.0, 0.0)
+            let content_left = border + view.padding_left
+            let content_top = border + view.padding_top
+            if view.rect_handle != 0 {
+                let rect_y = height - view.margin_top - box_height
+                barman.appkit_bar.place_rect_view(view.rect_handle, box_x, rect_y, box_width, box_height, view.rect_background.clone() ?? "", view.rect_border_color.clone() ?? "", view.rect_border_width, view.rect_corner_radius)
+            }
+            let (placements, nodes) = barman.content_layout.layout_content_with_nodes(view.content.clone(), view.metrics.view_of(), inner_width, inner_height, view.align)
+            for leaf in view.leaves {
+                if leaf.handle != 0 { barman.appkit_bar.set_hidden(leaf.handle, true) }
+            }
+            for placement in placements {
+                let leaf_index = placement.leaf
+                if leaf_index < view.leaves.len() {
+                    let handle = view.leaves[leaf_index].handle
+                    if handle != 0 {
+                        let abs_x = box_x + content_left + placement.x
+                        let abs_top = view.margin_top + content_top + placement.top
+                        let y = height - abs_top - placement.height
+                        barman.appkit_bar.set_frame(handle, abs_x, y, placement.width, placement.height)
+                        barman.appkit_bar.set_hidden(handle, false)
+                    }
+                }
+            }
+            placed.push(PlacedItemView {
+                id: item_id,
+                box_x,
+                box_width,
+                margin_left: view.margin_left,
+                margin_right: view.margin_right,
+                margin_top: view.margin_top,
+                margin_bottom: view.margin_bottom,
+                content_left,
+                content_top_inset: content_top,
+                box_height,
+                leaves: view.leaves.clone(),
+                metrics: view.metrics.clone(),
+                content: view.content.clone(),
+                node_hits: nodes,
+                total_width: view.total_width,
+                padding_left: view.padding_left,
+                padding_right: view.padding_right,
+                padding_top: view.padding_top,
+                padding_bottom: view.padding_bottom,
+                border_width: view.border_width,
+                align: view.align,
+                rect_handle: view.rect_handle,
+                rect_background: view.rect_background.clone(),
+                rect_border_color: view.rect_border_color.clone(),
+                rect_border_width: view.rect_border_width,
+                rect_corner_radius: view.rect_corner_radius,
+            })
+            remaining -= width
+            x += width
+            index += 1
+        }
+    }
+    let to_remove: Vec<u64> = []
+    for old in existing {
+        if !contains_str(reused_ids.view_of(), old.id) {
+            for leaf in old.leaves {
+                if leaf.handle != 0 { to_remove.push(leaf.handle) }
+            }
+            if old.rect_handle != 0 { to_remove.push(old.rect_handle) }
+        }
+    }
+    for handle in discarded_handles { to_remove.push(handle) }
+    (placed, to_remove)
+}
+
+fn fill_panel(window: u64, frame: barman.geometry.Rect, visible: barman.geometry.Rect, screen_frame: barman.geometry.Rect, screen_name: str, screen_number: u64, height: f64, padding: f64, foreground: str, groups: [Vec<str>], items: [(str, barman.content_model.Item)], existing: [PlacedItemView], changed: [str], interaction: InteractionSpec, style_context: StyleContext) -> PanelView needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+    let (placed, removed) = compute_placed(window, frame.width, height, padding, foreground, screen_name.clone(), screen_number, groups, items, existing, changed, interaction, style_context)?
+    for handle in removed { barman.appkit_bar.remove_view(handle) }
+    let group_list: Vec<Vec<str>> = []
+    for group in groups { group_list.push(group.clone()) }
+    PanelView { window, frame, visible, screen_frame, screen_name: screen_name.clone(), screen_number, items: placed, width: frame.width, height, padding, groups: group_list }
+}
+
+fn render_groups_impl(groups: [Vec<str>], items: [(str, barman.content_model.Item)], displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, style_context: StyleContext, mut opened: Vec<u64>) -> Vec<PanelView> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+    let panels: Vec<PanelView> = []
+    let screens = barman.appkit_bar.screen_infos(displays_all)
+    if screens.is_empty() { fail .NoScreens }
+    for info in screens {
+        let visible = geometry_rect(info.visible)
+        let screen_frame = geometry_rect(info.frame)
+        let window = barman.appkit_bar.open_on_frame(info.frame, info.visible, height, background.clone(), foreground.clone())?
+        opened.push(window)
+        let actual = geometry_rect(barman.appkit_bar.window_frame(window))
+        let panel = fill_panel(window, actual, visible, screen_frame, info.name.clone(), info.number, height, padding, foreground.clone(), groups, items, Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), clone_interaction(interaction), style_context.clone())?
+        panels.push(panel)
+    }
+    panels
+}
+
+/// Create retained panels for the current screens and items. Releases every
+/// panel opened by this call if any display fails to render.
+pub fn render_panels_for_groups(groups: [Vec<str>], items: [(str, barman.content_model.Item)], displays_all: bool, height: f64, padding: f64, background: str, foreground: str, interaction: InteractionSpec, style_context: StyleContext) -> Result<Vec<PanelView>, barman.appkit_bar.AppKitError> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let opened: Vec<u64> = []
+    let result = try { render_groups_impl(groups, items, displays_all, height, padding, background, foreground, interaction, style_context, mut opened)? }
+    match result {
+        .Ok(panels) => .Ok(panels),
+        .Err(error) => {
+            for window in opened { barman.appkit_bar.close(window) catch { _ => () } }
+            .Err(error)
+        },
+    }
+}
+
+/// Selectively refresh one retained panel. Only `changed` item ids rebuild
+/// leaf views; every item is repositioned from current geometry.
+pub fn refresh_panel_with_context(panel: PanelView, items: [(str, barman.content_model.Item)], changed: [str], foreground: str, interaction: InteractionSpec, style_context: StyleContext) -> Result<PanelView, barman.appkit_bar.AppKitError> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let result = try { fill_panel(panel.window, panel.frame, panel.visible, panel.screen_frame, panel.screen_name.clone(), panel.screen_number, panel.height, panel.padding, foreground, panel.groups.view_of(), items, panel.items.view_of(), changed, interaction, style_context)? }
+    result
+}
+
+/// Convert a retained panel into the pure interaction model.
+pub fn to_interaction_panel(panel: PanelView, kind: barman.bar_interaction.PanelKind) -> barman.bar_interaction.Panel {
+    let items: Vec<barman.bar_interaction.PlacedItem> = []
+    for item in panel.items {
+        items.push(barman.bar_interaction.PlacedItem {
+            id: item.id.clone(),
+            box_x: item.box_x,
+            box_width: item.box_width,
+            margin_top: item.margin_top,
+            margin_bottom: item.margin_bottom,
+            content_left: item.content_left,
+            content_top_inset: item.content_top_inset,
+            nodes: item.node_hits.clone(),
+        })
+    }
+    barman.bar_interaction.Panel { id: panel.window, kind, frame: panel.frame, items }
+}
+
+/// Build hit-testable bar panels with an optional popup panel placed first so
+/// overlapping popup content receives pointer hits.
+pub fn interaction_panels(panels: [PanelView], popup: Option<PanelView>) -> Vec<barman.bar_interaction.Panel> {
+    let out: Vec<barman.bar_interaction.Panel> = []
+    if popup is .Some(panel) { out.push(to_interaction_panel(panel, .Popup)) }
+    for panel in panels { out.push(to_interaction_panel(panel, .Bar)) }
+    out
+}
+
+priv fn build_popup_panel(window: u64, owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: InteractionSpec, style_context: StyleContext, old_leaves: [LeafView]) -> PanelView needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+    let .Some(popup) = item.popup.clone() else { fail .InitializationFailed }
+    let .Some(anchor_item) = find_placed(owner_panel.items.view_of(), item_id) else { fail .InitializationFailed }
+    let hovered_root = option_str_matches(interaction.hovered_item, item_id)
+    let pressed_root = option_str_matches(interaction.pressed_item, item_id)
+    let style = resolve_popup_resolved(foreground.clone(), popup.clone(), hovered_root, pressed_root, style_context.clone(), item_id.clone())
+    let user_popup_nodes: Map<str, barman.style_model.NodeConfig> = match find_user_item_config(style_context, item_id) {
+        .Some(config) => match config.popup {
+            .Some(popup_config) => popup_config.nodes,
+            .None => Map.new<str, barman.style_model.NodeConfig>(),
+        },
+        .None => Map.new<str, barman.style_model.NodeConfig>(),
+    }
+    let views: Vec<LeafView> = []
+    let metrics: Vec<barman.content_layout.ContentMetrics> = []
+    add_leaf(window, popup.content.clone(), style.clone(), Vec.new<u64>(), clone_opt_path(interaction.hovered_path), clone_opt_path(interaction.pressed_path), user_popup_nodes, mut views, mut metrics)?
+    let content_size = barman.content_layout.measure_content(popup.content.clone(), metrics.view_of())
+    let border = match style.border.clone() {
+        .Some(value) => value.width.to_f64(),
+        .None => 0.0,
+    }
+    let natural_width = style.padding_left.to_f64() + style.padding_right.to_f64() + content_size.width + border * 2.0
+    let natural_height = style.padding_top.to_f64() + style.padding_bottom.to_f64() + content_size.height + border * 2.0
+    let width = std.f64.max(match style.width { .Some(value) => value.to_f64(), .None => natural_width }, 1.0)
+    let height = std.f64.max(match style.height { .Some(value) => value.to_f64(), .None => natural_height }, 1.0)
+    let anchor = barman.geometry.Rect {
+        x: owner_panel.frame.x + anchor_item.box_x,
+        y: owner_panel.frame.y + anchor_item.margin_bottom,
+        width: anchor_item.box_width,
+        height: anchor_item.box_height,
+    }
+    let frame = barman.geometry.compute_popup_frame(anchor, width, height, popup.placement, owner_panel.visible, barman.geometry.POPUP_GAP)
+    barman.appkit_bar.set_window_frame(window, appkit_rect(frame))
+    let background_color = match style.background.clone() { .Some(value) => value, .None => background.clone() }
+    barman.appkit_bar.set_window_background(window, background_color)
+    let content_left = border + style.padding_left.to_f64()
+    let content_top = border + style.padding_top.to_f64()
+    let inner_width = std.f64.max(width - style.padding_left.to_f64() - style.padding_right.to_f64() - border * 2.0, 0.0)
+    let inner_height = std.f64.max(height - style.padding_top.to_f64() - style.padding_bottom.to_f64() - border * 2.0, 0.0)
+    let (placements, nodes) = barman.content_layout.layout_content_with_nodes(popup.content.clone(), metrics.view_of(), inner_width, inner_height, style.align)
+    for leaf in views {
+        if leaf.handle != 0 { barman.appkit_bar.set_hidden(leaf.handle, true) }
+    }
+    for placement in placements {
+        let index = placement.leaf
+        if index < views.len() {
+            let handle = views[index].handle
+            if handle != 0 {
+                let abs_x = content_left + placement.x
+                let abs_top = content_top + placement.top
+                let y = height - abs_top - placement.height
+                barman.appkit_bar.set_frame(handle, abs_x, y, placement.width, placement.height)
+                barman.appkit_bar.set_hidden(handle, false)
+            }
+        }
+    }
+    let placed = PlacedItemView {
+        id: item_id.clone(),
+        box_x: 0.0,
+        box_width: width,
+        margin_left: 0.0,
+        margin_right: 0.0,
+        margin_top: 0.0,
+        margin_bottom: 0.0,
+        content_left,
+        content_top_inset: content_top,
+        box_height: height,
+        leaves: views.clone(),
+        metrics: metrics.clone(),
+        content: popup.content.clone(),
+        node_hits: nodes,
+        total_width: width,
+        padding_left: style.padding_left.to_f64(),
+        padding_right: style.padding_right.to_f64(),
+        padding_top: style.padding_top.to_f64(),
+        padding_bottom: style.padding_bottom.to_f64(),
+        border_width: border,
+        align: style.align,
+        rect_handle: 0,
+        rect_background: .None,
+        rect_border_color: .None,
+        rect_border_width: 0.0,
+        rect_corner_radius: 0.0,
+    }
+    for leaf in old_leaves {
+        if leaf.handle != 0 { barman.appkit_bar.remove_view(leaf.handle) }
+    }
+    PanelView { window, frame, visible: owner_panel.visible, screen_frame: owner_panel.screen_frame, screen_name: owner_panel.screen_name.clone(), screen_number: owner_panel.screen_number, items: [placed], width, height, padding: 0.0, groups: Vec.new<Vec<str>>() }
+}
+
+/// Open a popup panel anchored to an item's box on the owning bar panel.
+pub fn render_popup_panel(owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: InteractionSpec, style_context: StyleContext) -> Result<PanelView, barman.appkit_bar.AppKitError> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let initial = barman.appkit_bar.Rect {
+        origin: barman.appkit_bar.Point { x: owner_panel.frame.x, y: owner_panel.frame.y },
+        size: barman.appkit_bar.Size { width: 1.0, height: 1.0 },
+    }
+    let opened = try { barman.appkit_bar.open_popup(initial, background.clone())? }
+    match opened {
+        .Err(error) => .Err(error),
+        .Ok(window) => {
+            let empty_leaves: Vec<LeafView> = []
+            let result = try { build_popup_panel(window, owner_panel, item_id, item, foreground, background, interaction, style_context, empty_leaves.view_of())? }
+            match result {
+                .Ok(panel) => .Ok(panel),
+                .Err(error) => {
+                    barman.appkit_bar.close(window) catch { _ => () }
+                    .Err(error)
+                },
+            }
+        },
+    }
+}
+
+/// Refresh an open popup in place (keeping the same window handle) so hover
+/// and pressed popup node styles flow through without flicker.
+pub fn refresh_popup_panel(old: PanelView, owner_panel: PanelView, item_id: str, item: barman.content_model.Item, foreground: str, background: str, interaction: InteractionSpec, style_context: StyleContext) -> Result<PanelView, barman.appkit_bar.AppKitError> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let old_leaves = if old.items.len() > 0 { old.items[0].leaves.clone() } else { Vec.new<LeafView>() }
+    let result = try { build_popup_panel(old.window, owner_panel, item_id, item, foreground, background, interaction, style_context, old_leaves.view_of())? }
+    result
+}
+
+@derive(Copy)
+pub struct MenuLayoutEntry {
+    pub top: f64
+    pub height: f64
+}
+
+/// Pure, deterministic menu geometry used by the Blood-managed menu panel.
+pub fn menu_layout(menu: [barman.content_model.MenuItemSpec]) -> (f64, f64, Vec<MenuLayoutEntry>) {
+    let max_width = 120.0
+    let height = 4.0
+    let entries: Vec<MenuLayoutEntry> = []
+    for spec in menu {
+        if spec.separator {
+            entries.push(MenuLayoutEntry { top: height, height: 9.0 })
+            height += 9.0
+        } else {
+            let title = match spec.title.clone() { .Some(value) => value, .None => "" }
+            let text_width = 24.0 + title.len().to_f64() * 8.0 + if spec.checked { 16.0 } else { 0.0 }
+            if text_width > max_width { max_width = text_width }
+            entries.push(MenuLayoutEntry { top: height, height: 22.0 })
+            height += 22.0
+        }
+    }
+    height += 4.0
+    let width = std.f64.min(std.f64.max(max_width, 80.0), 420.0)
+    (width, height, entries)
+}
+
+pub fn menu_contains(menu: MenuPanelView, x: f64, y: f64) -> bool {
+    rect_contains(menu.frame, x, y)
+}
+
+/// Hit test a menu entry in screen coordinates. Disabled and separator entries
+/// are returned so the host can swallow the click; callers check `disabled`.
+pub fn menu_hit(menu: MenuPanelView, x: f64, y: f64) -> Option<MenuEntryView> {
+    if !menu_contains(menu, x, y) { return .None }
+    let local_top = menu.frame.height - (y - menu.frame.y)
+    for entry in menu.entries {
+        if local_top >= entry.top && local_top < entry.top + entry.height {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn add_menu_entries(window: u64, menu: [barman.content_model.MenuItemSpec], layout: [MenuLayoutEntry], frame: barman.geometry.Rect, foreground: str) -> Vec<MenuEntryView> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } fails { barman.appkit_bar.AppKitError } {
+    let entries: Vec<MenuEntryView> = []
+    let index: u64 = 0
+    for spec in menu {
+        if index >= layout.len() { break }
+        let layout_entry = layout[index]
+        let title = match spec.title.clone() { .Some(value) => value, .None => "" }
+        if spec.separator {
+            entries.push(MenuEntryView { id: spec.id.clone(), title: title, separator: true, disabled: true, checked: false, top: layout_entry.top, height: layout_entry.height, leaf: 0 })
+        } else {
+            let text = if spec.checked { "✓ ${title}" } else { title.clone() }
+            let y = frame.height - layout_entry.top - layout_entry.height + 4.0
+            let view = barman.appkit_bar.add_label(window, text, foreground.clone(), 13.0, 12.0, y)?
+            entries.push(MenuEntryView { id: spec.id.clone(), title: title, separator: false, disabled: spec.disabled, checked: spec.checked, top: layout_entry.top, height: layout_entry.height, leaf: view })
+        }
+        index += 1
+    }
+    entries
+}
+
+/// Render a context/dropdown menu as a Blood-managed popup panel anchored to
+/// the owner item, avoiding an Objective-C target/action bridge.
+pub fn render_menu_panel(owner_panel: PanelView, item_id: str, menu: [barman.content_model.MenuItemSpec], foreground: str, background: str) -> Result<MenuPanelView, barman.appkit_bar.AppKitError> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let (width, height, layout) = menu_layout(menu)
+    let .Some(anchor_item) = find_placed(owner_panel.items.view_of(), item_id) else { return .Err(.InitializationFailed) }
+    let anchor = barman.geometry.Rect {
+        x: owner_panel.frame.x + anchor_item.box_x,
+        y: owner_panel.frame.y + anchor_item.margin_bottom,
+        width: anchor_item.box_width,
+        height: anchor_item.box_height,
+    }
+    let frame = barman.geometry.compute_popup_frame(anchor, width, height, .Below, owner_panel.visible, barman.geometry.POPUP_GAP)
+    let opened = try { barman.appkit_bar.open_popup(appkit_rect(frame), background.clone())? }
+    let window = match opened {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let added = try { add_menu_entries(window, menu, layout.view_of(), frame, foreground.clone())? }
+    match added {
+        .Ok(entries) => .Ok(MenuPanelView {
+            window,
+            owner_panel: owner_panel.window,
+            owner_item: item_id.clone(),
+            frame,
+            visible: .Some(owner_panel.visible),
+            entries,
+            foreground: foreground.clone(),
+            background: background.clone(),
+            width,
+            height,
+        }),
+        .Err(error) => {
+            barman.appkit_bar.close(window) catch { _ => () }
+            .Err(error)
+        },
+    }
+}
+
+/// Close a popup or bar panel, releasing its leaf views and window.
+pub fn close_panel(panel: PanelView) needs { barman.appkit_bar.ObjC } {
+    for item in panel.items {
+        for leaf in item.leaves {
+            if leaf.handle != 0 { barman.appkit_bar.remove_view(leaf.handle) }
+        }
+    }
+    barman.appkit_bar.close(panel.window) catch { _ => () }
+}
+
+pub fn close_menu_panel(menu: MenuPanelView) needs { barman.appkit_bar.ObjC } {
+    for entry in menu.entries {
+        if entry.leaf != 0 { barman.appkit_bar.remove_view(entry.leaf) }
+    }
+    barman.appkit_bar.close(menu.window) catch { _ => () }
+}
+
+test "flattens nested text and skips images" {
+    let meta = barman.content_model.empty_meta()
+    let content = barman.content_model.Content.Row { meta: meta, gap: .None, align: .None, children: [
+        barman.content_model.Content.Text { meta: barman.content_model.empty_meta(), text: "one" },
+        barman.content_model.Content.Column { meta: barman.content_model.empty_meta(), gap: .None, align: .None, children: [
+            barman.content_model.Content.Text { meta: barman.content_model.empty_meta(), text: "two" },
+        ] },
+    ] }
+    assert flatten_text(content) == "one two"
+}
+
+test "icon size follows icon size and font fallbacks" {
+    let style = barman.style_model.initial("#ffffff")
+    assert icon_px(style) == 13.0
+    style.icon_size = .Some(20)
+    assert icon_px(style) == 20.0
+    let font_style = barman.style_model.initial("#ffffff")
+    font_style.font = .Some(.Detailed(barman.style_model.FontDetails { family: .None, name: .None, size: .Some(18), weight: .None }))
+    assert icon_px(font_style) == 18.0
+}
+
+fn interaction_item() -> barman.content_model.Item {
+    barman.content_model.Item {
+        id: "time",
+        position: .Right,
+        content: .Text { meta: barman.content_model.empty_meta(), text: "12:00" },
+        visible: true,
+        padding: 0,
+        foreground: .Some("#111111"),
+        background: .None,
+        display: .None,
+        style: barman.style_model.empty_style(),
+        states: Map.new<str, barman.style_model.Style>(),
+        state: .None,
+        menu: [],
+        popup: .None,
+    }
+}
+
+test "item style resolves hover pressed and explicit state in reference order" {
+    let item = interaction_item()
+    let hover = barman.style_model.empty_style()
+    hover.foreground = .Some("#222222")
+    let pressed = barman.style_model.empty_style()
+    pressed.foreground = .Some("#333333")
+    let active = barman.style_model.empty_style()
+    active.foreground = .Some("#444444")
+    item.states.insert("hover", hover)
+    item.states.insert("pressed", pressed)
+    item.states.insert("active", active)
+    assert resolve_item_style("#ffffff", item.clone(), false, false).foreground == "#111111"
+    assert resolve_item_style("#ffffff", item.clone(), true, false).foreground == "#222222"
+    assert resolve_item_style("#ffffff", item.clone(), false, true).foreground == "#333333"
+    assert resolve_item_style("#ffffff", item.clone(), true, true).foreground == "#333333"
+    item.state = .Some("active")
+    assert resolve_item_style("#ffffff", item, true, true).foreground == "#444444"
+}
+
+test "node style resolves hover and pressed states from host context" {
+    let meta = barman.content_model.empty_meta()
+    let hover = barman.style_model.empty_style()
+    hover.foreground = .Some("#222222")
+    let pressed = barman.style_model.empty_style()
+    pressed.foreground = .Some("#333333")
+    meta.states.insert("hover", hover)
+    meta.states.insert("pressed", pressed)
+    let parent = barman.style_model.initial("#ffffff")
+    assert resolve_node_style_for(parent.clone(), meta.clone(), false, false).foreground == "#ffffff"
+    assert resolve_node_style_for(parent.clone(), meta.clone(), true, false).foreground == "#222222"
+    assert resolve_node_style_for(parent.clone(), meta.clone(), true, true).foreground == "#333333"
+    meta.state = .Some("pressed")
+    assert resolve_node_style_for(parent, meta, false, false).foreground == "#333333"
+}
+
+test "path matching follows nested content indices" {
+    let hovered: Option<Vec<u64>> = .Some([1, 0])
+    assert path_matches([1, 0], hovered)
+    assert !path_matches([1], hovered)
+    assert !path_matches([], .None)
+}
+
+fn node_meta(id: Option<str>, action: Option<str>) -> barman.content_model.NodeMeta {
+    let meta = barman.content_model.empty_meta()
+    meta.id = id.clone()
+    meta.action = action.clone()
+    meta
+}
+
+test "node_path maps nested node ids to layout paths" {
+    let content: barman.content_model.Content = .Row { meta: node_meta(.Some("root"), .Some("root_action")), gap: .None, align: .None, children: [
+        .Text { meta: node_meta(.Some("first"), .None), text: "a" },
+        .Column { meta: node_meta(.Some("inner"), .None), gap: .None, align: .None, children: [
+            .Text { meta: node_meta(.Some("deep"), .Some("deep_action")), text: "b" },
+        ] },
+    ] }
+    assert node_path(content.clone(), "root") == .Some([])
+    assert node_path(content.clone(), "first") == .Some([0])
+    assert node_path(content.clone(), "inner") == .Some([1])
+    assert node_path(content.clone(), "deep") == .Some([1, 0])
+    assert node_path(content, "missing") is .None
+}
+
+test "interaction_from_selection resolves item and node paths" {
+    let item = interaction_item()
+    item.content = .Column { meta: node_meta(.Some("root"), .None), gap: .None, align: .None, children: [
+        .Text { meta: node_meta(.Some("child"), .Some("click")), text: "x" },
+    ] }
+    let items: Vec<(str, barman.content_model.Item)> = [("clock.time", item.clone())]
+    let state = barman.bar_interaction.new_state()
+    state.hovered = .Some(barman.bar_interaction.Selection { panel: 1, item: "clock.time", node_id: .Some("child"), action: .Some("click") })
+    let spec = interaction_from_selection(state.clone(), items.view_of())
+    assert spec.hovered_item == .Some("clock.time")
+    assert spec.hovered_path == .Some([0])
+    assert spec.pressed_item is .None
+    state.pressed = .Some(barman.bar_interaction.Selection { panel: 1, item: "clock.time", node_id: .Some("root"), action: .None })
+    let spec2 = interaction_from_selection(state, items.view_of())
+    assert spec2.pressed_item == .Some("clock.time")
+    assert spec2.pressed_path == .Some([])
+}
+
+test "to_interaction_panel preserves item hit geometry and nodes" {
+    let node = barman.content_layout.NodePlacement { path: Vec.new<u64>(), x: 1.0, top: 2.0, width: 10.0, height: 12.0, id: .Some("root"), action: .Some("open") }
+    let placed = PlacedItemView {
+        id: "clock.time",
+        box_x: 5.0,
+        box_width: 40.0,
+        margin_left: 1.0,
+        margin_right: 1.0,
+        margin_top: 2.0,
+        margin_bottom: 2.0,
+        content_left: 3.0,
+        content_top_inset: 4.0,
+        box_height: 22.0,
+        leaves: Vec.new<LeafView>(),
+        metrics: Vec.new<barman.content_layout.ContentMetrics>(),
+        content: .Text { meta: barman.content_model.empty_meta(), text: "x" },
+        node_hits: [node.clone()],
+        total_width: 42.0,
+        padding_left: 1.0,
+        padding_right: 1.0,
+        padding_top: 1.0,
+        padding_bottom: 1.0,
+        border_width: 0.0,
+        align: .Left,
+        rect_handle: 0,
+        rect_background: .None,
+        rect_border_color: .None,
+        rect_border_width: 0.0,
+        rect_corner_radius: 0.0,
+    }
+    let panel = PanelView {
+        window: 99,
+        frame: barman.geometry.Rect { x: 10.0, y: 20.0, width: 300.0, height: 26.0 },
+        visible: barman.geometry.Rect { x: 0.0, y: 0.0, width: 1000.0, height: 800.0 },
+        screen_frame: barman.geometry.Rect { x: 0.0, y: 0.0, width: 1000.0, height: 800.0 },
+        screen_name: "Main".clone(),
+        screen_number: 1,
+        items: [placed],
+        width: 300.0,
+        height: 26.0,
+        padding: 8.0,
+        groups: [["clock.time"]],
+    }
+    let interaction = to_interaction_panel(panel, .Bar)
+    assert interaction.id == 99
+    assert interaction.kind == .Bar
+    assert interaction.frame.x == 10.0
+    assert interaction.items.len() == 1
+    assert interaction.items[0].id == "clock.time"
+    assert interaction.items[0].box_x == 5.0 && interaction.items[0].box_width == 40.0
+    assert interaction.items[0].content_left == 3.0 && interaction.items[0].content_top_inset == 4.0
+    assert interaction.items[0].nodes.len() == 1
+}
+
+test "menu layout and hit test map entries to menu-local coordinates" {
+    let menu = [
+        barman.content_model.MenuItemSpec { id: .Some("open"), title: .Some("Open"), separator: false, disabled: false, checked: false },
+        barman.content_model.MenuItemSpec { id: .None, title: .None, separator: true, disabled: false, checked: false },
+        barman.content_model.MenuItemSpec { id: .Some("quit"), title: .Some("Quit"), separator: false, disabled: true, checked: true },
+    ]
+    let (width, height, layout) = menu_layout(menu)
+    assert width >= 80.0
+    assert height == 61.0
+    assert layout.len() == 3
+    assert layout[0].top == 4.0 && layout[0].height == 22.0
+    assert layout[1].top == 26.0 && layout[1].height == 9.0
+    assert layout[2].top == 35.0 && layout[2].height == 22.0
+    let panel = MenuPanelView {
+        window: 1,
+        owner_panel: 2,
+        owner_item: "clock.time",
+        frame: barman.geometry.Rect { x: 100.0, y: 200.0, width, height },
+        visible: .None,
+        entries: [
+            MenuEntryView { id: .Some("open"), title: "Open", separator: false, disabled: false, checked: false, top: 4.0, height: 22.0, leaf: 0 },
+            MenuEntryView { id: .None, title: "", separator: true, disabled: true, checked: false, top: 26.0, height: 9.0, leaf: 0 },
+            MenuEntryView { id: .Some("quit"), title: "Quit", separator: false, disabled: true, checked: true, top: 35.0, height: 22.0, leaf: 0 },
+        ],
+        foreground: "#ffffff",
+        background: "#000000",
+        width,
+        height,
+    }
+    assert menu_contains(panel.clone(), 110.0, 200.0 + height - 10.0)
+    assert !menu_contains(panel.clone(), 50.0, 200.0)
+    let first = menu_hit(panel.clone(), 110.0, 200.0 + height - 10.0)
+    assert first is .Some(found) && found.id == .Some("open") && !found.disabled
+    let separator = menu_hit(panel.clone(), 110.0, 200.0 + height - 30.0)
+    assert separator is .Some(found) && found.separator
+    let disabled = menu_hit(panel, 110.0, 200.0 + height - 40.0)
+    assert disabled is .Some(found) && found.disabled && found.checked
+}
+
+test "display selectors match names and numeric display ids" {
+    assert display_matches("Main", "Main", 1)
+    assert !display_matches("Main", "Secondary", 2)
+    assert display_matches("id:2", "Secondary", 2)
+    assert !display_matches("id:3", "Secondary", 2)
+    assert !display_matches("id:not-a-number", "Secondary", 2)
+}

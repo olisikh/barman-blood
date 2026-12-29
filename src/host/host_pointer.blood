@@ -1,0 +1,307 @@
+namespace barman.host_session
+
+// Translate AppKit events, apply interaction effects, and reconcile transient
+// popup/menu windows. The interaction state machine itself is in the bar module.
+const HOVER_CLOSE_NS: u64 = 200_000_000
+const NS_ESCAPE_KEY_CODE: u64 = 53
+
+fn clone_opt_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+fn geo_contains(rect: barman.geometry.Rect, x: f64, y: f64) -> bool {
+    x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+fn modifier_names(flags: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if (flags & 131072) != 0 { out.push("shift".clone()) }
+    if (flags & 262144) != 0 { out.push("ctrl".clone()) }
+    if (flags & 524288) != 0 { out.push("option".clone()) }
+    if (flags & 1048576) != 0 { out.push("command".clone()) }
+    out
+}
+
+fn event_screen_point(event: barman.appkit_bar.NativeEvent) -> (f64, f64) needs { barman.appkit_bar.ObjC, std.Unsafe } {
+    if event.window != 0 {
+        let frame = barman.appkit_bar.window_frame(event.window)
+        (frame.origin.x + event.x, frame.origin.y + event.y)
+    } else {
+        let point = barman.appkit_bar.mouse_location()
+        (point.x, point.y)
+    }
+}
+
+fn popup_interaction(session: SessionState, item_id: str) -> barman.bar_render.InteractionSpec {
+    let hovered_root = session.popup_inside
+    let pressed_root = false
+    let hovered_path: Option<Vec<u64>> = .None
+    let pressed_path: Option<Vec<u64>> = .None
+    if session.state.hovered_popup is .Some(found) {
+        if found.item == item_id {
+            hovered_root = true
+            if found.node_id is .Some(node_id) {
+                if find_item(session.items.view_of(), found.item) is .Some(item) {
+                    if item.popup is .Some(popup) {
+                        hovered_path = barman.bar_render.node_path(popup.content, node_id)
+                    }
+                }
+            }
+        }
+    }
+    if session.state.pressed_popup is .Some(found) {
+        if found.item == item_id {
+            pressed_root = true
+            if found.node_id is .Some(node_id) {
+                if find_item(session.items.view_of(), found.item) is .Some(item) {
+                    if item.popup is .Some(popup) {
+                        pressed_path = barman.bar_render.node_path(popup.content, node_id)
+                    }
+                }
+            }
+        }
+    }
+    let hovered_item: Option<str> = if hovered_root { .Some(item_id.clone()) } else { .None }
+    let pressed_item: Option<str> = if pressed_root { .Some(item_id.clone()) } else { .None }
+    barman.bar_render.InteractionSpec { hovered_item, pressed_item, hovered_path, pressed_path }
+}
+
+fn handle_input(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, input: barman.bar_interaction.Input) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+    let current = plugins
+    let outcome: Result<(), str> = .Ok(())
+    let panels = barman.bar_render.interaction_panels(session.panels.view_of(), session.popup)
+    let effects = barman.bar_interaction.step(mut session.state, input, panels.view_of(), session.items.view_of())
+    for effect in effects {
+        match effect {
+            .Dispatch(spec) => {
+                let plugin_event = barman.plugin_runtime.EventSpec {
+                    kind: spec.kind.clone(),
+                    item: clone_opt_str(spec.item),
+                    target: clone_opt_str(spec.target),
+                    action: clone_opt_str(spec.action),
+                    button: spec.button,
+                    modifiers: spec.modifiers.clone(),
+                }
+                let (next, result) = dispatch_spec(mut session, move current, plugin_event)
+                current = next
+                match result {
+                    .Ok(_) => (),
+                    .Err(message) => { outcome = .Err(message.clone()); break },
+                }
+            },
+            .TogglePopup(_) => { session.popup_dirty = true },
+            .OpenMenu { .. } => (),
+            .ClosePopup => { session.popup_dirty = true },
+            .Redraw(ids) => {
+                match refresh_changed(mut session, ids.view_of()) {
+                    .Ok(_) => (),
+                    .Err(message) => { outcome = .Err(message.clone()); break },
+                }
+                if session.state.popup is .Some(open) {
+                    if contains_str(ids.view_of(), open.item) { session.popup_dirty = true }
+                }
+                if session.state.menu is .Some(open) {
+                    if contains_str(ids.view_of(), open.item) { session.state.menu = .None }
+                }
+            },
+        }
+    }
+    (current, outcome)
+}
+
+fn sync_popup(mut session: SessionState) -> Result<(), str> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    if !session.popup_dirty { return .Ok(()) }
+    session.popup_dirty = false
+    if session.state.popup is .None {
+        if session.popup is .Some(panel) { barman.bar_render.close_panel(panel) }
+        session.popup = .None
+        session.popup_inside = false
+        return .Ok(())
+    }
+    let .Some(open) = session.state.popup else { return .Ok(()) }
+    let invalid = false
+    let item: Option<barman.content_model.Item> = .None
+    if find_item(session.items.view_of(), open.item) is .Some(found) {
+        if found.visible && found.popup is .Some(_) { item = .Some(found) } else { invalid = true }
+    } else { invalid = true }
+    if invalid || item is .None || find_panel(session.panels.view_of(), open.panel) is .None {
+        session.state.popup = .None
+        if session.popup is .Some(panel) { barman.bar_render.close_panel(panel) }
+        session.popup = .None
+        session.popup_inside = false
+        return .Ok(())
+    }
+    let .Some(owner) = find_panel(session.panels.view_of(), open.panel) else { return .Ok(()) }
+    let .Some(item_value) = item else { return .Ok(()) }
+    let interaction = popup_interaction(session, open.item)
+    if session.popup is .Some(old) {
+        let old_panel = old.clone()
+        match barman.bar_render.refresh_popup_panel(old_panel, owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone()) {
+            .Ok(updated) => { session.popup = .Some(updated) },
+            .Err(_) => return .Err("cannot refresh popup panel"),
+        }
+    } else {
+        match barman.bar_render.render_popup_panel(owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone()) {
+            .Ok(created) => { session.popup = .Some(created) },
+            .Err(_) => return .Err("cannot open popup panel"),
+        }
+    }
+    .Ok(())
+}
+
+fn sync_menu(mut session: SessionState) needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let desired = session.state.menu.clone()
+    let keep = match desired.clone() {
+        .Some(menu_open) => match session.menu {
+            .Some(panel) => panel.owner_panel == menu_open.panel && panel.owner_item == menu_open.item,
+            .None => false,
+        },
+        .None => session.menu is .None,
+    }
+    if keep { return }
+    if session.menu is .Some(panel) { barman.bar_render.close_menu_panel(panel) }
+    session.menu = .None
+    session.menu_pressed = false
+    session.menu_pressed_id = .None
+    if desired is .Some(menu_open) {
+        let item: Option<barman.content_model.Item> = .None
+        if find_item(session.items.view_of(), menu_open.item) is .Some(found) {
+            if found.visible && !found.menu.is_empty() { item = .Some(found) }
+        }
+        if item is .None || find_panel(session.panels.view_of(), menu_open.panel) is .None {
+            session.state.menu = .None
+            return
+        }
+        let .Some(owner) = find_panel(session.panels.view_of(), menu_open.panel) else { session.state.menu = .None; return }
+        let .Some(item_value) = item else { session.state.menu = .None; return }
+        match barman.bar_render.render_menu_panel(owner, menu_open.item.clone(), item_value.menu.view_of(), session.bar.foreground.clone(), session.bar.background.clone()) {
+            .Ok(panel) => { session.menu = .Some(panel) },
+            .Err(_) => { session.state.menu = .None },
+        }
+    }
+}
+
+fn update_popup_presence(mut session: SessionState, mouse_x: f64, mouse_y: f64, now: u64) needs { barman.appkit_bar.ObjC } {
+    let inside = false
+    if session.popup is .Some(panel) { inside = geo_contains(panel.frame, mouse_x, mouse_y) }
+    if inside != session.popup_inside {
+        session.popup_inside = inside
+        if session.popup is .Some(_) { session.popup_dirty = true }
+    }
+    if session.state.menu is .Some(_) { return }
+    if session.state.popup is .Some(open) {
+        if open.trigger == .Hover {
+            let hovered_owner = false
+            if session.state.hovered is .Some(found) {
+                if found.panel == open.panel && found.item == open.item { hovered_owner = true }
+            }
+            if hovered_owner || inside {
+                session.hover_popup_deadline = .None
+            } else if session.hover_popup_deadline is .Some(deadline) {
+                if now >= deadline {
+                    session.state.popup = .None
+                    session.state.hovered_popup = .None
+                    session.state.pressed_popup = .None
+                    session.hover_popup_deadline = .None
+                    session.popup_dirty = true
+                }
+            } else {
+                session.hover_popup_deadline = .Some(now + HOVER_CLOSE_NS)
+            }
+        } else {
+            session.hover_popup_deadline = .None
+        }
+    } else {
+        session.hover_popup_deadline = .None
+        if session.state.hovered is .Some(found) {
+            if find_item(session.items.view_of(), found.item) is .Some(item) {
+                if item.visible {
+                    if item.popup is .Some(popup) {
+                        if popup.trigger == .Hover {
+                            session.state.popup = .Some(barman.bar_interaction.OpenPopup { panel: found.panel, item: found.item.clone(), trigger: .Hover })
+                            session.state.pressed_popup = .None
+                            session.state.hovered_popup = .None
+                            session.hover_popup_deadline = .None
+                            session.popup_dirty = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn handle_native_event(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, event: barman.appkit_bar.NativeEvent) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+    let current = plugins
+    let modifiers = modifier_names(event.modifiers)
+    let input: Option<barman.bar_interaction.Input> = .None
+    if event.kind == 1 {
+        let (x, y) = event_screen_point(event)
+        if session.state.menu is .Some(_) {
+            let menu_option: Option<barman.bar_render.MenuPanelView> = match session.menu { .Some(menu) => .Some(menu.clone()), .None => .None }
+            if menu_option is .Some(menu) {
+                if barman.bar_render.menu_contains(menu, x, y) {
+                    let hit = barman.bar_render.menu_hit(menu, x, y)
+                    session.menu_pressed = true
+                    session.menu_pressed_id = .None
+                    if hit is .Some(entry) {
+                        if !entry.disabled && !entry.separator {
+                            if entry.id is .Some(entry_id) { session.menu_pressed_id = .Some(entry_id.clone()) }
+                        }
+                    }
+                    return (current, .Ok(()))
+                }
+            }
+        }
+        input = .Some(barman.bar_interaction.Input.PointerDown { x, y, modifiers })
+    } else if event.kind == 2 {
+        let (x, y) = event_screen_point(event)
+        if session.state.menu is .Some(_) && session.menu_pressed {
+            session.menu_pressed = false
+            let pressed_id = clone_opt_str(session.menu_pressed_id)
+            session.menu_pressed_id = .None
+            let menu_option: Option<barman.bar_render.MenuPanelView> = match session.menu { .Some(menu) => .Some(menu.clone()), .None => .None }
+            if menu_option is .Some(menu) {
+                let hit = barman.bar_render.menu_hit(menu, x, y)
+                if hit is .Some(entry) {
+                    if !entry.disabled && !entry.separator {
+                        if entry.id is .Some(entry_id) {
+                            if pressed_id is .Some(expected) {
+                                if expected == entry_id {
+                                    input = .Some(barman.bar_interaction.Input.MenuSelect { panel: menu.owner_panel, item: menu.owner_item.clone(), action: entry_id.clone(), modifiers })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if input is .None {
+                session.state.menu = .None
+                return (current, .Ok(()))
+            }
+        } else {
+            input = .Some(barman.bar_interaction.Input.PointerUp { x, y, modifiers })
+        }
+    } else if event.kind == 3 {
+        let (x, y) = event_screen_point(event)
+        input = .Some(barman.bar_interaction.Input.RightClick { x, y, modifiers })
+    } else if event.kind == 10 {
+        if barman.appkit_bar.event_key_code(event.handle) == NS_ESCAPE_KEY_CODE {
+            input = .Some(barman.bar_interaction.Input.Key { key: "escape".clone(), modifiers: Vec.new<str>() })
+        }
+    }
+    if input is .Some(value) {
+        handle_input(mut session, move current, value)
+    } else {
+        (current, .Ok(()))
+    }
+}
+
+test "modifier names follow reference ordering and bits" {
+    assert modifier_names(131072) == ["shift"]
+    assert modifier_names(131072 | 262144 | 524288 | 1048576) == ["shift", "ctrl", "option", "command"]
+    assert modifier_names(0).len() == 0
+}

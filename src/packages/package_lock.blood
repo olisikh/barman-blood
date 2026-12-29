@@ -1,0 +1,145 @@
+namespace barman.package_lock
+
+pub struct LockFile {
+    pub version: u32
+    pub packages: Vec<(str, str)>
+}
+
+fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20 { out.push_str("\\u"); out.push_hex(b.to_u64(), 4, .Upper) }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+fn missing_revision_error(text: str, entry_key: str) -> str {
+    let lines = text.split("\n")
+    let line_no: u64 = 0
+    for line in lines {
+        line_no += 1
+        let trimmed = line.trim()
+        if trimmed.starts_with("[packages.") && trimmed.ends_with("]") {
+            let inner = trimmed[10..trimmed.len() - 1]
+            if inner == entry_key {
+                return barman.plugin_manifest.render_toml_error(text, line_no, 1, trimmed.len(), "missing field `revision`")
+            }
+        }
+    }
+    match barman.plugin_manifest.locate_key_any(text, entry_key) {
+        .Some(info) => {
+            let start = info.value_col - 1
+            if start < info.line_text.len() && std.text.byte(info.line_text, start) == '{' {
+                let depth: i64 = 0
+                let end = start
+                while end < info.line_text.len() {
+                    let b = std.text.byte(info.line_text, end)
+                    if b == '{' { depth += 1 }
+                    else if b == '}' { depth -= 1; if depth == 0 { break } }
+                    end += 1
+                }
+                let len = if end < info.line_text.len() { end - start + 1 } else { 1 }
+                return barman.plugin_manifest.render_toml_error(text, info.line, info.value_col, len, "missing field `revision`")
+            }
+            return barman.plugin_manifest.render_toml_error(text, info.line, info.value_col, info.value_len, "missing field `revision`")
+        },
+        .None => barman.plugin_manifest.render_toml_error(text, 1, 1, 1, "missing field `revision`"),
+    }
+}
+
+pub fn parse(text: str) -> Result<LockFile, str> {
+    let root = toml.parse(text) catch {
+        e => {
+            let (line, col) = barman.plugin_manifest.toml_error_location(text, e.line, e.col, e.msg.clone())
+            let message = barman.plugin_manifest.toml_parse_message(e.msg.clone(), text, line)
+            return .Err("parse lockfile: ${barman.plugin_manifest.render_toml_error(text, line, col, 1, message)}")
+        },
+    }
+    let .Table(_) = root else { return .Err("parse lockfile: expected a table") }
+    let version_value = match root.get("version") {
+        .Some(value) => value,
+        .None => return .Err("parse lockfile: ${barman.plugin_manifest.missing_field_error(text, "version")}"),
+    }
+    let version = match version_value {
+        .Int(n) if n >= 0 && n <= std.u32.MAX.to_i64() => n.to_u32(),
+        other => return .Err("parse lockfile: ${barman.plugin_manifest.invalid_u32_error(text, "version", other.clone(), "version")}"),
+    }
+    let packages: Vec<(str, str)> = []
+    if root.get("packages") is .Some(raw_packages) {
+        let .Table(entries) = raw_packages else { return .Err("parse lockfile: packages must be a table") }
+        for entry in entries.clone() {
+            let .Table(fields) = entry.value else { return .Err("parse lockfile: package entry must be a table") }
+            let revision: Option<str> = .None
+            for field in fields {
+                if field.key == "revision" {
+                    let .Str { v } = field.value.clone() else { return .Err("parse lockfile: ${barman.plugin_manifest.wrong_type_error_any(text, "revision", field.value.clone(), "a string")}") }
+                    revision = .Some(v.clone())
+                }
+            }
+            let .Some(rev) = revision else { return .Err("parse lockfile: ${missing_revision_error(text, entry.key.clone())}") }
+            packages.push((entry.key.clone(), rev))
+        }
+    }
+    // Serde's BTreeMap orders lock keys deterministically.
+    for i in 0..packages.len() {
+        let j = i
+        while j > 0 && packages[j - 1].0 > packages[j].0 {
+            let left = packages[j - 1].clone()
+            let right = packages[j].clone()
+            packages[j - 1] = right
+            packages[j] = left
+        }
+    }
+    .Ok(LockFile { version, packages })
+}
+
+pub fn encode(lock: LockFile) -> str {
+    let packages = lock.packages.clone()
+    for i in 0..packages.len() {
+        let j = i
+        while j > 0 && packages[j - 1].0 > packages[j].0 {
+            let left = packages[j - 1].clone()
+            let right = packages[j].clone()
+            packages[j - 1] = right
+            packages[j] = left
+        }
+    }
+    let out = "version = ${lock.version}\n"
+    if packages.is_empty() { return "${out}[packages]\n" }
+    for entry in packages {
+        out.push("\n[packages.${quote(entry.0)}]\nrevision = ${quote(entry.1)}\n")
+    }
+    out
+}
+
+test "parses and encodes the reference lockfile fixture" {
+    let lock = match parse("version = 1\n[packages.\"git:github.com/test/package\"]\nrevision = \"abc\"\n") {
+        .Ok(value) => value,
+        .Err(_) => { assert false; return },
+    }
+    assert lock.version == 1
+    assert lock.packages == [("git:github.com/test/package", "abc")]
+    let encoded = encode(lock)
+    assert encoded.contains("version = 1")
+    assert encoded.contains("[packages.\"git:github.com/test/package\"]")
+    assert encoded.contains("revision = \"abc\"")
+    match parse(encoded) {
+        .Ok(round) => {
+            assert round.version == 1
+            assert round.packages.len() == 1
+        },
+        .Err(_) => assert false,
+    }
+    assert encode(LockFile { version: 1, packages: [] }) == "version = 1\n[packages]\n"
+    assert parse("packages = {}\n").is_err()
+    assert parse("version = 1\n[packages.x]\nother = 1\n").is_err()
+}

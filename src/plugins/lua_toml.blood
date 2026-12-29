@@ -1,0 +1,128 @@
+namespace barman
+
+/// Convert a detached Lua snapshot into the TOML value model used by plugin
+/// declaration decoders. Function markers are rejected rather than discarded.
+pub fn to_toml(move snapshot: LuaValue) -> Result<toml.Value, str> {
+    match snapshot {
+        .Nil => .Err("unexpected nil in plugin data"),
+        .Bool { value } => .Ok(toml.Value.Bool { v: value }),
+        .Integer { value } => .Ok(toml.Value.Int { v: value }),
+        .Float { value } => {
+            if value.is_nan() || value.is_infinite() { return .Err("non-finite float in plugin data") }
+            .Ok(toml.Value.Float { v: value })
+        },
+        .String { value } => .Ok(toml.Value.Str { v: value }),
+        .Function => .Err("unexpected function in plugin data"),
+        .Table { entries } => convert_table(move entries),
+    }
+}
+
+priv fn convert_table(move source: Vec<LuaEntry>) -> Result<toml.Value, str> {
+    if is_sequence(source) {
+        let entries = source
+        entries.sort_by { (a, b) -> std.Ordering => compare_integer_keys(a.key, b.key) }
+        let items = Vec.new<toml.Value>()
+        for entry in move entries {
+            let .Integer { value: _ } = entry.key else { return .Err("internal array key mismatch") }
+            let converted = to_toml(move entry.value)?
+            items.push(move converted)
+        }
+        return .Ok(toml.Value.Array { items })
+    }
+
+    let converted = Vec.new<toml.Entry>()
+    for entry in move source {
+        let .Ok(key) = table_key(move entry.key) else { return .Err("floating-point Lua table keys are unsupported in plugin data") }
+        for existing in converted.view_of() {
+            if existing.key == key { return .Err("duplicate stringified table key: $key") }
+        }
+        let value = to_toml(move entry.value)?
+        converted.push(toml.Entry { key, value })
+    }
+    let sorted = converted
+    sorted.sort_by { (a, b) -> std.Ordering => if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal } }
+    .Ok(toml.Value.Table { entries: sorted })
+}
+
+priv fn is_sequence(entries: [LuaEntry]) -> bool {
+    let total: u64 = 0
+    for entry in entries {
+        let .Integer { value } = entry.key else { return false }
+        if value < 1 || value.to_u64() > entries.len() { return false }
+        total += value.to_u64()
+    }
+    total == entries.len() * (entries.len() + 1) / 2
+}
+
+priv fn compare_integer_keys(a: LuaKey, b: LuaKey) -> std.Ordering {
+    let .Integer { value: av } = a else { return .Equal }
+    let .Integer { value: bv } = b else { return .Equal }
+    if av < bv { .Less } else if av > bv { .Greater } else { .Equal }
+}
+
+priv fn table_key(move key: LuaKey) -> Result<str, str> {
+    match key {
+        .String { value } => .Ok(value),
+        .Integer { value } => .Ok(std.text.show(value)),
+        .Bool { value } => .Ok(if value { "true" } else { "false" }),
+        .Float { .. } => .Err("floating-point Lua table keys are unsupported in plugin data"),
+    }
+}
+
+test "scalar values convert" {
+    let .Ok(toml.Value.Bool { v: true }) = to_toml(.Bool { value: true }) else { assert(false) }
+    let .Ok(toml.Value.Int { v: -7 }) = to_toml(.Integer { value: -7 }) else { assert(false) }
+    let .Ok(toml.Value.Float { v: float_value }) = to_toml(.Float { value: 1.5 }) else { assert(false) }
+    assert(float_value == 1.5)
+    let .Ok(toml.Value.Str { v: text_value }) = to_toml(.String { value: "hello" }) else { assert(false) }
+    assert(text_value == "hello")
+}
+
+test "missing and function values are errors" {
+    let .Err(nil_error) = to_toml(.Nil) else { assert(false) }
+    assert(nil_error == "unexpected nil in plugin data")
+    let .Err(function_error) = to_toml(.Function) else { assert(false) }
+    assert(function_error == "unexpected function in plugin data")
+}
+
+test "contiguous integer keys make ordered arrays" {
+    let entries = Vec.new<LuaEntry>()
+    entries.push(LuaEntry { key: .Integer { value: 2 }, value: .String { value: "second" } })
+    entries.push(LuaEntry { key: .Integer { value: 1 }, value: .String { value: "first" } })
+    let .Ok(toml.Value.Array { items }) = to_toml(.Table { entries }) else { assert(false) }
+    assert(items.len() == 2)
+    let .Str { v: first } = items[0] else { assert(false) }
+    let .Str { v: second } = items[1] else { assert(false) }
+    assert(first == "first")
+    assert(second == "second")
+}
+
+test "mixed and sparse keys make sorted string tables" {
+    let entries = Vec.new<LuaEntry>()
+    entries.push(LuaEntry { key: .String { value: "z" }, value: .Integer { value: 9 } })
+    entries.push(LuaEntry { key: .Bool { value: true }, value: .Bool { value: false } })
+    entries.push(LuaEntry { key: .Integer { value: 3 }, value: .String { value: "three" } })
+    let .Ok(toml.Value.Table { entries: result }) = to_toml(.Table { entries }) else { assert(false) }
+    assert(result.len() == 3)
+    assert(result[0].key == "3")
+    assert(result[1].key == "true")
+    assert(result[2].key == "z")
+}
+
+test "duplicate numeric array keys do not form a sequence" {
+    let entries = Vec.new<LuaEntry>()
+    entries.push(LuaEntry { key: .Integer { value: 1 }, value: .String { value: "one" } })
+    entries.push(LuaEntry { key: .Integer { value: 1 }, value: .String { value: "again" } })
+    let .Err(error) = to_toml(.Table { entries }) else { assert(false) }
+    assert(error == "duplicate stringified table key: 1")
+}
+
+test "duplicate stringified keys and non-finite floats are errors" {
+    let duplicate = Vec.new<LuaEntry>()
+    duplicate.push(LuaEntry { key: .Integer { value: 1 }, value: .Bool { value: true } })
+    duplicate.push(LuaEntry { key: .String { value: "1" }, value: .Bool { value: false } })
+    let .Err(duplicate_error) = to_toml(.Table { entries: duplicate }) else { assert(false) }
+    assert(duplicate_error == "duplicate stringified table key: 1")
+    let .Err(float_error) = to_toml(.Float { value: 0.0 / 0.0 }) else { assert(false) }
+    assert(float_error == "non-finite float in plugin data")
+}

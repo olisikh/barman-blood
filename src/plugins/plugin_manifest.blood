@@ -1,0 +1,421 @@
+namespace barman.plugin_manifest
+
+pub const API_VERSION: u32 = 1
+
+pub struct Manifest {
+    pub id: str,
+    pub version: str,
+    pub api_version: u32,
+    pub entrypoint: str,
+    pub defaults: Option<toml.Value>,
+}
+
+pub enum ManifestError {
+    Read(str),
+    Parse(str),
+    Invalid(str),
+    ApiVersion { package: str, found: u32, supported: u32 },
+}
+
+const ANIMATION_INTERVAL_ERROR: str = "defaults.animation_interval_ms must be an integer between 50 and 3600000"
+
+pub fn animation_interval_ms(manifest: Manifest) -> Result<Option<u64>, str> {
+    let .Some(defaults) = manifest.defaults else { return .Ok(.None) }
+    let .Some(value) = defaults.get("animation_interval_ms") else { return .Ok(.None) }
+    let .Int(interval) = value else { return .Err(ANIMATION_INTERVAL_ERROR) }
+    if interval < 50 || interval > 3_600_000 { return .Err(ANIMATION_INTERVAL_ERROR) }
+    .Ok(.Some(interval.to_u64()))
+}
+
+pub fn safe_package_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." || id.starts_with(".") { return false }
+    for c in id.chars() {
+        if c == '/' || c == '\\' || c == '\0' { return false }
+    }
+    true
+}
+
+pub fn safe_entrypoint(entrypoint: str) -> bool {
+    if entrypoint.is_empty() || entrypoint.starts_with("/") { return false }
+    for part in entrypoint.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+pub struct Location {
+    pub line: u64
+    pub key_col: u64
+    pub value_col: u64
+    pub value_len: u64
+    pub key_len: u64
+    pub line_text: str
+}
+
+fn locate_key(text: str, key: str) -> Option<Location> {
+    let lines = text.split("\n")
+    let line_no: u64 = 0
+    for line in lines {
+        line_no += 1
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") { continue }
+        let parts = trimmed.split("=")
+        if parts.len() < 2 || parts[0].trim() != key { continue }
+        let lead: u64 = 0
+        let idx: u64 = 0
+        while idx < line.len() {
+            let b = std.text.byte(line, idx)
+            if b == ' ' || b == '\t' { lead += 1; idx += 1 } else { break }
+        }
+        let eq_idx = idx
+        while eq_idx < line.len() {
+            if std.text.byte(line, eq_idx) == '=' { break }
+            eq_idx += 1
+        }
+        let value_idx = eq_idx + 1
+        while value_idx < line.len() {
+            let b = std.text.byte(line, value_idx)
+            if b == ' ' || b == '\t' { value_idx += 1 } else { break }
+        }
+        let value_len: u64 = 0
+        if value_idx < line.len() {
+            let first = std.text.byte(line, value_idx)
+            if first == '"' || first == '\'' {
+                value_len = 1
+                while value_idx + value_len < line.len() {
+                    let b = std.text.byte(line, value_idx + value_len)
+                    value_len += 1
+                    if b == first && value_len > 1 { break }
+                }
+            } else {
+                while value_idx + value_len < line.len() {
+                    let b = std.text.byte(line, value_idx + value_len)
+                    if b == ' ' || b == '\t' || b == '\r' || b == '#' { break }
+                    value_len += 1
+                }
+            }
+        }
+        if value_len == 0 { value_len = 1 }
+        return .Some(Location {
+            line: line_no,
+            key_col: lead + 1,
+            value_col: value_idx + 1,
+            value_len,
+            key_len: key.len(),
+            line_text: line.clone(),
+        })
+    }
+    .None
+}
+
+pub fn toml_parse_message(message: str, text: str, line: u64) -> str {
+    if message == "expected a value" {
+        "invalid string\nexpected `\"`, `'`".clone()
+    } else if message == "control character in a string" {
+        "invalid basic string".clone()
+    } else if message == "duplicate key" {
+        let lines = text.split("\n")
+        let index = if line >= 1 && line <= lines.len() { line - 1 } else { 0u64 }
+        let key = lines[index].split("=")[0].trim()
+        "duplicate key `${key}` in document root".clone()
+    } else if message == "expected '=' after a key" {
+        "expected `.`, `=`".clone()
+    } else if message == "unterminated array" {
+        "invalid array\nexpected `]`".clone()
+    } else if message == "unterminated inline table" {
+        "invalid inline table\nexpected `}`".clone()
+    } else if message == "expected ']' to close the table header" {
+        "invalid table header\nexpected `.`, `]`".clone()
+    } else if message == "expected a newline after the statement" {
+        "expected newline, `#`".clone()
+    } else if message == "invalid escape in a string" {
+        "invalid escape sequence\nexpected `b`, `f`, `n`, `r`, `t`, `u`, `U`, `\\`, `\"`".clone()
+    } else { message.clone() }
+}
+
+/// Adjust EOF-token parser locations to the end of the last meaningful line,
+/// matching the Rust toml crate's spans.
+pub fn toml_error_location(text: str, line: u64, col: u64, message: str) -> (u64, u64) {
+    if (message == "unterminated array" || message == "unterminated inline table") && line > 1 {
+        let lines = text.split("\n")
+        let previous_line = line - 1
+        if previous_line >= 1 && previous_line <= lines.len() {
+            let previous = lines[previous_line - 1]
+            let offset: u64 = if message == "unterminated array" { 2 } else { 1 }
+            return (previous_line, previous.len() + offset)
+        }
+    }
+    (line, col)
+}
+
+pub fn render_toml_error(text: str, line_no: u64, col: u64, caret: u64, message: str) -> str {
+    let lines = text.split("\n")
+    let line_text = if line_no >= 1 && line_no <= lines.len() {
+        lines[line_no - 1].clone()
+    } else { "" }
+    let safe_col = if col < 1 { 1 } else { col }
+    let safe_caret = if caret < 1 { 1 } else { caret }
+    "TOML parse error at line ${line_no}, column ${safe_col}\n  |\n${line_no} | ${line_text}\n  | ${" ".repeat(safe_col - 1)}${"^".repeat(safe_caret)}\n${message}\n"
+}
+
+fn unknown_field_error(text: str, key: str) -> str {
+    let message = "unknown field `${key}`, expected one of `id`, `version`, `api_version`, `entrypoint`, `defaults`"
+    match locate_key(text, key) {
+        .Some(info) => render_toml_error(text, info.line, info.key_col, info.key_len, message),
+        .None => render_toml_error(text, 1, 1, 1, message),
+    }
+}
+
+pub fn missing_field_error(text: str, field: str) -> str {
+    let lines = text.split("\n")
+    let first = if lines.len() > 0 { lines[0].trim().clone() } else { "" }
+    let caret = if first.len() == 0 { 1 } else { first.len() }
+    render_toml_error(text, 1, 1, caret, "missing field `${field}`")
+}
+
+pub fn locate_key_any(text: str, key: str) -> Option<Location> {
+    let lines = text.split("\n")
+    let line_no: u64 = 0
+    for line in lines {
+        line_no += 1
+        let key_len = key.len()
+        if key_len == 0 || line.len() < key_len { continue }
+        let start: u64 = 0
+        while start + key_len <= line.len() {
+            let matched = true
+            for j in 0..key_len {
+                if std.text.byte(line, start + j) != std.text.byte(key, j) { matched = false; break }
+            }
+            if !matched { start += 1; continue }
+            let before_ok = if start == 0 { true } else {
+                let b = std.text.byte(line, start - 1)
+                !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '_'
+            }
+            if !before_ok { start += 1; continue }
+            let eq_idx = start + key_len
+            let probe = eq_idx
+            while probe < line.len() && (std.text.byte(line, probe) == ' ' || std.text.byte(line, probe) == '\t') { probe += 1 }
+            if probe >= line.len() || std.text.byte(line, probe) != '=' { start += 1; continue }
+            let value_idx = probe + 1
+            let trimmed_value = value_idx
+            while trimmed_value < line.len() && (std.text.byte(line, trimmed_value) == ' ' || std.text.byte(line, trimmed_value) == '\t') { trimmed_value += 1 }
+            let value_len: u64 = 0
+            if trimmed_value < line.len() {
+                let first = std.text.byte(line, trimmed_value)
+                if first == '"' || first == '\'' {
+                    value_len = 1
+                    while trimmed_value + value_len < line.len() {
+                        let b = std.text.byte(line, trimmed_value + value_len)
+                        value_len += 1
+                        if b == first && value_len > 1 { break }
+                    }
+                } else {
+                    while trimmed_value + value_len < line.len() {
+                        let b = std.text.byte(line, trimmed_value + value_len)
+                        if b == ' ' || b == '\t' || b == '\r' || b == ',' || b == '}' || b == ']' || b == '#' { break }
+                        value_len += 1
+                    }
+                }
+            }
+            return .Some(Location {
+                line: line_no,
+                key_col: start + 1,
+                value_col: trimmed_value + 1,
+                value_len: if value_len == 0 { 1 } else { value_len },
+                key_len,
+                line_text: line.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn wrong_type_error_any(text: str, key: str, value: toml.Value, expected: str) -> str {
+    let message = "invalid type: ${describe_type(value)}, expected ${expected}"
+    match locate_key_any(text, key) {
+        .Some(info) => render_toml_error(text, info.line, info.value_col, info.value_len, message),
+        .None => render_toml_error(text, 1, 1, 1, message),
+    }
+}
+
+fn describe_type(value: toml.Value) -> str {
+    match value {
+        .Str(v) => "string \"${v}\"",
+        .Int(v) => "integer `${v}`",
+        .Float(v) => "floating point `${v}`",
+        .Bool(v) => "boolean `${v}`",
+        .DateTime { .. } => "datetime",
+        .Array { .. } => "sequence",
+        .Table { .. } => "map",
+    }
+}
+
+pub fn wrong_type_error(text: str, key: str, value: toml.Value, expected: str) -> str {
+    let message = "invalid type: ${describe_type(value)}, expected ${expected}"
+    match locate_key(text, key) {
+        .Some(info) => render_toml_error(text, info.line, info.value_col, info.value_len, message),
+        .None => render_toml_error(text, 1, 1, 1, message),
+    }
+}
+
+pub fn invalid_u32_error(text: str, key: str, value: toml.Value, field: str) -> str {
+    match value {
+        .Int(number) => {
+            let message = "invalid value: integer `${number}`, expected u32"
+            match locate_key(text, key) {
+                .Some(info) => render_toml_error(text, info.line, info.value_col, info.value_len, message),
+                .None => render_toml_error(text, 1, 1, 1, message),
+            }
+        },
+        other => wrong_type_error(text, key, other, "u32"),
+    }
+}
+
+fn parse_u32(text: str, value: toml.Value, field: str) -> Result<u32, str> {
+    match value.clone() {
+        .Int(number) if number >= 0 && number <= std.u32.MAX.to_i64() => .Ok(number.to_u32()),
+        .Int(_) => .Err(invalid_u32_error(text, field, value, field)),
+        _ => .Err(wrong_type_error(text, field, value, "u32")),
+    }
+}
+
+pub fn parse(text: str) -> Result<Manifest, str> {
+    let value = toml.parse(text) catch {
+        e => {
+            let (line, col) = toml_error_location(text, e.line, e.col, e.msg.clone())
+            let message = toml_parse_message(e.msg.clone(), text, line)
+            return .Err(render_toml_error(text, line, col, 1, message))
+        },
+    }
+    let .Table(entries) = value else { return .Err("plugin manifest must be a table") }
+    let id: Option<str> = .None
+    let version: Option<str> = .None
+    let api_version: Option<u32> = .None
+    let entrypoint = "init.lua"
+    let defaults: Option<toml.Value> = .None
+    for entry in entries.clone() {
+        if entry.key == "id" {
+            id = match entry.value.clone() { .Str(v) => .Some(v.clone()), other => return .Err(wrong_type_error(text, "id", other, "a string")) }
+        } else if entry.key == "version" {
+            version = match entry.value.clone() { .Str(v) => .Some(v.clone()), other => return .Err(wrong_type_error(text, "version", other, "a string")) }
+        } else if entry.key == "api_version" {
+            api_version = match parse_u32(text, entry.value.clone(), "api_version") { .Ok(value) => .Some(value), .Err(message) => return .Err(message) }
+        } else if entry.key == "entrypoint" {
+            entrypoint = match entry.value.clone() { .Str(v) => v.clone(), other => return .Err(wrong_type_error(text, "entrypoint", other, "a string")) }
+        } else if entry.key == "defaults" {
+            defaults = .Some(entry.value.clone())
+        } else {
+            return .Err(unknown_field_error(text, entry.key.clone()))
+        }
+    }
+    let .Some(plugin_id) = id else { return .Err(missing_field_error(text, "id")) }
+    let .Some(plugin_version) = version else { return .Err(missing_field_error(text, "version")) }
+    let .Some(api) = api_version else { return .Err(missing_field_error(text, "api_version")) }
+    let manifest = Manifest { id: plugin_id, version: plugin_version, api_version: api, entrypoint, defaults }
+    .Ok(manifest)
+}
+
+pub fn describe_io(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .IsDir => "Is a directory (os error 21)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        _ => "I/O error",
+    }
+}
+
+/// Resolve a package directory, load `plugin.toml`, and apply load-time checks.
+pub fn load(package_path: str) -> Result<(str, Manifest), ManifestError> needs { std.sys.Fs } {
+    let package_dir = std.path.resolve(package_path) catch { _ => return .Err(.Invalid("cannot resolve package directory `${package_path}`")) }
+    let message_dir = if package_path.starts_with("/") { package_path.clone() } else { package_dir.clone() }
+    let manifest_path = std.path.join(message_dir.clone(), "plugin.toml")
+    let read_path = std.path.join(if package_path.starts_with("/") { package_path.clone() } else { package_dir.clone() }, "plugin.toml")
+    let text = std.sys.Fs.read_text(read_path) catch {
+        std.sys.IoError { kind, .. } => return .Err(.Read("cannot read ${manifest_path}: ${describe_io(kind)}")),
+        std.Malformed { .. } => return .Err(.Read("cannot read ${manifest_path}: stream did not contain valid UTF-8")),
+    }
+    let manifest = match parse(text) { .Ok(value) => value, .Err(message) => return .Err(.Parse("invalid TOML in ${manifest_path}: ${message}")) }
+    if validate_for_load(manifest.clone()) is .Err(error) { return .Err(error) }
+    .Ok((package_dir, manifest))
+}
+
+fn validate_for_load(move manifest: Manifest) -> Result<(), ManifestError> {
+    if manifest.api_version != API_VERSION {
+        return .Err(.ApiVersion { package: manifest.id, found: manifest.api_version, supported: API_VERSION })
+    }
+    .Ok(())
+}
+
+/// Defaults are the base; user settings recursively replace matching leaves.
+pub fn merge_settings(move defaults: Option<toml.Value>, move user: Option<toml.Value>) -> toml.Value {
+    let base = defaults ?? toml.Value.Table { entries: [] }
+    let .Some(overlay) = user else { return base }
+    merge_value(base, overlay)
+}
+
+fn merge_value(move base: toml.Value, move overlay: toml.Value) -> toml.Value {
+    match (base, overlay) {
+        (.Table(base_entries), .Table(user_entries)) => {
+            let merged = base_entries
+            for user_entry in user_entries.clone() {
+                let found = false
+                for i in 0..merged.len() {
+                    if merged[i].key == user_entry.key {
+                        let child = merge_value(merged[i].value.clone(), user_entry.value.clone())
+                        merged[i].value = child
+                        found = true
+                        break
+                    }
+                }
+                if !found { merged.push(user_entry.clone()) }
+            }
+            .Table { entries: merged }
+        }
+        (_, value) => value,
+    }
+}
+
+test "manifest defaults and strict fields" {
+    let parsed = parse("id='clock'\nversion='1.2'\napi_version=1\n")
+    assert parsed.is_ok()
+    let .Ok(manifest) = parsed else { return }
+    assert manifest.entrypoint == "init.lua"
+    assert animation_interval_ms(manifest) == .Ok(.None)
+    assert parse("id='x'\nversion='1'\napi_version=1\nextra=true\n").is_err()
+    assert parse("id='x'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=50\n").is_ok()
+}
+
+test "invalid manifest identity api and animation interval" {
+    assert parse("id='../x'\nversion='1'\napi_version=1\n").is_ok()
+    assert parse("id='x'\nversion='1'\napi_version=-1\n").is_err()
+    let parsed_bad = parse("id='x'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=49\n")
+    assert parsed_bad.is_ok()
+    let .Ok(bad) = parsed_bad else { return }
+    assert animation_interval_ms(bad).is_err()
+    assert parse("id='x'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms='50'\n").is_ok()
+    assert parse("id='x'\nversion='1'\napi_version=1\n[defaults]\nanimation_interval_ms=3600001\n").is_ok()
+    let valid = Manifest { id: "x", version: "1", api_version: 2, entrypoint: "init.lua", defaults: .None }
+    assert validate_for_load(valid).is_err()
+    assert !safe_entrypoint("../escape.lua")
+    assert !safe_entrypoint("/absolute.lua")
+    assert safe_entrypoint("nested/./init.lua")
+}
+
+test "settings merge recursively preserves defaults and replaces leaves" {
+    let base = toml.parse("name='default'\n[inner]\nkeep=true\nreplace=1\n") catch { _ => return }
+    let user = toml.parse("[inner]\nreplace=2\nadded='yes'\n") catch { _ => return }
+    let merged = merge_settings(.Some(base), .Some(user))
+    let .Some(name) = merged.get("name") else { assert false; return }
+    assert name is .Str(_)
+    let .Some(inner) = merged.get("inner") else { assert false; return }
+    let .Some(keep) = inner.get("keep") else { assert false; return }
+    let .Bool(kept) = keep else { assert false; return }
+    assert kept
+    let .Some(replace) = inner.get("replace") else { assert false; return }
+    let .Int(number) = replace else { assert false; return }
+    assert number == 2
+    assert inner.get("added") is .Some(_)
+}

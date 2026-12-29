@@ -1,0 +1,69 @@
+namespace barman.host_run
+
+const IPC_POLL_MS: i32 = 50
+
+fn run_loop(mut server: barman.daemon_runtime.HostServer, move session: barman.host_session.Session) -> Result<bool, str> needs { std.os.Libc, std.sys.Signals, std.sys.Clock, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+    let current = session
+    let outcome: Result<bool, str> = .Ok(false)
+    loop {
+        let (next, pumped) = barman.host_session.pump(move current)
+        current = next
+        match pumped {
+            .Ok(_) => (),
+            .Err(message) => { outcome = .Err(message.clone()); break },
+        }
+        if barman.host_session.pending_snapshot(mut current) is .Some(snapshot) {
+            barman.daemon_runtime.update_snapshot(mut server, move snapshot)
+        }
+        match barman.daemon_runtime.poll_host(mut server, IPC_POLL_MS) {
+            .Ok(.Quit) => { break },
+            .Ok(.Reload) => { outcome = .Ok(true); break },
+            .Ok(.Idle) | .Ok(.Served) => (),
+            .Err(message) => { outcome = .Err(message.clone()); break },
+        }
+    }
+    barman.host_session.close(move current)
+    outcome
+}
+
+fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let session = barman.host_session.open(config_path)?
+    let server = match barman.daemon_runtime.start_host(socket, barman.host_session.snapshot(session)) {
+        .Ok(value) => value,
+        .Err(message) => {
+            barman.host_session.close(move session)
+            return .Err(message)
+        },
+    }
+    barman.host_session.begin(mut session, std.sys.Clock.now())
+    let outcome = run_loop(mut server, move session)
+    barman.daemon_runtime.close_host(move server)
+    outcome
+}
+
+/// Foreground IPC and AppKit host. Loads configuration, opens the bar panels,
+/// runs live pointer/plugin interaction, serves status/plugins/reload/stop,
+/// and rebuilds on accepted reload requests.
+pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let config_path = barman.config_argument(args)?
+    let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    loop {
+        match run_once(config_path.clone(), socket.clone()) {
+            .Ok(true) => continue,
+            .Ok(false) => return .Ok(()),
+            .Err(message) => return .Err(message.clone()),
+        }
+    }
+}
+
+test "rejects unknown host arguments" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.Unsafe } {
+            provide { std.sys.SystemProcess, barman.daemon_runtime.RuntimeSys, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.flock_service.Flock, barman.appkit_bar.ObjC, std.mem.Arena } {
+                assert run(["--unknown"]).is_err()
+                assert run(["--config"]).is_err()
+            }
+        }
+    }
+}

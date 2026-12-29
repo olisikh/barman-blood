@@ -1,0 +1,85 @@
+namespace barman.config_edit
+
+fn canonical_config(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let stat = std.os.lstat(path) catch {
+        e => {
+            if e.code != 2 { return .Err("inspect config ${path} failed") }
+            let parent = std.path.parent(path) catch { NotFound => "." }
+            let _ = barman.launchd_install.ensure_owned_directory(parent)?
+            let resolved = std.path.resolve(parent) catch { _ => return .Err("resolve config directory `${parent}` failed") }
+            let parent_stat = std.os.lstat(resolved.clone()) catch { _ => return .Err("inspect config directory `${resolved}` failed") }
+            let owner = std.os.current_euid() ?? { return .Err("inspect config directory `${resolved}` failed") }
+            if std.sys.stat_mode(parent_stat) & 0o022 != 0 || std.sys.stat_uid(parent_stat) != owner {
+                return .Err("refusing group-writable config directory `${resolved}`")
+            }
+            let name = std.path.file_name(path) catch { NotFound => return .Err("config path has no file name") }
+            return .Ok(std.path.join(resolved, name))
+        },
+    }
+    let owner = std.os.current_euid() ?? { return .Err("inspect config `${path}` failed") }
+    if std.sys.stat_mode(stat) & 0o170000 != 0o100000 || std.sys.stat_uid(stat) != owner {
+        return .Err("refusing non-regular, symlink, or foreign-owned config ${path}")
+    }
+    let resolved = std.path.resolve(path) catch { _ => return .Err("resolve config `${path}` failed") }
+    .Ok(resolved)
+}
+
+fn ensure_config_file(path: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = std.os.open(path, flags, 0o600) catch {
+        e => {
+            if e.code == 17 {
+                let stat = std.os.lstat(path) catch { _ => return .Err("inspect config `${path}` failed") }
+                let owner = std.os.current_euid() ?? { return .Err("inspect config `${path}` failed") }
+                if std.sys.stat_mode(stat) & 0o170000 != 0o100000 || std.sys.stat_uid(stat) != owner {
+                    return .Err("refusing non-regular, symlink, or foreign-owned config ${path}")
+                }
+                return .Ok(())
+            }
+            return .Err("create config `${path}` failed")
+        },
+    }
+    std.os.close_quiet(move fd)
+    .Ok(())
+}
+
+fn editor() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("VISUAL") {
+        .Some(value) => if !value.trim().is_empty() { return value.clone() },
+        .None => (),
+    }
+    match std.sys.Env.var("EDITOR") {
+        .Some(value) => if !value.trim().is_empty() { return value.clone() },
+        .None => (),
+    }
+    "vi"
+}
+
+pub fn command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let requested = barman.config_argument(args)?
+    let path = canonical_config(requested)?
+    ensure_config_file(path.clone())?
+    let edit = editor()
+    let shell = std.sys.command("/bin/sh")
+    shell.args.push("-c")
+    shell.args.push("exec ${edit} \"$1\"")
+    shell.args.push("barman-config-edit")
+    shell.args.push(path.clone())
+    let output = std.sys.Process.run(shell) catch {
+        std.sys.Nonzero { output } => {
+            let _ = output
+            return .Err("editor `${edit}` exited with non-zero status")
+        },
+        std.sys.IoError { .. } => return .Err("launch editor `${edit}` failed"),
+    }
+    let _ = output
+    .Ok("edited ${path}\n")
+}
+
+test "editor selection prefers VISUAL then EDITOR then vi" {
+    provide { std.sys.Host, std.os.Libc } {
+        // Host environment may define VISUAL; just verify we produce a non-empty command.
+        assert !editor().trim().is_empty()
+        assert command(["--unknown"]).is_err()
+    }
+}

@@ -1,0 +1,152 @@
+namespace barman.config_layout_select
+
+struct SelectArgs {
+    id: str
+    widgets: Vec<(str, str)>
+    config: Option<str>
+}
+
+fn parse_widget(value: str) -> Result<(str, str), str> {
+    let split: Option<u64> = .None
+    for i in 0..value.len() {
+        if std.text.byte(value, i) == '=' { split = .Some(i) }
+    }
+    let .Some(index) = split else { return .Err("--widget requires ITEM=SECTION") }
+    let id = value[0..index]
+    let section = value[index + 1..value.len()]
+    if id.is_empty() || (section != "left" && section != "center" && section != "right") {
+        return .Err("--widget requires a nonempty ITEM and left, center, or right SECTION")
+    }
+    .Ok((id.clone(), section.clone()))
+}
+
+fn parse_args(args: [str]) -> Result<SelectArgs, str> needs { std.sys.Env } {
+    let id: Option<str> = .None
+    let config: Option<str> = .None
+    let widgets: Vec<(str, str)> = []
+    let index = 0
+    while index < args.len() {
+        let value = args[index].clone()
+        if (value == "--config" || value == "-c") {
+            index += 1
+            if index >= args.len() { return .Err("--config requires a path") }
+            config = .Some(args[index].clone())
+        } else if value == "--widget" {
+            index += 1
+            if index >= args.len() { return .Err("--widget requires ITEM=SECTION") }
+            widgets.push(parse_widget(args[index].clone())?)
+        } else if value.starts_with("-") {
+            return .Err("unknown argument `${value}`")
+        } else if id.is_none() {
+            id = .Some(value)
+        } else {
+            return .Err("unexpected argument `${value}`")
+        }
+        index += 1
+    }
+    let .Some(id_value) = id else { return .Err("layout select requires a plugin ID") }
+    .Ok(SelectArgs { id: id_value, widgets, config })
+}
+
+fn raw_array(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return false }
+    let socket = std.path.join(home, ".config/barman/run/barman.sock")
+    let fd = std.os.unix_connect(socket) catch { _ => return false }
+    std.os.close_quiet(move fd)
+    true
+}
+
+fn select_command_impl(opts: SelectArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let config_path = match opts.config {
+        .Some(value) => value,
+        .None => barman.default_config_path()?,
+    }
+    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
+    let user_text = match snap.user { .Some(text) => text, .None => "" }
+    let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
+    barman.core_config.validate_value(layered.value.clone())?
+    let report = barman.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+    let found = false
+    for plugin_id in report.plugin_ids.clone() { if plugin_id == opts.id { found = true } }
+    if !found { return .Err("plugin `${opts.id}` is not declared or did not initialize") }
+    let prefix = "${opts.id}."
+    let owned: Vec<str> = []
+    let default_placements: Vec<(str, str)> = []
+    for (qualified, item) in report.items.clone() {
+        if qualified.starts_with(prefix) {
+            owned.push(qualified.clone())
+            let section = match item.position { .Left => "left", .Center => "center", .Right => "right" }
+            default_placements.push((qualified.clone(), section.clone()))
+        }
+    }
+    let placements: Vec<(str, str)> = []
+    if opts.widgets.is_empty() {
+        for placement in default_placements { placements.push(placement.clone()) }
+    } else {
+        for (raw_id, section) in opts.widgets {
+            let qualified = if raw_id.starts_with(prefix) { raw_id.clone() } else { "${prefix}${raw_id}" }
+            if !owned.contains(qualified.clone()) { return .Err("widget `${qualified}` does not belong to plugin `${opts.id}`") }
+            for (existing, _) in placements.clone() {
+                if existing == qualified { return .Err("widget `${qualified}` was selected more than once") }
+            }
+            placements.push((qualified.clone(), section.clone()))
+        }
+    }
+    let old_left: Vec<str> = []
+    let old_center: Vec<str> = []
+    let old_right: Vec<str> = []
+    if layered.value.get("layout") is .Some(layout) {
+        old_left = barman.config_layout.section(layout.clone(), "left")?
+        old_center = barman.config_layout.section(layout.clone(), "center")?
+        old_right = barman.config_layout.section(layout, "right")?
+    }
+    let left: Vec<str> = []
+    let center: Vec<str> = []
+    let right: Vec<str> = []
+    for item in old_left { if !owned.contains(item.clone()) { left.push(item.clone()) } }
+    for item in old_center { if !owned.contains(item.clone()) { center.push(item.clone()) } }
+    for item in old_right { if !owned.contains(item.clone()) { right.push(item.clone()) } }
+    for (item, section) in placements {
+        if section == "left" { left.push(item.clone()) } else if section == "center" { center.push(item.clone()) } else { right.push(item.clone()) }
+    }
+    let edited = try { toml.set_value(user_text, "layout.left", raw_array(left))? } catch { _ => return .Err("update layout.left failed") }
+    let edited = try { toml.set_value(edited, "layout.center", raw_array(center))? } catch { _ => return .Err("update layout.center failed") }
+    let edited = try { toml.set_value(edited, "layout.right", raw_array(right))? } catch { _ => return .Err("update layout.right failed") }
+    let new_layers = barman.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
+    let _ = barman.local_inspection.inspect_config(config_path.clone(), new_layers.value)?
+    let mode = if snap.user is .Some(_) { let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }; 0o777 & std.sys.stat_mode(stat).to_u32() } else { 0o600 }
+    barman.config_layout_edit.publish_user_text(config_path, edited, mode)?
+    if barman.host_reload.reload_if_running()? {
+        return .Ok("layout updated and active host reloaded\n")
+    }
+    .Ok("layout updated; Barman is not running\n")
+}
+
+
+pub fn select_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let opts = parse_args(args)?
+    let running = barman.host_reload.is_running()
+    let result = select_command_impl(opts)
+    match result {
+        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
+        .Ok(value) => .Ok(value),
+    }
+}
+test "select parser requires plugin id and valid widgets" {
+    provide { std.sys.Host } {
+        assert parse_args([]).is_err()
+        assert parse_args(["--widget", "a=left"]).is_err()
+        assert parse_args(["clock", "--widget", "bad"]).is_err()
+        assert parse_args(["clock", "extra"]).is_err()
+    }
+}
