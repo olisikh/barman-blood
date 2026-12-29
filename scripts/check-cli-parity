@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Compare implemented CLI slices against a compiled reference Barman binary.
 set -eu
+keep_going=false
+if [ "${1:-}" = --keep-going ]; then
+  keep_going=true
+  shift
+fi
+mismatches=0
 if [ "$#" -ne 2 ]; then
-  echo "usage: $0 REFERENCE_BARMAN BLOOD_BARMAN" >&2
+  echo "usage: $0 [--keep-going] REFERENCE_BARMAN BLOOD_BARMAN" >&2
   exit 2
 fi
 reference=$1
@@ -140,7 +146,9 @@ check() {
     printf '\nreference exit %s, port exit %s\n' "$reference_status" "$port_status" >&2
     diff -u "$work/reference.out" "$work/port.out" >&2 || :
     diff -u "$work/reference.err" "$work/port.err" >&2 || :
-    exit 1
+    mismatches=$((mismatches + 1))
+    if [ "$keep_going" = false ]; then exit 1; fi
+    return 0
   fi
   printf 'ok:'
   printf ' %q' "$@"
@@ -279,3 +287,7 @@ for name in syntax schema-root schema-bar schema-layout schema-theme schema-item
   check config check --config "$work/$name.toml"
 done
 check config view --config "$work/schema-root.toml" --effective
+if [ "$mismatches" -ne 0 ]; then
+  printf '%s CLI comparison(s) diverged\n' "$mismatches" >&2
+  exit 1
+fi
