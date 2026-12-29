@@ -294,7 +294,7 @@ fn stage_worker_reply(path: str, reply: Result<barman.package_worker.Reply, str>
     let report = barman.package_worker.decode_report(reply.report ?? return .Err("missing candidate worker report"))?
     let layered = barman.config_layers.parse_at(user, publication.defaults_before, path)?
     barman.core_config.validate_value(layered.value.clone())?
-    let replacement = match barman.host_config.adopt(layered, report, strict) {
+    let replacement = match barman.host_config.adopt_prechecked(layered, report, strict) {
         .Ok(prepared) => barman.host_session.open_prepared(path, prepared, strict),
         .Err(error) => return .Err("reload rejected; active configuration unchanged: ${error}"),
     }

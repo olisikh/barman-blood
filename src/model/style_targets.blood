@@ -41,7 +41,7 @@ pub fn describe(target: barman.style_selector.MatchTarget) -> str {
     let owner = if target.plugin.is_empty() { target.item.clone() } else { "${target.plugin}.${target.item}" }
     match target.kind {
         .Item => "item `${owner}`",
-        .Popup => "item `${owner}` popup",
+        .Popup => "popup of item `${owner}`",
         _ => {
             let scope = match target.id {
                 .Some(id) => "`${id}`",

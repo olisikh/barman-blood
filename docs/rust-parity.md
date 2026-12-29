@@ -4,7 +4,7 @@ The reference is [Rust Barman `3891859`](https://github.com/olisikh/barman/tree/
 
 | Behavior | Blood implementation and verification |
 | --- | --- |
-| Selector styles | `[style."selector"]` rules match widget classes, states, and ancestry. Default and user rules keep separate precedence. Existing valid `[theme]` and `[items]` configurations still load. The [CLI comparison](../scripts/check-cli-parity) matches all 124 cases, including effective TOML, JSON, and YAML. |
+| Selector styles | `[style."selector"]` rules match widget classes, states, and ancestry. Default and user rules keep separate precedence. Existing valid `[theme]` and `[items]` configurations still load. The [CLI comparison](../scripts/check-cli-parity) matches all 132 cases, including item, popup, and action-node conflict diagnostics in effective output. |
 | Styled boxes | Bar and popup nodes have separate paint and content clips, with rounded edges, padding, margins, and borders. Native tests exercise the view hierarchy; layout tests check placement and hit rectangles. |
 | Package management | Typed IPC stages candidates off the AppKit thread and streams progress. The host serves the active session while a candidate prepares, its plugin workers report ready, and an authorized worker publishes to disk. The [management smoke](../scripts/check-management-smoke) tests slow Git, rollback, and mixed Rust/Blood client–host pairs. The [publication protocol check](../scripts/check-publication-worker) verifies complete requests, truncated input, and stale snapshots. The [publication smoke](../scripts/check-publication-smoke) holds the worker before a durable rename and checks that the active session remains available and stop waits for publication. |
 | Images | Two worker processes decode and rasterize to the destination pixels. The cache keys include source revision, fit, box, and display scale. The [image smoke](../scripts/check-image-smoke) checks raster bytes, source limits, cache invalidation, and nonfatal diagnostics. |
@@ -14,4 +14,4 @@ The reference is [Rust Barman `3891859`](https://github.com/olisikh/barman/tree/
 ## Remaining verification and differences
 
 - **Pointer and display verification:** [The pointer smoke](../scripts/check-pointer-smoke) requires macOS event-posting permission and a single display. It returned skip (77) on the development host. Real clicks, hover transitions, and display hot-plug remain unverified. Geometry and native hierarchy tests do not replace those checks.
-- **Worker differences:** Blood uses subprocesses and Rust uses threads. Exact diagnostics outside the differential fixtures, including ordering and multiplicity for complex selector conflicts, are not established.
+- **Worker differences:** Blood uses subprocesses and Rust uses threads. Like the Rust reference, inspection tests one changed content-node state at a time; it does not exhaust simultaneous state changes on multiple nodes.

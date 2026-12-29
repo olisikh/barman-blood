@@ -22,25 +22,35 @@ pub fn prepare(config_path: str, user: str, defaults: Option<str>, lock: Option<
     let layered = barman.config_layers.parse_at(user, defaults, config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
     let report = barman.local_inspection.inspect_config_with(config_path.clone(), layered.value.clone(), lock)?
-    adopt_inspection(layered, report)
-}
-
-/// Validate resolved data from a preparation worker without rerunning Lua.
-pub fn adopt_inspection(layered: barman.config_layers.Layered, report: barman.local_inspection.Inspection) -> Result<PreparedConfig, str> {
     adopt(layered, report, true)
 }
 
-/// Startup can show healthy widgets with diagnostics; a running host only
-/// replaces its active layout after a candidate clears all validation.
+/// Resolve styles during worker inspection. Startup keeps healthy widgets with
+/// diagnostics; a running host replaces its layout only after strict validation.
 pub fn adopt(layered: barman.config_layers.Layered, report: barman.local_inspection.Inspection, strict: bool) -> Result<PreparedConfig, str> {
-    let report = report.clone()
-    let sheet = match barman.style_sheet.compile(layered.default_style, layered.user_style) {
-        .Ok(sheet) => sheet,
-        .Err(err) => return .Err("invalid style: ${err}"),
-    }
+    let sheet = compile_sheet(layered)?
+    let checked = report.clone()
     let styles = barman.style_inspection.inspect(report, sheet)
-    for error in styles.errors { report.configuration_errors.push(error.clone()) }
-    if strict && barman.local_inspection.inspection_error(report.clone()) is .Some(message) { return .Err(message) }
+    for error in styles.errors { checked.configuration_errors.push(error.clone()) }
+    assemble(layered, checked, sheet, strict)
+}
+
+/// The private preparation worker already inspected every selector state. The
+/// event loop revalidates the typed declarations/config but must not repeat
+/// that traversal or append the same diagnostics twice.
+pub fn adopt_prechecked(layered: barman.config_layers.Layered, report: barman.local_inspection.Inspection, strict: bool) -> Result<PreparedConfig, str> {
+    assemble(layered, report, compile_sheet(layered)?, strict)
+}
+
+fn compile_sheet(layered: barman.config_layers.Layered) -> Result<barman.style_sheet.Sheet, str> {
+    match barman.style_sheet.compile(layered.default_style, layered.user_style) {
+        .Ok(sheet) => .Ok(sheet),
+        .Err(err) => .Err("invalid style: ${err}"),
+    }
+}
+
+fn assemble(layered: barman.config_layers.Layered, report: barman.local_inspection.Inspection, sheet: barman.style_sheet.Sheet, strict: bool) -> Result<PreparedConfig, str> {
+    if strict && barman.local_inspection.inspection_error(report) is .Some(message) { return .Err(message) }
     let bar = match barman.config_parse.parse_value(layered.value.get("bar")) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
@@ -65,5 +75,5 @@ pub fn adopt(layered: barman.config_layers.Layered, report: barman.local_inspect
             }
         }
     }
-    .Ok(PreparedConfig { sheet, report, bar, theme, item_configs, entries })
+    .Ok(PreparedConfig { sheet: sheet.clone(), report: report.clone(), bar, theme, item_configs, entries })
 }
