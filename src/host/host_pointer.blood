@@ -36,34 +36,10 @@ fn event_screen_point(event: barman.appkit_bar.NativeEvent) -> (f64, f64) needs 
 }
 
 fn popup_interaction(session: SessionState, item_id: str, owner: u64) -> barman.bar_render.PopupInteraction {
-    let hovered_root = session.popup_inside
-    let pressed_root = false
-    let hovered_path: Option<Vec<u64>> = .None
-    let pressed_path: Option<Vec<u64>> = .None
-    if session.state.hovered_popup is .Some(found) {
-        if found.item == item_id {
-            hovered_root = true
-            if found.node_id is .Some(node_id) {
-                if find_item(session.items.view_of(), found.item) is .Some(item) {
-                    if item.popup is .Some(popup) {
-                        hovered_path = barman.bar_render.node_path(popup.content, node_id)
-                    }
-                }
-            }
-        }
-    }
-    if session.state.pressed_popup is .Some(found) {
-        if found.item == item_id {
-            pressed_root = true
-            if found.node_id is .Some(node_id) {
-                if find_item(session.items.view_of(), found.item) is .Some(item) {
-                    if item.popup is .Some(popup) {
-                        pressed_path = barman.bar_render.node_path(popup.content, node_id)
-                    }
-                }
-            }
-        }
-    }
+    let hovered_root = session.popup_inside || (session.state.hovered_popup is .Some(found) && found.item == item_id)
+    let pressed_root = session.state.pressed_popup is .Some(found) && found.item == item_id
+    let hovered_path = if session.state.hovered_popup is .Some(found) && found.item == item_id { found.node_path.clone() } else { Option<Vec<u64>>.None }
+    let pressed_path = if session.state.pressed_popup is .Some(found) && pressed_root { found.node_path.clone() } else { Option<Vec<u64>>.None }
     barman.bar_render.PopupInteraction {
         owner_hovered: session.state.hovered is .Some(found) && found.panel == owner && found.item == item_id,
         owner_pressed: session.state.pressed is .Some(found) && found.panel == owner && found.item == item_id,

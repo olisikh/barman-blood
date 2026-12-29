@@ -49,12 +49,9 @@ priv struct ItemViews {
 /// Hover/pressed state passed into a panel render/refresh so item and node
 /// `states.hover` / `states.pressed` styles resolve against live interaction.
 pub struct InteractionSpec {
-    pub hovered_item: Option<str>
-    pub pressed_item: Option<str>
-    pub hovered_path: Option<Vec<u64>>
-    pub pressed_path: Option<Vec<u64>>
+    pub hovered: Option<barman.bar_interaction.Selection>
+    pub pressed: Option<barman.bar_interaction.Selection>
 }
-
 pub struct PopupInteraction {
     pub owner_hovered: bool
     pub owner_pressed: bool
@@ -168,24 +165,15 @@ fn clone_opt_path(value: Option<Vec<u64>>) -> Option<Vec<u64>> {
     }
 }
 
-pub fn no_interaction() -> InteractionSpec {
-    InteractionSpec { hovered_item: .None, pressed_item: .None, hovered_path: .None, pressed_path: .None }
-}
+pub fn no_interaction() -> InteractionSpec { InteractionSpec { hovered: .None, pressed: .None } }
 
-fn clone_interaction(spec: InteractionSpec) -> InteractionSpec {
-    InteractionSpec {
-        hovered_item: clone_opt_str(spec.hovered_item),
-        pressed_item: clone_opt_str(spec.pressed_item),
-        hovered_path: clone_opt_path(spec.hovered_path),
-        pressed_path: clone_opt_path(spec.pressed_path),
-    }
+fn interaction_for_item(spec: InteractionSpec, window: u64, item: str) -> ItemInteraction {
+    let hovered = spec.hovered is .Some(hit) && hit.panel == window && hit.item == item
+    let pressed = spec.pressed is .Some(hit) && hit.panel == window && hit.item == item
+    let hovered_path = if spec.hovered is .Some(hit) && hovered { hit.node_path.clone() } else { Option<Vec<u64>>.None }
+    let pressed_path = if spec.pressed is .Some(hit) && pressed { hit.node_path.clone() } else { Option<Vec<u64>>.None }
+    ItemInteraction { hovered, pressed, hovered_path, pressed_path }
 }
-
-fn option_str_matches(value: Option<str>, expected: str) -> bool {
-    if value is .Some(found) { return found == expected }
-    false
-}
-
 fn path_matches(path: Vec<u64>, expected: Option<Vec<u64>>) -> bool {
     if expected is .Some(target) { return path == target }
     false
@@ -317,61 +305,9 @@ fn resolve_node_style_for(parent: barman.style_model.ResolvedStyle, meta: barman
     resolve_node_style_with_config(parent, meta, hovered, pressed, .None)
 }
 
-/// Locate a nested content node path by its `id`, using the same indices as
-/// `content_layout` placement.
-fn find_node_path_in(content: barman.content_model.Content, node_id: str, move path: Vec<u64>) -> Option<Vec<u64>> {
-    let meta = match content.clone() {
-        .Row { meta, .. } | .Column { meta, .. } | .Text { meta, .. } | .Icon { meta, .. } | .Image { meta, .. } => meta,
-    }
-    if meta.id is .Some(found) {
-        if found == node_id { return .Some(path.clone()) }
-    }
-    match content {
-        .Row { children, .. } | .Column { children, .. } => {
-            let index: u64 = 0
-            for child in children {
-                let child_path = path.clone()
-                child_path.push(index)
-                let found = find_node_path_in(child.clone(), node_id, move child_path)
-                if found is .Some(found_path) { return .Some(found_path) }
-                index += 1
-            }
-            .None
-        },
-        _ => .None,
-    }
+pub fn interaction_from_selection(state: barman.bar_interaction.State) -> InteractionSpec {
+    InteractionSpec { hovered: state.hovered.clone(), pressed: state.pressed.clone() }
 }
-
-pub fn node_path(content: barman.content_model.Content, node_id: str) -> Option<Vec<u64>> {
-    find_node_path_in(content, node_id, Vec.new<u64>())
-}
-
-fn selection_node_path(selection: Option<barman.bar_interaction.Selection>, items: [(str, barman.content_model.Item)]) -> Option<Vec<u64>> {
-    if selection is .Some(found) {
-        if found.node_id is .Some(node_id) {
-            if find_item(items, found.item) is .Some(item) {
-                return node_path(item.content, node_id)
-            }
-        }
-    }
-    .None
-}
-
-/// Build an item/node interaction spec from the live state machine so active
-/// hover/pressed styles flow into rendered views.
-pub fn interaction_from_selection(state: barman.bar_interaction.State, items: [(str, barman.content_model.Item)]) -> InteractionSpec {
-    let hovered_item: Option<str> = .None
-    if state.hovered is .Some(found) { hovered_item = .Some(found.item.clone()) }
-    let pressed_item: Option<str> = .None
-    if state.pressed is .Some(found) { pressed_item = .Some(found.item.clone()) }
-    InteractionSpec {
-        hovered_item,
-        pressed_item,
-        hovered_path: selection_node_path(state.hovered, items),
-        pressed_path: selection_node_path(state.pressed, items),
-    }
-}
-
 fn ascii_lower(value: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..value.len() {
@@ -704,11 +640,8 @@ priv fn compute_placed(window: u64, screen_width: f64, height: f64, padding: f64
                 ids.push(item_id.clone())
                 reused_ids.push(item_id)
             } else {
-                let hovered = option_str_matches(interaction.hovered_item, item_id.clone())
-                let pressed = option_str_matches(interaction.pressed_item, item_id.clone())
-                let hovered_path: Option<Vec<u64>> = if hovered { clone_opt_path(interaction.hovered_path) } else { .None }
-                let pressed_path: Option<Vec<u64>> = if pressed { clone_opt_path(interaction.pressed_path) } else { .None }
-                let built = build_item_views(window, foreground.clone(), item.clone(), item_id.clone(), section, ItemInteraction { hovered, pressed, hovered_path, pressed_path }, style_context.clone(), mut images)?
+                let state = interaction_for_item(interaction, window, item_id)
+                let built = build_item_views(window, foreground.clone(), item.clone(), item_id.clone(), section, state, style_context.clone(), mut images)?
                 views.push(built)
                 ids.push(item_id)
             }
@@ -850,7 +783,7 @@ fn render_groups_impl(groups: [Vec<str>], items: [(str, barman.content_model.Ite
         let window = barman.appkit_bar.open_on_frame(info.frame, info.visible, height, background.clone(), foreground.clone())?
         opened.push(window)
         let actual = geometry_rect(barman.appkit_bar.window_frame(window))
-        let panel = fill_panel(window, actual, info, height, padding, foreground.clone(), groups, items, Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), clone_interaction(interaction), style_context.clone(), mut images)?
+        let panel = fill_panel(window, actual, info, height, padding, foreground.clone(), groups, items, Vec.new<PlacedItemView>().view_of(), Vec.new<str>().view_of(), interaction.clone(), style_context.clone(), mut images)?
         panels.push(panel)
     }
     panels
@@ -1262,45 +1195,18 @@ test "path matching follows nested content indices" {
     assert !path_matches([], .None)
 }
 
-fn node_meta(id: Option<str>, action: Option<str>) -> barman.content_model.NodeMeta {
-    let meta = barman.content_model.empty_meta()
-    meta.id = id.clone()
-    meta.action = action.clone()
-    meta
-}
-
-test "node_path maps nested node ids to layout paths" {
-    let content: barman.content_model.Content = .Row { meta: node_meta(.Some("root"), .Some("root_action")), gap: .None, align: .None, children: [
-        .Text { meta: node_meta(.Some("first"), .None), text: "a" },
-        .Column { meta: node_meta(.Some("inner"), .None), gap: .None, align: .None, children: [
-            .Text { meta: node_meta(.Some("deep"), .Some("deep_action")), text: "b" },
-        ] },
-    ] }
-    assert node_path(content.clone(), "root") == .Some([])
-    assert node_path(content.clone(), "first") == .Some([0])
-    assert node_path(content.clone(), "inner") == .Some([1])
-    assert node_path(content.clone(), "deep") == .Some([1, 0])
-    assert node_path(content, "missing") is .None
-}
-
-test "interaction_from_selection resolves item and node paths" {
-    let item = interaction_item()
-    item.content = .Column { meta: node_meta(.Some("root"), .None), gap: .None, align: .None, children: [
-        .Text { meta: node_meta(.Some("child"), .Some("click")), text: "x" },
-    ] }
-    let items: Vec<(str, barman.content_model.Item)> = [("clock.time", item.clone())]
+test "hover and press retain structural paths only on the matching display" {
     let state = barman.bar_interaction.new_state()
-    state.hovered = .Some(barman.bar_interaction.Selection { panel: 1, item: "clock.time", node_id: .Some("child"), action: .Some("click") })
-    let spec = interaction_from_selection(state.clone(), items.view_of())
-    assert spec.hovered_item == .Some("clock.time")
-    assert spec.hovered_path == .Some([0])
-    assert spec.pressed_item is .None
-    state.pressed = .Some(barman.bar_interaction.Selection { panel: 1, item: "clock.time", node_id: .Some("root"), action: .None })
-    let spec2 = interaction_from_selection(state, items.view_of())
-    assert spec2.pressed_item == .Some("clock.time")
-    assert spec2.pressed_path == .Some([])
+    state.hovered = .Some(barman.bar_interaction.Selection { panel: 1, item: "clock.time", node_path: .Some([0]), node_id: .None, action: .Some("click") })
+    state.pressed = .Some(barman.bar_interaction.Selection { panel: 2, item: "clock.time", node_path: .Some([]), node_id: .Some("root"), action: .Some("open") })
+    let spec = interaction_from_selection(state)
+    let first = interaction_for_item(spec, 1, "clock.time")
+    assert first.hovered && first.hovered_path == .Some([0]) && !first.pressed && first.pressed_path.is_none()
+    let second = interaction_for_item(spec, 2, "clock.time")
+    assert second.pressed && second.pressed_path == .Some([]) && !second.hovered && second.hovered_path.is_none()
+    let other = interaction_for_item(spec, 1, "other.time")
+    assert !other.hovered && !other.pressed
 }
-
 test "to_interaction_panel preserves item hit geometry and nodes" {
     let node = barman.content_layout.NodePlacement { path: Vec.new<u64>(), x: 1.0, top: 2.0, width: 10.0, height: 12.0, id: .Some("root"), action: .Some("open") }
     let placed = PlacedItemView {
@@ -1466,7 +1372,7 @@ test "native bar panels route a UUID-scoped widget to one of two same-name displ
             let groups: Vec<Vec<str>> = [["test.item"], [], []]
             let images = barman.image_cache.create()
             let context = StyleContext { sheet: barman.style_sheet.empty(), theme: barman.style_model.empty_theme(), item_configs: [] }
-            let interaction = interaction_from_selection(barman.bar_interaction.new_state(), items.view_of())
+            let interaction = interaction_from_selection(barman.bar_interaction.new_state())
             let result = render_panels_for_screens(groups.view_of(), items.view_of(), [first, second], 26.0, 0.0, "#000000", "#ffffff", interaction, context, mut images)
             let .Ok(panels) = result else { assert false; return }
             defer barman.appkit_bar.close_images(images)

@@ -82,7 +82,7 @@ fn initial_diagnostics(report: barman.local_inspection.Inspection, set: barman.l
 }
 
 fn refresh_changed(mut session: SessionState, changed: [str]) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    let spec = barman.bar_render.interaction_from_selection(session.state, session.items.view_of())
+    let spec = barman.bar_render.interaction_from_selection(session.state)
     let index: u64 = 0
     while index < session.panels.len() {
         let old = session.panels[index].clone()
@@ -294,7 +294,7 @@ fn refresh_screens(mut session: SessionState, now: u64) needs { std.sys.Fs, std.
     session.popup_inside = false
     session.hover_popup_deadline = .None
     session.state = barman.bar_interaction.new_state()
-    let spec = barman.bar_render.interaction_from_selection(session.state, session.items.view_of())
+    let spec = barman.bar_render.interaction_from_selection(session.state)
     match barman.bar_render.render_panels_for_screens(session.groups.view_of(), session.items.view_of(), infos.view_of(), session.bar.height.to_f64(), session.bar.padding.to_f64(), session.bar.background.clone(), session.bar.foreground.clone(), spec, session.style_context.clone(), mut session.images) {
         .Ok(next_panels) => {
             for old_panel in session.panels { barman.bar_render.close_panel(old_panel) }

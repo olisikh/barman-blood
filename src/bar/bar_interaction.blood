@@ -4,6 +4,7 @@ namespace barman.bar_interaction
 pub struct Selection {
     pub panel: u64
     pub item: str
+    pub node_path: Option<Vec<u64>>
     pub node_id: Option<str>
     pub action: Option<str>
 }
@@ -93,6 +94,7 @@ fn clone_selection(selection: Selection) -> Selection {
     Selection {
         panel: selection.panel,
         item: selection.item.clone(),
+        node_path: selection.node_path.clone(),
         node_id: clone_opt_str(selection.node_id),
         action: clone_opt_str(selection.action),
     }
@@ -106,7 +108,7 @@ fn clone_option_selection(value: Option<Selection>) -> Option<Selection> {
 }
 
 fn selection_eq(left: Selection, right: Selection) -> bool {
-    left.panel == right.panel && left.item == right.item && left.node_id == right.node_id && left.action == right.action
+    left.panel == right.panel && left.item == right.item && left.node_path == right.node_path && left.node_id == right.node_id && left.action == right.action
 }
 
 fn option_selection_eq(left: Option<Selection>, right: Option<Selection>) -> bool {
@@ -145,14 +147,16 @@ fn hit_panel(panel: Panel, local_x: f64, local_y: f64) -> Option<Selection> {
             let box_height = std.f64.max(surface_height - item.margin_top - item.margin_bottom, 0.0)
             let content_x = local_x - item.box_x - item.content_left
             let content_y = box_height - (local_y - item.margin_bottom) - item.content_top_inset
+            let node_path: Option<Vec<u64>> = .None
             let node_id: Option<str> = .None
             let action: Option<str> = .None
             let node = barman.content_layout.hit_node(item.nodes.view_of(), content_x, content_y)
             if node is .Some(found) {
+                node_path = .Some(found.path.clone())
                 node_id = found.id.clone()
                 action = found.action.clone()
             }
-            return .Some(Selection { panel: panel.id, item: item.id.clone(), node_id, action })
+            return .Some(Selection { panel: panel.id, item: item.id.clone(), node_path, node_id, action })
         }
     }
     .None
@@ -196,8 +200,8 @@ fn popup_trigger_of(item: barman.content_model.Item) -> Option<barman.content_mo
     .None
 }
 
-fn popup_same_item(popup: Option<OpenPopup>, item: str) -> bool {
-    if popup is .Some(open) { return open.item == item }
+fn popup_same_item(popup: Option<OpenPopup>, panel: u64, item: str) -> bool {
+    if popup is .Some(open) { return open.panel == panel && open.item == item }
     false
 }
 
@@ -213,7 +217,7 @@ fn owner_matches(hit: Option<Selection>, panel: u64, item: str) -> bool {
 
 fn popup_press_selection(hit: Option<Selection>) -> Option<Selection> {
     if hit is .Some(selection) {
-        if selection.node_id is .Some(_) { return .Some(clone_selection(selection)) }
+        if selection.node_path.is_some() { return .Some(clone_selection(selection)) }
     }
     .None
 }
@@ -231,7 +235,7 @@ fn popup_release_matches(panels: [Panel], hit: Option<Selection>, selection: Sel
 fn popup_hover_selection(panels: [Panel], hit: Option<Selection>, popup_open: bool) -> Option<Selection> {
     if !popup_open { return .None }
     if filter_hit(panels, hit, .Popup) is .Some(selection) {
-        if selection.node_id is .Some(_) { return .Some(selection) }
+        if selection.node_path.is_some() { return .Some(selection) }
     }
     .None
 }
@@ -316,7 +320,7 @@ pub fn step(mut state: State, input: Input, panels: [Panel], items: [(str, barma
             let pressed = clone_option_selection(state.pressed)
             if pressed_popup is .Some(pressed_selection) {
                 state.pressed_popup = .None
-                if pressed_selection.node_id is .Some(_) && popup_release_matches(panels, hit, pressed_selection) {
+                if pressed_selection.node_path.is_some() && popup_release_matches(panels, hit, pressed_selection) {
                     effects.push(dispatch_selection(pressed_selection, "click", .Some(1u32), modifiers.clone()))
                 }
             } else if pressed is .Some(pressed_selection) {
@@ -328,7 +332,7 @@ pub fn step(mut state: State, input: Input, panels: [Panel], items: [(str, barma
                         let trigger = popup_trigger_of(item)
                         if trigger is .Some(value) && value == .Click {
                             effects.push(Effect.TogglePopup(clone_selection(pressed_selection)))
-                            let same = popup_same_item(state.popup, pressed_selection.item)
+                            let same = popup_same_item(state.popup, pressed_selection.panel, pressed_selection.item)
                             if same {
                                 state.popup = .None
                             } else {
@@ -402,7 +406,7 @@ pub fn step(mut state: State, input: Input, panels: [Panel], items: [(str, barma
             if inside_popup {
                 let popup_selection = filter_hit(panels, hit, .Popup)
                 if popup_selection is .Some(selection) {
-                    if selection.node_id is .Some(_) {
+                    if selection.node_path.is_some() {
                         effects.push(dispatch_selection(selection, "right_click", .Some(2u32), modifiers.clone()))
                     }
                 }
@@ -415,7 +419,7 @@ pub fn step(mut state: State, input: Input, panels: [Panel], items: [(str, barma
                     let trigger = popup_trigger_of(item)
                     if trigger is .Some(value) && value == .RightClick {
                         effects.push(Effect.TogglePopup(clone_selection(selection)))
-                        let same = popup_same_item(state.popup, selection.item)
+                        let same = popup_same_item(state.popup, selection.panel, selection.item)
                         if same {
                             state.popup = .None
                         } else {
@@ -628,7 +632,7 @@ fn has_dispatch_count(effects: [Effect]) -> u64 {
 }
 
 fn expect_selection(value: Option<Selection>) -> Selection {
-    let .Some(selection) = value else { assert false; return Selection { panel: 0, item: "", node_id: .None, action: .None } }
+    let .Some(selection) = value else { assert false; return Selection { panel: 0, item: "", node_path: .None, node_id: .None, action: .None } }
     clone_selection(selection)
 }
 
@@ -788,4 +792,53 @@ test "popup hover tracks popup nodes only when popup is open" {
     let leave = step(mut state, .PointerMove { x: 130.0, y: 790.0, modifiers: [] }, panels, items)
     assert has_dispatch(leave, "hover_leave", "clock.time", .Some("popup_node"), .Some("popup_action"), .None)
     assert state.hovered_popup is .None
+}
+
+test "anonymous popup actions retain structural press and hover identity" {
+    let popup = popup_panel()
+    let widget = popup.items[0].clone()
+    widget.box_width = 100.0
+
+    widget.nodes = [
+        np([0], .None, .Some("same-action"), 0.0, 0.0, 30.0, 50.0),
+        np([1], .None, .Some("same-action"), 30.0, 0.0, 30.0, 50.0),
+    ]
+    popup.items[0] = widget
+    let panels = [bar_panel(), popup]
+    let items = test_items()
+    let state = new_state()
+    state.popup = .Some(OpenPopup { panel: 7, item: "clock.time", trigger: .Click })
+    let _ = step(mut state, .PointerDown { x: 110.0, y: 835.0, modifiers: [] }, panels, items)
+    let pressed = expect_selection(state.pressed_popup)
+    assert pressed.node_id.is_none() && pressed.node_path == .Some([0])
+    let wrong = step(mut state, .PointerUp { x: 140.0, y: 835.0, modifiers: [] }, panels, items)
+    assert has_dispatch_count(wrong) == 0
+    let enter = step(mut state, .PointerMove { x: 140.0, y: 835.0, modifiers: [] }, panels, items)
+    assert has_dispatch(enter, "hover_enter", "clock.time", .None, .Some("same-action"), .None)
+    let moved = step(mut state, .PointerMove { x: 110.0, y: 835.0, modifiers: [] }, panels, items)
+    assert has_dispatch(moved, "hover_leave", "clock.time", .None, .Some("same-action"), .None)
+    assert has_dispatch(moved, "hover_enter", "clock.time", .None, .Some("same-action"), .None)
+    let _ = step(mut state, .PointerDown { x: 110.0, y: 835.0, modifiers: [] }, panels, items)
+    let up = step(mut state, .PointerUp { x: 110.0, y: 835.0, modifiers: [] }, panels, items)
+    assert has_dispatch(up, "click", "clock.time", .None, .Some("same-action"), .Some(1u32))
+    let context = step(mut state, .RightClick { x: 110.0, y: 835.0, modifiers: [] }, panels, items)
+    assert has_dispatch(context, "right_click", "clock.time", .None, .Some("same-action"), .Some(2u32))
+}
+
+test "press and release on different bars do not activate the same widget" {
+    let first = bar_panel()
+    let second = first.clone()
+    second.id = 20
+    second.frame.x = 500.0
+    let panels = [first, second]
+    let items = test_items()
+    let state = new_state()
+    let _ = step(mut state, .PointerDown { x: 127.0, y: 915.0, modifiers: [] }, panels, items)
+    let up = step(mut state, .PointerUp { x: 527.0, y: 915.0, modifiers: [] }, panels, items)
+    assert has_dispatch_count(up) == 0
+    assert state.popup.is_none()
+    let _ = step(mut state, .PointerDown { x: 527.0, y: 915.0, modifiers: [] }, panels, items)
+    let up = step(mut state, .PointerUp { x: 527.0, y: 915.0, modifiers: [] }, panels, items)
+    assert has_dispatch(up, "click", "clock.time", .Some("child"), .Some("child_action"), .Some(1u32))
+    assert expect_popup(state.popup).panel == 20
 }
