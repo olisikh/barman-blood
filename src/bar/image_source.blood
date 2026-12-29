@@ -1,0 +1,120 @@
+namespace barman.image_source
+
+pub const MAX_IMAGE_DIMENSION: u64 = 4096
+pub const MAX_IMAGE_SOURCE_BYTES: u64 = 32 * 1024 * 1024
+pub const MAX_DECODED_IMAGE_BYTES: u64 = 64 * 1024 * 1024
+
+pub struct Decoded {
+    pub handle: u64
+    pub width: u64
+    pub height: u64
+    pub bytes: u64
+}
+
+/// The descriptor and its metadata refer to the same file. Nonblocking open
+/// lets a widget naming a FIFO be rejected without blocking the host.
+pub fn open(path: str) -> Result<(std.os.Fd, std.sys.Stat), str> needs { std.os.Libc } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0) catch { _ => return .Err("cannot open image file") }
+    let stat = fd.fstat() catch { _ => { std.os.close_quiet(move fd); return .Err("cannot read image metadata") } }
+    let stamp = std.sys.stat_meta(stat)
+    if !(stamp.kind is .File) {
+        std.os.close_quiet(move fd)
+        return .Err("path is not a regular file")
+    }
+    if stamp.len > MAX_IMAGE_SOURCE_BYTES {
+        std.os.close_quiet(move fd)
+        return .Err("source is ${stamp.len} bytes, exceeding the ${MAX_IMAGE_SOURCE_BYTES}-byte limit")
+    }
+    .Ok((fd, stamp))
+}
+
+pub fn validate_display(width: u64, height: u64) -> Result<(), str> {
+    if width == 0 || height == 0 { return .Err("display size must be greater than 0") }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return .Err("display size ${width}x${height} exceeds the ${MAX_IMAGE_DIMENSION}-pixel dimension limit")
+    }
+    .Ok(())
+}
+
+fn symbol_value(name: std.ffi.CStr) -> u64 needs { barman.appkit_bar.ObjC, std.Unsafe } {
+    let symbol = barman.appkit_bar.ObjC.lookup_symbol(std.u64.MAX - 1, name)
+    if symbol == 0 { return 0 }
+    std.ffi.Ptr<u64>.from_raw(symbol).read()
+}
+
+fn property(props: u64, name: std.ffi.CStr) -> u64 needs { barman.appkit_bar.ObjC, std.Unsafe } {
+    let key = symbol_value(name)
+    if key == 0 { return 0 }
+    let number = barman.appkit_bar.ObjC.send_id_arg(props, barman.appkit_bar.ObjC.selector(c"objectForKey:"), key)
+    if number == 0 { return 0 }
+    barman.appkit_bar.ObjC.send_unsigned(number, barman.appkit_bar.ObjC.selector(c"unsignedLongLongValue"))
+}
+
+fn validate_source(width: u64, height: u64) -> Result<(), str> {
+    if width == 0 || height == 0 { return .Err("image properties are missing valid pixel dimensions") }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height * 4 > MAX_DECODED_IMAGE_BYTES {
+        return .Err("source image ${width}x${height} exceeds the ${MAX_IMAGE_DIMENSION}-pixel dimension limit")
+    }
+    .Ok(())
+}
+
+/// Probe and decode the same bounded input bytes, never reopen the file via
+/// AppKit. Cap ImageIO thumbnail allocation independently of the metadata and
+/// account for actual decoded row stride, including format/padding overhead.
+pub fn decode(fd: std.os.Fd, stamp: std.sys.Stat) -> Result<Decoded, str> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.Unsafe } {
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_IMAGE_SOURCE_BYTES) catch { _ => return .Err("cannot read bounded image file") }
+    let after = fd.fstat() catch { _ => return .Err("cannot verify image metadata") }
+    if std.sys.stat_meta(after) != stamp || bytes.len() != stamp.len { return .Err("image file changed while loading") }
+    let data = barman.appkit_bar.ObjC.image_data(0, bytes.view_of())
+    if data == 0 { return .Err("cannot allocate source image data") }
+    defer barman.appkit_bar.ObjC.cf_release(data)
+    let source = barman.appkit_bar.ObjC.image_create_source(data, 0)
+    if source == 0 { return .Err("cannot open image") }
+    defer barman.appkit_bar.ObjC.cf_release(source)
+    let props = barman.appkit_bar.ObjC.image_properties(source, 0, 0)
+    if props == 0 { return .Err("cannot read image properties") }
+    defer barman.appkit_bar.ObjC.cf_release(props)
+    let width = property(props, c"kCGImagePropertyPixelWidth")
+    let height = property(props, c"kCGImagePropertyPixelHeight")
+    validate_source(width, height)?
+    let always = symbol_value(c"kCGImageSourceCreateThumbnailFromImageAlways")
+    let max = symbol_value(c"kCGImageSourceThumbnailMaxPixelSize")
+    let yes = symbol_value(c"kCFBooleanTrue")
+    if always == 0 || max == 0 || yes == 0 { return .Err("cannot look up ImageIO decode options") }
+    let options = barman.appkit_bar.ObjC.send_id(barman.appkit_bar.ObjC.get_class(c"NSMutableDictionary"), barman.appkit_bar.ObjC.selector(c"new"))
+    if options == 0 { return .Err("cannot allocate ImageIO decode options") }
+    defer barman.appkit_bar.ObjC.send_close(options, barman.appkit_bar.ObjC.selector(c"release"))
+    let limit = barman.appkit_bar.ObjC.send_id_arg(barman.appkit_bar.ObjC.get_class(c"NSNumber"), barman.appkit_bar.ObjC.selector(c"numberWithUnsignedLongLong:"), MAX_IMAGE_DIMENSION)
+    let put = barman.appkit_bar.ObjC.selector(c"setObject:forKey:")
+    barman.appkit_bar.ObjC.send_void_two_id(options, put, yes, always)
+    barman.appkit_bar.ObjC.send_void_two_id(options, put, limit, max)
+    let image = barman.appkit_bar.ObjC.image_thumbnail(source, 0, options)
+    if image == 0 { return .Err("failed to decode image") }
+    let w = barman.appkit_bar.ObjC.image_width(image)
+    let h = barman.appkit_bar.ObjC.image_height(image)
+    let row = barman.appkit_bar.ObjC.image_stride(image)
+    if w != width || h != height || row == 0 || row > MAX_DECODED_IMAGE_BYTES / height {
+        barman.appkit_bar.ObjC.cf_release(image)
+        return .Err("decoded image exceeds the memory limit or does not match checked metadata")
+    }
+    .Ok(Decoded { handle: image, width, height, bytes: row * height })
+}
+
+test "image decoder accepts a bounded PNG and rejects oversized dimensions" {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe } {
+        provide { barman.appkit_bar.ObjC } {
+            let good = open("tests/fixtures/image-small.png")
+            let .Ok((fd, stamp)) = move good else { assert false; return }
+            defer std.os.close_quiet(move fd)
+            let result = decode(fd, stamp)
+            let .Ok(image) = result else { assert false; return }
+            defer barman.appkit_bar.ObjC.cf_release(image.handle)
+            assert image.width == 2 && image.height == 2 && image.bytes >= 16
+            let bad = open("tests/fixtures/image-too-wide.png")
+            let .Ok((fd, stamp)) = move bad else { assert false; return }
+            defer std.os.close_quiet(move fd)
+            let rejected = decode(fd, stamp)
+            assert rejected is .Err(message) && message.contains("4096-pixel dimension limit")
+        }
+    }
+}

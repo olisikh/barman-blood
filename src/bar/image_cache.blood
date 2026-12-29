@@ -1,0 +1,118 @@
+namespace barman.image_cache
+
+/// Same retained decoded-memory budget as the Rust renderer.
+pub const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024
+const MAX_ENTRIES: u64 = 1024
+const MAX_REJECTIONS: u64 = 64
+
+@derive(std.Eq)
+pub struct Key {
+    pub path: str
+    pub stamp: std.sys.Stat
+    pub template: bool
+}
+
+struct Entry { key: Key, handle: u64, bytes: u64 }
+
+/// The renderer owns the returned eviction handles and releases them on the
+/// AppKit thread. Stored handles represent exactly one cache-owned retain each.
+pub struct Cache {
+    entries: Vec<Entry>
+    bytes: u64
+    budget: u64
+    rejected: Vec<str>
+    diagnostics: Vec<str>
+}
+
+pub fn create() -> Cache { with_budget(MAX_CACHE_BYTES) }
+
+fn with_budget(budget: u64) -> Cache { Cache { entries: [], bytes: 0, budget, rejected: [], diagnostics: [] } }
+
+pub fn lookup(mut cache: Cache, key: Key) -> Option<u64> {
+    let index = 0
+    for entry in cache.entries {
+        if entry.key == key {
+            let found = entry.clone()
+            let _ = cache.entries.remove(index) catch { _ => return .None }
+            cache.entries.push(found.clone())
+            return .Some(found.handle)
+        }
+        index += 1
+    }
+    .None
+}
+
+/// Install a decoded image and collect cache references to release. New images
+/// larger than the entire budget stay caller-owned and are not retained here.
+pub fn remember(mut cache: Cache, key: Key, handle: u64, bytes: u64, mut evicted: Vec<u64>) -> bool {
+    if bytes == 0 || bytes > cache.budget || handle == 0 { return false }
+    let index = 0
+    for entry in cache.entries {
+        if entry.key == key {
+            cache.bytes -= entry.bytes
+            evicted.push(entry.handle)
+            let _ = cache.entries.remove(index) catch { _ => return false }
+            break
+        }
+        index += 1
+    }
+    while cache.bytes > cache.budget - bytes || cache.entries.len() >= MAX_ENTRIES {
+        let entry = cache.entries[0].clone()
+        let _ = cache.entries.remove(0) catch { _ => return false }
+        cache.bytes -= entry.bytes
+        evicted.push(entry.handle)
+    }
+    cache.entries.push(Entry { key: key.clone(), handle, bytes })
+    cache.bytes += bytes
+    true
+}
+
+pub fn handles(cache: Cache) -> Vec<u64> {
+    let handles: Vec<u64> = []
+    for entry in cache.entries { handles.push(entry.handle) }
+    handles
+}
+
+/// Deduplicate recent rejections without retaining every untrusted path.
+pub fn reject(mut cache: Cache, path: str, reason: str) {
+    let diagnostic = "image `${path}`: ${reason}"
+    if cache.rejected.contains(diagnostic.clone()) { return }
+    if cache.rejected.len() >= MAX_REJECTIONS { let _ = cache.rejected.remove(0) catch { _ => return } }
+    cache.rejected.push(diagnostic.clone())
+    if cache.diagnostics.len() < MAX_REJECTIONS { cache.diagnostics.push(diagnostic) }
+}
+
+pub fn take_diagnostics(mut cache: Cache) -> Vec<str> {
+    let out = cache.diagnostics.clone()
+    cache.diagnostics = []
+    out
+}
+
+fn test_key(name: str, stamp: str) -> Key {
+    Key { path: name.clone(), stamp: std.sys.stat_meta(std.sys.stat_of(0o100600, stamp.len().to_i64())), template: false }
+}
+
+test "image cache evicts least recently used and separates file revisions" {
+    let cache = with_budget(8)
+    let evicted: Vec<u64> = []
+    let first = test_key("clock.png", "old")
+    let other = test_key("other.png", "old")
+    let replaced = test_key("clock.png", "new revision")
+    assert remember(mut cache, first, 1, 4, mut evicted)
+    assert remember(mut cache, other, 2, 4, mut evicted)
+    assert lookup(mut cache, first) == .Some(1)
+    assert lookup(mut cache, replaced) is .None
+    assert remember(mut cache, replaced, 3, 4, mut evicted)
+    assert evicted == [2]
+    assert handles(cache) == [1, 3]
+    assert !remember(mut cache, other, 4, 9, mut evicted)
+    assert handles(cache) == [1, 3]
+}
+
+test "image cache reports repeated rejections once" {
+    let cache = create()
+    reject(mut cache, "clock.png", "not an image")
+    reject(mut cache, "clock.png", "not an image")
+    assert take_diagnostics(mut cache) == ["image `clock.png`: not an image"]
+    assert take_diagnostics(mut cache).is_empty()
+}
