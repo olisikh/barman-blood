@@ -93,32 +93,8 @@ fn insert_at(items: Vec<str>, move id: str, index: Option<u64>) -> Vec<str> {
     out
 }
 
-pub fn publish_user_text(path: str, text: str, mode: u32) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
-    let bytes = std.bytes.of_str(text)
-    std.sys.Fs.write_atomic(path, bytes.view_of()) catch { e => return .Err("write config `${path}`: ${e.kind}") }
-    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
-    let fd = std.os.open(path, flags, 0) catch { _ => return .Err("open config `${path}` for permissions failed") }
-    std.os.fchmod(std.os.Fd.borrow(fd).raw_fd(), mode) catch {
-        e => { std.os.close_quiet(move fd); return .Err("secure config `${path}` failed") }
-    }
-    std.os.close_quiet(move fd)
-    .Ok(())
-}
-
-fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
-    let .Some(home) = std.sys.Env.var("HOME") else { return false }
-    let socket = std.path.join(home, ".config/barman/run/barman.sock")
-    let fd = std.os.unix_connect(socket) catch { _ => return false }
-    std.os.close_quiet(move fd)
-    true
-}
-
-fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock } {
-    let config_path = match opts.config {
-        .Some(value) => value,
-        .None => barman.default_config_path()?,
-    }
-    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
+pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, item: str, section: Option<str>, before: Option<str>, after: Option<str>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.flock_service.Flock } {
+    let opts = MoveArgs { item: item.clone(), section: section.clone(), before: before.clone(), after: after.clone(), config: .None }
     let user_text = match snap.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
@@ -150,27 +126,17 @@ fn move_command_impl(opts: MoveArgs) -> Result<str, str> needs { std.sys.Env, st
     let edited = try { toml.set_value(user_text.clone(), "layout.left", raw_array(mut_left))? } catch { _ => return .Err("update layout.left failed") }
     let edited = try { toml.set_value(edited, "layout.center", raw_array(mut_center))? } catch { _ => return .Err("update layout.center failed") }
     let edited = try { toml.set_value(edited, "layout.right", raw_array(mut_right))? } catch { _ => return .Err("update layout.right failed") }
-    let _ = barman.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
-    let mode = if snap.user is .Some(_) {
-        let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }
-        0o777 & std.sys.stat_mode(stat).to_u32()
-    } else { 0o600 }
-    publish_user_text(config_path, edited, mode)?
-    if barman.host_reload.reload_if_running()? {
-        return .Ok("layout updated and active host reloaded")
-    }
-    .Ok("layout updated; Barman is not running")
+    .Ok(edited)
 }
 
 
-pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock } {
+pub fn move_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock } {
     let opts = parse_args(args)?
-    let running = barman.host_reload.is_running()
-    let result = move_command_impl(opts)
-    match result {
-        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
-        .Ok(value) => .Ok(value),
-    }
+    let target: barman.management_wire.MoveTarget = if opts.before is .Some(anchor) { .Before(anchor) }
+        else if opts.after is .Some(anchor) { .After(anchor) }
+        else if opts.section is .Some(section) { .Section(section) }
+        else { return .Err("expected a layout move target") }
+    barman.management_command.submit(opts.config, .LayoutMove { item: opts.item, target }, false, "layout updated", false)
 }
 test "layout parser enforces target grammar" {
     provide { std.sys.Host } {

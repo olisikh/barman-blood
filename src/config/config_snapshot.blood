@@ -88,10 +88,14 @@ pub struct LayeredSnapshot {
 /// the reference load order. Both paths are checked for ordinary files.
 pub fn snapshot_layered(path: str) -> Result<LayeredSnapshot, str> needs { std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
     let user = snapshot_optional(path)?
-    let parent = std.path.parent(path) catch { NotFound => "." }
-    let defaults_path = std.path.join(parent, "default.toml")
-    let defaults = read_defaults(defaults_path)?
+    let defaults = snapshot_defaults(path)?
     .Ok(LayeredSnapshot { user, defaults })
+}
+
+/// Read the default layer independently of the user-file writer lock.
+pub fn snapshot_defaults(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    read_defaults(std.path.join(parent, "default.toml"))
 }
 
 fn read_defaults(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {

@@ -1,5 +1,7 @@
 namespace barman.git_packages
 
+const GIT_PROCESS_TIMEOUT_NS: u64 = 12_000_000_000
+
 pub struct GitPrepared {
     pub plugin_path: str,
     pub repo_key: str,
@@ -49,6 +51,7 @@ fn lock_with(lock: barman.package_lock.LockFile, key: str, revision: str) -> bar
     let replaced = false
     for entry in lock.packages {
         if entry.0 == key { packages.push((key.clone(), revision.clone())); replaced = true }
+        else if entry.0 == "${key}.git" { packages.push((entry.0.clone(), revision.clone())) }
         else { packages.push(entry.clone()) }
     }
     if !replaced { packages.push((key.clone(), revision.clone())) }
@@ -61,6 +64,7 @@ fn was_success(output: std.sys.Output) -> bool {
 
 fn git_shell(move script: str, args: [str]) -> Result<std.sys.Output, str> needs { std.sys.Process } {
     let command = std.sys.command("/bin/sh")
+    command.timeout_ns = GIT_PROCESS_TIMEOUT_NS
     command.args.push("-c")
     command.args.push(script)
     command.args.push("barman-git")
@@ -90,7 +94,7 @@ fn verify_checkout(root: str, revision: str, declaration: str) -> Result<(), str
     .Ok(())
 }
 
-fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool, candidate_lock: Option<barman.package_lock.LockFile>) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
     let parsed = match barman.package_sources.source(declaration.clone()) {
         .Ok(value) => value,
         .Err(e) => return .Err(e.message),
@@ -102,7 +106,10 @@ fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool) -> 
         .Ok(value) => value,
         .Err(e) => return .Err(e.message),
     }
-    let (lock, _) = read_lock(paths.lock.clone())?
+    let lock = match candidate_lock {
+        .Some(lock) => lock.clone(),
+        .None => { let (lock, _) = read_lock(paths.lock.clone())?; lock },
+    }
     let (locked, lock_key) = lock_revision(lock.clone(), repo_key.clone())?
     let revision = if !force_refresh {
         match locked.clone() {
@@ -157,11 +164,11 @@ fn prepare_checkout(config_path: str, declaration: str, force_refresh: bool) -> 
 }
 
 pub fn prepare_install(config_path: str, declaration: str) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
-    prepare_checkout(config_path, declaration, false)
+    prepare_checkout(config_path, declaration, false, .None)
 }
 
-pub fn prepare_update(config_path: str, declaration: str) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
-    prepare_checkout(config_path, declaration, true)
+pub fn prepare_update(config_path: str, declaration: str, lock: barman.package_lock.LockFile) -> Result<GitPrepared, str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    prepare_checkout(config_path, declaration, true, .Some(lock.clone()))
 }
 
 pub fn latest_revision(declaration: str) -> Result<str, str> needs { std.sys.Process } {
@@ -189,6 +196,10 @@ pub fn write_lock_file(path: str, lock: barman.package_lock.LockFile) -> Result<
 /// Resolve a locked Git package to its cached checkout/plugin directory without
 /// network or cache mutation.
 pub fn resolve_readonly(config_path: str, declaration: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    resolve_readonly_with(config_path, declaration, .None)
+}
+
+pub fn resolve_readonly_with(config_path: str, declaration: str, candidate: Option<barman.package_lock.LockFile>) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
     let parsed = match barman.package_sources.source(declaration.clone()) {
         .Ok(value) => value,
         .Err(e) => return .Err(e.message),
@@ -200,13 +211,9 @@ pub fn resolve_readonly(config_path: str, declaration: str) -> Result<str, str> 
         .Ok(value) => value,
         .Err(e) => return .Err(e.message),
     }
-    let lock = if std.sys.Fs.exists(paths.lock.clone()) ?? false {
-        let text = std.sys.Fs.read_text(paths.lock.clone()) catch { _ => return .Err("read ${paths.lock}: failed") }
-        let parsed_lock = barman.package_lock.parse(text)?
-        if parsed_lock.version != 1 { return .Err("unsupported package lock version ${parsed_lock.version}") }
-        parsed_lock
-    } else {
-        barman.package_lock.LockFile { version: 1, packages: [] }
+    let lock = match candidate {
+        .Some(lock) => lock,
+        .None => { let (lock, _) = read_lock(paths.lock.clone())?; lock },
     }
     let (revision, key) = lock_revision(lock, repo_key)?
     let .Some(rev) = revision else { return .Err("Git source ${declaration} is not locked") }
@@ -223,6 +230,10 @@ pub fn resolve_readonly(config_path: str, declaration: str) -> Result<str, str> 
 
 /// Resolve either a local or locked Git package declaration.
 pub fn resolve_package(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    resolve_package_with(config_path, source, .None)
+}
+
+pub fn resolve_package_with(config_path: str, source: str, candidate: Option<barman.package_lock.LockFile>) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let parsed = match barman.package_sources.source(source.clone()) {
         .Ok(value) => value,
         .Err(e) => return .Err(e.message),
@@ -238,7 +249,7 @@ pub fn resolve_package(config_path: str, source: str) -> Result<str, str> needs 
             let parent = std.path.parent(config_path) catch { NotFound => "." }
             .Ok(std.path.join(parent, source))
         },
-        .Git { .. } => resolve_readonly(config_path, source),
+        .Git { .. } => resolve_readonly_with(config_path, source, candidate),
     }
 }
 

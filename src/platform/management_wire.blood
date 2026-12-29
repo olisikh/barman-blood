@@ -1,0 +1,199 @@
+namespace barman.management_wire
+
+// Rust's tagged management protocol; this module handles wire shape, not semantics.
+pub struct Widget { pub id: str, pub section: str }
+pub enum MoveTarget { Before(str), After(str), Section(str) }
+pub enum Operation {
+    Install { source: str, widgets: Vec<Widget> },
+    Remove(str), Update(str), UpdateAll,
+    Select { id: str, widgets: Vec<Widget> },
+    LayoutMove { item: str, target: MoveTarget },
+}
+pub struct Request { pub config_path: str, pub operation: Operation, pub verbose: bool }
+
+pub fn encode(request: Request) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("config_path", request.config_path)
+    w.key("operation")
+    w.begin_object()
+    match request.operation {
+        .Install { source, widgets } => {
+            w.field_str("action", "install")
+            w.field_str("source", source)
+            write_widgets(mut w, widgets)
+        },
+        .Remove(id) => { w.field_str("action", "remove"); w.field_str("id", id) },
+        .Update(id) => { w.field_str("action", "update"); w.field_str("id", id) },
+        .UpdateAll => { w.field_str("action", "update_all") },
+        .Select { id, widgets } => {
+            w.field_str("action", "select")
+            w.field_str("id", id)
+            write_widgets(mut w, widgets)
+        },
+        .LayoutMove { item, target } => {
+            w.field_str("action", "layout_move")
+            w.field_str("item", item)
+            w.key("target")
+            w.begin_object()
+            match target {
+                .Before(anchor) => { w.field_str("mode", "before"); w.field_str("anchor", anchor) },
+                .After(anchor) => { w.field_str("mode", "after"); w.field_str("anchor", anchor) },
+                .Section(section) => { w.field_str("mode", "section"); w.field_str("section", section) },
+            }
+            w.end_object()
+        },
+    }
+    w.end_object()
+    w.field_bool("verbose", request.verbose)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_widgets(mut w: std.json.Writer, widgets: Vec<Widget>) {
+    w.key("widgets")
+    w.begin_array()
+    for widget in widgets {
+        w.begin_object()
+        w.field_str("id", widget.id)
+        w.field_str("section", widget.section)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// Validate every object before looking up fields: Doc.get otherwise accepts duplicates.
+priv fn fields_valid(node: std.json.DocNode, allowed: [str]) -> bool {
+    if !node.is_object() { return false }
+    let seen: Vec<str> = []
+    let fields = node.fields()
+    loop {
+        let .Some(field) = fields.next(node) else { break }
+        let key = field.key_str()
+        let found = false
+        for name in allowed { if key == name { found = true } }
+        if !found { return false }
+        for previous in seen { if key == previous { return false } }
+        seen.push(key)
+    }
+    true
+}
+
+priv fn string_field(node: std.json.DocNode, name: str) -> Option<str> {
+    let child = node.get(name) ?? return .None
+    child.as_str()
+}
+
+priv fn read_widgets(node: std.json.DocNode) -> Option<Vec<Widget>> {
+    let array = node.get("widgets") ?? return .None
+    if !array.is_array() { return .None }
+    let widgets: Vec<Widget> = []
+    let i: u64 = 0
+    while i < array.len() {
+        let widget = array.at(i) ?? return .None
+        if !fields_valid(widget, ["id", "section"]) { return .None }
+        let id = string_field(widget, "id") ?? return .None
+        let section = string_field(widget, "section") ?? return .None
+        widgets.push(Widget { id, section })
+        i = i + 1
+    }
+    .Some(widgets)
+}
+
+priv fn read_target(node: std.json.DocNode) -> Option<MoveTarget> {
+    let mode = string_field(node, "mode") ?? return .None
+    if mode == "before" || mode == "after" {
+        if !fields_valid(node, ["mode", "anchor"]) { return .None }
+        let anchor = string_field(node, "anchor") ?? return .None
+        if mode == "before" { .Some(.Before(anchor)) } else { .Some(.After(anchor)) }
+    } else if mode == "section" {
+        if !fields_valid(node, ["mode", "section"]) { return .None }
+        let section = string_field(node, "section") ?? return .None
+        .Some(.Section(section))
+    } else { .None }
+}
+
+priv fn read_operation(node: std.json.DocNode) -> Option<Operation> {
+    let action = string_field(node, "action") ?? return .None
+    if action == "install" {
+        if !fields_valid(node, ["action", "source", "widgets"]) { return .None }
+        let source = string_field(node, "source") ?? return .None
+        let widgets = read_widgets(node) ?? return .None
+        .Some(.Install { source, widgets })
+    } else if action == "remove" || action == "update" {
+        if !fields_valid(node, ["action", "id"]) { return .None }
+        let id = string_field(node, "id") ?? return .None
+        if action == "remove" { .Some(.Remove(id)) } else { .Some(.Update(id)) }
+    } else if action == "update_all" {
+        if !fields_valid(node, ["action"]) { return .None }
+        .Some(.UpdateAll)
+    } else if action == "select" {
+        if !fields_valid(node, ["action", "id", "widgets"]) { return .None }
+        let id = string_field(node, "id") ?? return .None
+        let widgets = read_widgets(node) ?? return .None
+        .Some(.Select { id, widgets })
+    } else if action == "layout_move" {
+        if !fields_valid(node, ["action", "item", "target"]) { return .None }
+        let item = string_field(node, "item") ?? return .None
+        let target_node = node.get("target") ?? return .None
+        let target = read_target(target_node) ?? return .None
+        .Some(.LayoutMove { item, target })
+    } else { .None }
+}
+
+pub fn decode(text: str) -> Result<Request, str> {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => { return .Err("invalid management request") } }
+    let root = doc.root()
+    if !fields_valid(root, ["config_path", "operation", "verbose"]) { return .Err("invalid management request") }
+    let config_path = string_field(root, "config_path") ?? return .Err("invalid management request")
+    let op = root.get("operation") ?? return .Err("invalid management request")
+    let operation = read_operation(op) ?? return .Err("invalid management request")
+    let verbose = if root.get("verbose") is .Some(value) {
+        value.as_bool() ?? return .Err("invalid management request")
+    } else { false }
+    .Ok(Request { config_path, operation, verbose })
+}
+
+test "management wire Rust forms round trip" {
+    let forms = [
+        "{\"config_path\":\"/tmp/c\",\"operation\":{\"action\":\"install\",\"source\":\"s\",\"widgets\":[{\"id\":\"w\",\"section\":\"left\"}]},\"verbose\":true}",
+        "{\"config_path\":\"/tmp/c\",\"operation\":{\"action\":\"remove\",\"id\":\"w\"},\"verbose\":true}",
+        "{\"config_path\":\"/tmp/c\",\"operation\":{\"action\":\"update\",\"id\":\"w\"},\"verbose\":true}",
+        "{\"config_path\":\"/tmp/c\",\"operation\":{\"action\":\"update_all\"},\"verbose\":true}",
+        "{\"config_path\":\"/tmp/c\",\"operation\":{\"action\":\"select\",\"id\":\"p\",\"widgets\":[]},\"verbose\":true}",
+        "{\"config_path\":\"/tmp/c\",\"operation\":{\"action\":\"layout_move\",\"item\":\"w\",\"target\":{\"mode\":\"before\",\"anchor\":\"a\"}},\"verbose\":true}",
+        "{\"config_path\":\"/tmp/c\",\"operation\":{\"action\":\"layout_move\",\"item\":\"w\",\"target\":{\"mode\":\"after\",\"anchor\":\"a\"}},\"verbose\":true}",
+        "{\"config_path\":\"/tmp/c\",\"operation\":{\"action\":\"layout_move\",\"item\":\"w\",\"target\":{\"mode\":\"section\",\"section\":\"right\"}},\"verbose\":true}",
+    ]
+    for form in forms {
+        let .Ok(request) = decode(form) else { assert false; return }
+        assert encode(request) == form
+    }
+    let .Ok(defaulted) = decode("{\"config_path\":\"c\",\"operation\":{\"action\":\"update_all\"}}") else { assert false; return }
+    assert !defaulted.verbose
+    let escaped = Request { config_path: "a\"b\\c", operation: .Remove("x\ny"), verbose: false }
+    let encoded = encode(escaped)
+    let .Ok(decoded) = decode(encoded) else { assert false; return }
+    assert decoded.config_path == "a\"b\\c"
+    assert match decoded.operation { .Remove(id) => id == "x\ny", _ => false }
+}
+
+test "management wire rejects invalid fields and types" {
+    let invalid = [
+        "{}", "null", "{",
+        "{\"config_path\":1,\"operation\":{\"action\":\"update_all\"}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"update_all\"},\"verbose\":null}",
+        "{\"config_path\":\"c\",\"config_path\":\"d\",\"operation\":{\"action\":\"update_all\"}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"update_all\"},\"extra\":0}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"update_all\",\"id\":\"x\"}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"remove\"}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"remove\",\"id\":1}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"update_all\",\"action\":\"update_all\"}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"install\",\"source\":\"s\",\"widgets\":[{\"id\":\"x\",\"id\":\"y\",\"section\":\"l\"}]}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"unknown\"}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"install\",\"source\":\"s\",\"widgets\":{}}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"install\",\"source\":\"s\",\"widgets\":[{\"id\":\"w\",\"section\":\"l\",\"extra\":0}]}}",
+        "{\"config_path\":\"c\",\"operation\":{\"action\":\"layout_move\",\"item\":\"w\",\"target\":{\"mode\":\"before\",\"section\":\"l\"}}}",
+    ]
+    for text in invalid { assert match decode(text) { .Err(_) => true, .Ok(_) => false } }
+}

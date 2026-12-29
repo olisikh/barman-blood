@@ -1,5 +1,7 @@
 namespace barman.transaction_recovery
 
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024
+
 /// Durable version-2 publication intent written by the Rust package manager.
 /// serde_json encodes byte vectors as arrays of unsigned integers.
 @derive(std.Json)
@@ -31,8 +33,78 @@ pub fn recover(config_path: str) -> Result<(), str> needs { std.sys.Fs, std.os.L
     .Ok(())
 }
 
+/// A validated change and the on-disk inputs it was built from. A missing
+/// `*_after` value leaves that file alone, rather than deleting it.
+pub struct Publication {
+    pub path: str
+    pub user_before: Option<str>
+    pub defaults_before: Option<str>
+    pub lock_before: Option<str>
+    pub user_after: Option<str>
+    pub lock_after: Option<str>
+}
+
+/// Verify the candidate still describes current state, then publish. Publishing
+/// both files uses the Rust-compatible version-2 recovery journal.
+pub fn publish(candidate: Publication) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, barman.flock_service.Flock } {
+    let path = candidate.path.clone()
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    let name = std.path.file_name(path) catch { NotFound => return .Err("config path has no file name") }
+    let lock_path = std.path.join(parent, ".${name}.barman.lock")
+    let journal_path = std.path.join(parent, ".${name}.barman.lock.transaction")
+    let writer_path = std.path.join(parent, ".${name}.barman.writer.lock")
+    validate_parent(parent)?
+    let writer = acquire_writer(writer_path)?
+    defer std.sys.Fs.close_quiet(move writer)
+    if exists(journal_path)? { return .Err("package state changed while preparing candidate: pending transaction") }
+    let user_before = state_bytes(candidate.user_before)
+    let lock_before = state_bytes(candidate.lock_before)
+    let user_now = read_optional_owned(path, 64 * 1024 * 1024)?
+    let lock_now = read_optional_owned(lock_path, 64 * 1024 * 1024)?
+    let defaults_now = barman.config_snapshot.snapshot_defaults(path)?
+    if user_now != user_before || lock_now != lock_before || defaults_now != candidate.defaults_before {
+        return .Err("package state changed while preparing candidate")
+    }
+    let mode = if user_before.is_some() { file_mode(path)? } else { 0o600 }
+    match (candidate.user_after, candidate.lock_after) {
+        (.Some(user), .Some(lock)) => {
+            let journal = Journal { version: 2, config_before: user_before.clone(), config_after: std.bytes.of_str(user), lock_before: lock_before.clone(), lock_after: std.bytes.of_str(lock), config_mode: mode }
+            let size = (user_before ?? []).len() + (lock_before ?? []).len() + journal.config_after.len() + journal.lock_after.len()
+            // Every JSON byte-array entry occupies at most four characters;
+            // bound the allocation before serialization too.
+            if size > (MAX_JOURNAL_BYTES - 1024) / 4 { return .Err("configuration and lock exceed the recoverable journal size") }
+            let encoded = std.json.encode(journal)
+            if encoded.len() > MAX_JOURNAL_BYTES { return .Err("configuration and lock exceed the recoverable journal size") }
+            write_published(journal_path, encoded, 0o600)?
+            if sync_parent(path) is .Err(message) { return .Err("publication outcome unknown; recovery may be required: ${message}") }
+            match recover_locked(path, lock_path, journal_path) {
+                .Ok(_) => .Ok(()),
+                .Err(message) => .Err("publication outcome unknown; recovery may be required: ${message}"),
+            }
+        },
+        (.Some(user), .None) => write_published(path, user, mode),
+        (.None, .Some(lock)) => write_published(lock_path, lock, 0o600),
+        (.None, .None) => .Ok(()),
+    }
+}
+
+fn state_bytes(value: Option<str>) -> Option<Vec<u8>> {
+    match value { .Some(text) => .Some(std.bytes.of_str(text)), .None => .None }
+}
+
+fn write_published(path: str, text: str, mode: u64) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_durable(path, bytes.view_of(), .Stable) catch {
+        std.sys.IoError { kind, .. } => return .Err("publication outcome unknown; cannot publish ${path}: ${kind}"),
+    }
+    match set_mode(path, mode) {
+        .Ok(_) => .Ok(()),
+        .Err(message) => .Err("publication outcome unknown: ${message}"),
+    }
+}
+
 fn recover_locked(config_path: str, lock_path: str, journal_path: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
-    let .Some(journal_bytes) = read_optional_owned(journal_path, 16 * 1024 * 1024)? else { return .Ok(()) }
+    let .Some(journal_bytes) = read_optional_owned(journal_path, MAX_JOURNAL_BYTES)? else { return .Ok(()) }
     let encoded = std.bytes.Bytes.new()
     encoded.push_bytes(journal_bytes.view_of())
     let text = encoded.to_str() catch { Malformed { .. } => return .Err("invalid transaction journal encoding") }
@@ -329,5 +401,27 @@ test "writer lock contention leaves journal untouched" {
             std.os.close_quiet(move fd)
         }
         assert exists(journal_path) == .Ok(true)
+    }
+}
+
+
+test "publication checks both files and defaults before authorizing writes" {
+    provide { std.sys.Host, std.os.Libc, barman.flock_service.Flock } {
+        let temp = std.r#test.TempDir.with_prefix("barman-candidate-publication")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("config.toml")?
+        let lock_path = temp.join(".config.toml.barman.lock")?
+        let defaults_path = temp.join("default.toml")?
+        std.sys.write_text(path, "before")?
+        std.sys.write_text(defaults_path, "external defaults")?
+        let candidate = Publication { path: path.clone(), user_before: .Some("before"), defaults_before: .None, lock_before: .None, user_after: .Some("after"), lock_after: .Some("pins") }
+        assert publish(candidate.clone()).is_err()
+        assert std.sys.Fs.read_text(path)? == "before"
+        assert !(std.sys.Fs.exists(lock_path) ?? true)
+        std.sys.Fs.remove(defaults_path)?
+        assert publish(candidate.clone()).is_ok()
+        assert std.sys.Fs.read_text(path)? == "after"
+        assert std.sys.Fs.read_text(lock_path)? == "pins"
+        assert publish(candidate).is_err()
     }
 }

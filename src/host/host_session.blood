@@ -298,12 +298,22 @@ pub fn close(move session: Session) needs { barman.Lua54, barman.LuaTrampolines,
 /// releases what it opened; on success the caller must close the session.
 pub fn open(config_path: str) -> Result<Session, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let prepared = barman.host_config.load(config_path.clone())?
-    let report = prepared.report
-    let bar = prepared.bar
-    let style_context = barman.bar_render.StyleContext { theme: prepared.theme, item_configs: prepared.item_configs }
+    open_prepared(config_path, prepared, false)
+}
+
+/// Stage a replacement session while the current session is still alive.
+pub fn open_prepared(config_path: str, prepared: barman.host_config.PreparedConfig, strict: bool) -> Result<Session, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    let report = prepared.report.clone()
+    let bar = prepared.bar.clone()
+    let style_context = barman.bar_render.StyleContext { theme: prepared.theme.clone(), item_configs: prepared.item_configs.clone() }
     let plugin_set = match barman.plugin_runtime.load_plugin_set(prepared.entries.view_of()) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
+    }
+    if strict && !plugin_set.failed.is_empty() {
+        let error = plugin_set.failed[0].clone()
+        barman.plugin_runtime.close_plugin_set(move plugin_set)
+        return .Err(error)
     }
     barman.host_fonts.register_package_fonts(report.package_reports.view_of())
     let displays_all = match bar.displays { .All => true, .Active => false }
