@@ -2,9 +2,9 @@ namespace barman.host_run
 
 const IPC_POLL_MS: i32 = 50
 
-fn run_loop(mut server: barman.daemon_runtime.HostServer, move session: barman.host_session.Session) -> Result<bool, str> needs { std.os.Libc, std.sys.Signals, std.sys.Clock, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+fn run_loop(config_path: str, mut server: barman.daemon_runtime.HostServer, move session: barman.host_session.Session) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, barman.flock_service.Flock, std.os.Libc, std.sys.Signals, std.sys.Clock, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let current = session
-    let outcome: Result<bool, str> = .Ok(false)
+    let outcome: Result<(), str> = .Ok(())
     loop {
         let (next, pumped) = barman.host_session.pump(move current)
         current = next
@@ -15,28 +15,109 @@ fn run_loop(mut server: barman.daemon_runtime.HostServer, move session: barman.h
         if barman.host_session.pending_snapshot(mut current) is .Some(snapshot) {
             barman.daemon_runtime.update_snapshot(mut server, move snapshot)
         }
-        match barman.daemon_runtime.poll_host(mut server, IPC_POLL_MS) {
-            .Ok(.Quit) => { break },
-            .Ok(.Reload) => { outcome = .Ok(true); break },
-            .Ok(.Idle) | .Ok(.Served) => (),
+        let event = barman.daemon_runtime.poll_host(mut server, IPC_POLL_MS)
+        let step = match move event {
+            .Ok(step) => step,
             .Err(message) => { outcome = .Err(message.clone()); break },
+        }
+        let (disposition, client, request) = barman.daemon_runtime.unpack(move step)
+        match move client {
+            .Some(client) => {
+                let .Some(request) = request else {
+                    let reloaded = reload_session(config_path)
+                    match move reloaded {
+                        .Ok(replacement) => {
+                            barman.host_session.close(move current)
+                            current = replacement
+                            barman.host_session.begin(mut current, std.sys.Clock.now())
+                            barman.daemon_runtime.update_snapshot(mut server, barman.host_session.snapshot(current))
+                            barman.daemon_runtime.finish_reload(move client, .Ok(()))
+                        },
+                        .Err(message) => barman.daemon_runtime.finish_reload(move client, .Err("reload rejected; active configuration unchanged: ${message}")),
+                    }
+                    continue
+                }
+                let progress: Vec<str> = []
+                let candidate = apply_management(config_path, request, mut progress)
+                match move candidate {
+                    .Ok(replacement) => {
+                        barman.host_session.close(move current)
+                        current = replacement
+                        barman.host_session.begin(mut current, std.sys.Clock.now())
+                        barman.daemon_runtime.update_snapshot(mut server, barman.host_session.snapshot(current))
+                        barman.daemon_runtime.finish_management(move client, progress.view_of(), .Ok(()))
+                    },
+                    .Err(message) => {
+                        barman.daemon_runtime.finish_management(move client, progress.view_of(), .Err(message.clone()))
+                        if message.starts_with("publication outcome unknown") {
+                            // Recover under the live slot, never serve old state after
+                            // a journal may already authorize a different disk state.
+                            let recovered = barman.host_session.open(config_path)
+                            match move recovered {
+                                .Ok(replacement) => {
+                                    barman.host_session.close(move current)
+                                    current = replacement
+                                    barman.host_session.begin(mut current, std.sys.Clock.now())
+                                    barman.daemon_runtime.update_snapshot(mut server, barman.host_session.snapshot(current))
+                                },
+                                .Err(error) => { outcome = .Err("cannot reconcile package publication: ${error}"); break },
+                            }
+                        }
+                    },
+                }
+            },
+            .None => (),
+        }
+        match disposition {
+            .Quit => { break },
+            .Reload => (),
+            .Continue => (),
         }
     }
     barman.host_session.close(move current)
     outcome
 }
 
-fn run_once(config_path: str, socket: str) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
-    let session = barman.host_session.open(config_path)?
-    let server = match barman.daemon_runtime.start_host(socket, barman.host_session.snapshot(session)) {
+fn reload_session(path: str) -> Result<barman.host_session.Session, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, barman.flock_service.Flock, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
+    let prepared = barman.host_config.load(path)?
+    barman.host_session.open_prepared(path, prepared, true)
+}
+
+fn apply_management(path: str, request: barman.management_wire.Request, mut progress: Vec<str>) -> Result<barman.host_session.Session, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio, barman.flock_service.Flock, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys } {
+    let canonical = barman.package_management.canonical(path)?
+    if canonical != request.config_path { return .Err("reload rejected; active configuration unchanged: running host uses a different config path") }
+    let candidate = match barman.package_management.prepare(canonical, request.operation, request.verbose, mut progress) {
+        .Ok(value) => value,
+        .Err(message) => return .Err("reload rejected; active configuration unchanged: ${message}"),
+    }
+    let replacement = match barman.host_session.open_prepared(path, candidate.prepared, true) {
+        .Ok(value) => value,
+        .Err(message) => return .Err("reload rejected; active configuration unchanged: ${message}"),
+    }
+    if request.operation is .Update(_) || request.operation is .UpdateAll { progress.push("Publishing updated plugin state...\n") }
+    match barman.transaction_recovery.publish(candidate.publication) {
+        .Ok(_) => .Ok(replacement),
+        .Err(message) => {
+            barman.host_session.close(move replacement)
+            .Err(message.clone())
+        },
+    }
+}
+
+fn run_once(config_path: str, socket: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, barman.daemon_runtime.RuntimeSys, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+    // Exclude stopped-host publications before taking the startup snapshot.
+    let starting = barman.daemon_runtime.Snapshot { pid: std.sys.Process.pid(), state: "starting", config: config_path.clone(), plugins: [], diagnostics: [] }
+    let server = barman.daemon_runtime.start_host(socket, starting)?
+    let session = match barman.host_session.open(config_path) {
         .Ok(value) => value,
         .Err(message) => {
-            barman.host_session.close(move session)
+            barman.daemon_runtime.close_host(move server)
             return .Err(message)
         },
     }
+    barman.daemon_runtime.update_snapshot(mut server, barman.host_session.snapshot(session))
     barman.host_session.begin(mut session, std.sys.Clock.now())
-    let outcome = run_loop(mut server, move session)
+    let outcome = run_loop(config_path, mut server, move session)
     barman.daemon_runtime.close_host(move server)
     outcome
 }
@@ -48,13 +129,7 @@ pub fn run(args: [str]) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.
     let config_path = barman.config_argument(args)?
     let .Some(home) = std.sys.Env.var("HOME") else { return .Err("HOME is not set") }
     let socket = std.path.join(home, ".config/barman/run/barman.sock")
-    loop {
-        match run_once(config_path.clone(), socket.clone()) {
-            .Ok(true) => continue,
-            .Ok(false) => return .Ok(()),
-            .Err(message) => return .Err(message.clone()),
-        }
-    }
+    run_once(config_path, socket)
 }
 
 test "rejects unknown host arguments" {

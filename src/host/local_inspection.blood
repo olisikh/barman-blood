@@ -35,10 +35,6 @@ fn config_strings(value: toml.Value, name: str) -> Result<Vec<str>, str> {
     .Ok([])
 }
 
-fn resolve_package_source(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    barman.git_packages.resolve_package(config_path, source)
-}
-
 fn parse_specs(value: toml.Value) -> Result<Vec<barman.package_spec.PackageSpec>, str> {
     let specs: Vec<barman.package_spec.PackageSpec> = []
     let .Some(raw) = value.get("packages") else { return .Ok(specs) }
@@ -101,6 +97,10 @@ pub fn inspection_error(report: Inspection) -> Option<str> {
 }
 
 pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    inspect_config_with(config_path, move value, .None)
+}
+
+pub fn inspect_config_with(config_path: str, move value: toml.Value, lock: Option<barman.package_lock.LockFile>) -> Result<Inspection, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let specs = parse_specs(value.clone())?
     let effective = barman.package_spec.effective_packages(specs.clone())
     let layout_items: Vec<barman.LayoutItem> = []
@@ -115,7 +115,7 @@ pub fn inspect_config_report(config_path: str, move value: toml.Value) -> Result
     let package_errors: Vec<str> = []
     let packages: u64 = 0
     for package in effective {
-        let resolved = match resolve_package_source(config_path, package.source.clone()) {
+        let resolved = match barman.git_packages.resolve_package_with(config_path, package.source.clone(), lock.clone()) {
             .Ok(value) => value,
             .Err(message) => { package_errors.push(message); continue },
         }

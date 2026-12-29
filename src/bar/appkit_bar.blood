@@ -60,6 +60,16 @@ extern service ObjC {
     fn send_symbol(receiver: u64, selector: u64, name: u64, description: u64) -> u64 = "objc_msgSend"
     fn send_id_arg(receiver: u64, selector: u64, value: u64) -> u64 = "objc_msgSend"
     fn send_id_index(receiver: u64, selector: u64, index: u64) -> u64 = "objc_msgSend"
+    fn image_data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate"
+    fn image_create_source(data: u64, options: u64) -> u64 = "CGImageSourceCreateWithData"
+    fn image_properties(source: u64, index: u64, options: u64) -> u64 = "CGImageSourceCopyPropertiesAtIndex"
+    fn image_thumbnail(source: u64, index: u64, options: u64) -> u64 = "CGImageSourceCreateThumbnailAtIndex"
+    fn image_width(image: u64) -> u64 = "CGImageGetWidth"
+    fn image_height(image: u64) -> u64 = "CGImageGetHeight"
+    fn image_stride(image: u64) -> u64 = "CGImageGetBytesPerRow"
+    fn cf_release(handle: u64) = "CFRelease"
+    fn send_void_two_id(receiver: u64, selector: u64, first: u64, second: u64) = "objc_msgSend"
+    fn send_image_init(receiver: u64, selector: u64, image: u64, move size: Size) -> u64 = "objc_msgSend"
     fn main_thread() -> i32 = "pthread_main_np"
     fn register_fonts(url: u64, scope: u32, error_out: Option<std.ffi.MutPtr<u64>>) -> i8 = "CTFontManagerRegisterFontsForURL"
 }
@@ -408,27 +418,60 @@ pub fn add_symbol(window: u64, name: str, tint: str, size: f64, x: f64, y: f64) 
     view
 }
 
-/// Add a local image file as a clipped NSImageView container fitted to the box.
-/// Returns 0 when loading fails.
-pub fn add_image(window: u64, source: str, width: f64, height: f64, fit: barman.content_model.ImageFit, tint: str, template: bool, x: f64, y: f64) -> u64 needs { ObjC, std.mem.Arena, std.Unsafe } {
+fn cached_image(path: str, template: bool, mut cache: barman.image_cache.Cache) -> Result<u64, str> needs { ObjC, std.sys.Fs, std.os.Libc, std.Unsafe } {
+    let opened = barman.image_source.open(path)
+    let (fd, stamp) = match move opened { .Ok((fd, stamp)) => (fd, stamp), .Err(message) => return .Err(message.clone()) }
+    defer std.os.close_quiet(move fd)
+    let key = barman.image_cache.Key { path: path.clone(), stamp, template }
+    if barman.image_cache.lookup(mut cache, key) is .Some(image) { return .Ok(image) }
+    let decoded = barman.image_source.decode(fd, stamp)?
+    defer ObjC.cf_release(decoded.handle)
+    let image_class = ObjC.get_class(c"NSImage")
+    let allocated = ObjC.send_id(image_class, ObjC.selector(c"alloc"))
+    if allocated == 0 { return .Err("cannot allocate AppKit image") }
+    let size = Size { width: decoded.width.to_f64(), height: decoded.height.to_f64() }
+    let image = ObjC.send_image_init(allocated, ObjC.selector(c"initWithCGImage:size:"), decoded.handle, move size)
+    if image == 0 { return .Err("cannot initialize AppKit image") }
+    if template { ObjC.send_bool(image, ObjC.selector(c"setTemplate:"), 1) }
+    let evicted: Vec<u64> = []
+    let stored = barman.image_cache.remember(mut cache, key, image, decoded.bytes, mut evicted)
+    for handle in evicted { ObjC.send_close(handle, ObjC.selector(c"release")) }
+    if !stored {
+        ObjC.send_close(image, ObjC.selector(c"release"))
+        return .Err("image exceeds the cache budget")
+    }
+    .Ok(image)
+}
+
+/// Release the session's decoded image references after closing its views.
+pub fn close_images(cache: barman.image_cache.Cache) needs { ObjC } {
+    for handle in barman.image_cache.handles(cache) { ObjC.send_close(handle, ObjC.selector(c"release")) }
+}
+
+/// Add a bounded, cached local image to a clipped box. A rejected image
+/// reserves its declared space and contributes a diagnostic, not a render error.
+pub fn add_image(window: u64, source: str, width: f64, height: f64, fit: barman.content_model.ImageFit, tint: str, template: bool, x: f64, y: f64, mut cache: barman.image_cache.Cache) -> u64 needs { ObjC, std.sys.Fs, std.os.Libc, std.Unsafe } {
     if ObjC.main_thread() == 0 { return 0 }
     let box_width = std.f64.max(width, 0.0)
     let box_height = std.f64.max(height, 0.0)
-    let c_path = std.ffi.CStr.from_str(source) catch { _ => return 0 }
-    let ns_string_class = ObjC.get_class(c"NSString")
-    let ns_path = ObjC.send_cstr_id(ns_string_class, ObjC.selector(c"stringWithUTF8String:"), c_path)
-    let image_class = ObjC.get_class(c"NSImage")
-    let allocated_image = ObjC.send_id(image_class, ObjC.selector(c"alloc"))
-    if allocated_image == 0 { return 0 }
-    let image = ObjC.send_id_arg(allocated_image, ObjC.selector(c"initWithContentsOfFile:"), ns_path)
-    if image == 0 { return 0 }
-    if template { ObjC.send_bool(image, ObjC.selector(c"setTemplate:"), 1) }
+    if barman.image_source.validate_display(box_width.to_u64(), box_height.to_u64()) is .Err(message) {
+        barman.image_cache.reject(mut cache, source, message)
+        return 0
+    }
+    let image = match cached_image(source, template, mut cache) {
+        .Ok(image) => image,
+        .Err(message) => { barman.image_cache.reject(mut cache, source, message); return 0 },
+    }
     let container_class = ObjC.get_class(c"NSView")
     let allocated_container = ObjC.send_id(container_class, ObjC.selector(c"alloc"))
-    if allocated_container == 0 { return 0 }
+    if allocated_container == 0 {
+        return 0
+    }
     let container_frame = Rect { origin: Point { x, y }, size: Size { width: box_width, height: box_height } }
     let container = ObjC.send_alloc_view(allocated_container, ObjC.selector(c"initWithFrame:"), move container_frame)
-    if container == 0 { return 0 }
+    if container == 0 {
+        return 0
+    }
     ObjC.send_bool(container, ObjC.selector(c"setWantsLayer:"), 1)
     let layer = ObjC.send_id(container, ObjC.selector(c"layer"))
     if layer != 0 { ObjC.send_bool(layer, ObjC.selector(c"setMasksToBounds:"), 1) }
@@ -444,13 +487,21 @@ pub fn add_image(window: u64, source: str, width: f64, height: f64, fit: barman.
     }
     let view_class = ObjC.get_class(c"NSImageView")
     let allocated = ObjC.send_id(view_class, ObjC.selector(c"alloc"))
-    if allocated == 0 { return 0 }
+    if allocated == 0 {
+        ObjC.send_close(container, ObjC.selector(c"release"))
+        return 0
+    }
     let view = ObjC.send_alloc_view(allocated, ObjC.selector(c"initWithFrame:"), move image_frame)
-    if view == 0 { return 0 }
+    if view == 0 {
+        ObjC.send_close(container, ObjC.selector(c"release"))
+        return 0
+    }
     configure_image_view(view, scaling)
     ObjC.send_void_id(view, ObjC.selector(c"setImage:"), image)
+    // setImage retains independently of the cache.
     if template { ObjC.send_void_id(view, ObjC.selector(c"setContentTintColor:"), ns_color(tint)) }
     ObjC.send_void_id(container, ObjC.selector(c"addSubview:"), view)
+    ObjC.send_close(view, ObjC.selector(c"release"))
     let content = ObjC.send_id(window, ObjC.selector(c"contentView"))
     ObjC.send_void_id(content, ObjC.selector(c"addSubview:"), container)
     container

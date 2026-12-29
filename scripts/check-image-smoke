@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Exercise native image decode and diagnostics through a live AppKit widget.
+set -euo pipefail
+if [[ $# != 1 || ! -x $1 || $(uname -s) != Darwin ]]; then
+  echo "usage (in a macOS GUI session): $0 PATH_TO_BARMAN" >&2
+  exit 2
+fi
+binary=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+work=$(mktemp -d /tmp/barman-images.XXXXXX)
+pid=
+cleanup() {
+  local status=$?
+  if [[ -n $pid ]]; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [[ $status != 0 && -f $work/host.log ]]; then cat "$work/host.log" >&2; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+export HOME="$work/home" XDG_CACHE_HOME="$work/cache" BARMAN_IMAGE_SMOKE="$work"
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$work/images"
+cp "$repo/tests/fixtures/image-small.png" "$work/replace.png"
+dd if=/dev/zero of="$work/large.png" bs=1 count=1 seek=33554432 2>/dev/null
+cat > "$work/images/plugin.toml" <<'TOML'
+id = "images"
+version = "1"
+api_version = 1
+TOML
+cat > "$work/images/init.lua" <<'LUA'
+local dir = assert(os.getenv("BARMAN_IMAGE_SMOKE"))
+local function pictures()
+    return { type='row', style={background='#123456'}, children={
+        { type='image', source=dir..'/replace.png', width=14, height=14 },
+        { type='image', source=dir..'/large.png', width=14, height=14 },
+    }}
+end
+return {
+    items={{id='pictures', content=pictures()}},
+    on_event=function(e)
+        if e.type == 'tick' then return {{id='pictures', content=pictures()}} end
+    end,
+}
+LUA
+cat > "$work/config.toml" <<'TOML'
+packages = ["./images"]
+[layout]
+left = ["images.pictures"]
+TOML
+wait_for_log() {
+  for ((i = 0; i < 80; i++)); do
+    if grep -Fq "$1" "$work/host.log"; then return; fi
+    sleep 0.1
+  done
+  echo "expected image diagnostic: $1" >&2
+  return 1
+}
+"$binary" config check --config "$work/config.toml" >/dev/null
+"$binary" server run --config "$work/config.toml" >"$work/host.log" 2>&1 &
+pid=$!
+wait_for_log '33554432-byte limit'
+"$binary" server plugins | grep -q '"running"'
+if grep -Fq 'replace.png' "$work/host.log"; then
+  echo 'the valid image was unexpectedly rejected' >&2
+  exit 1
+fi
+cp "$repo/tests/fixtures/image-too-wide.png" "$work/new.png"
+mv "$work/new.png" "$work/replace.png"
+wait_for_log '4096-pixel dimension limit'
+"$binary" server plugins | grep -q '"running"'
+[[ $(grep -Fc '33554432-byte limit' "$work/host.log") == 1 ]]
+kill -TERM "$pid"
+wait "$pid"
+pid=
+echo 'ok: native image decoding, size limits, cache invalidation, and nonfatal diagnostics'

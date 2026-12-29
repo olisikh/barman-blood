@@ -1,0 +1,87 @@
+namespace barman.package_management
+
+const CANDIDATE_TIMEOUT_NS: u64 = 38_000_000_000
+
+pub struct Candidate {
+    pub publication: barman.transaction_recovery.Publication
+    pub prepared: barman.host_config.PreparedConfig
+}
+
+/// Canonicalize the config before dispatch so the host can match one exact path.
+pub fn canonical(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    std.os.lstat(path) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => {
+            let parent = std.path.parent(path) catch { NotFound => "." }
+            let name = std.path.file_name(path) catch { NotFound => return .Err("config path has no file name") }
+            let _ = barman.launchd_install.ensure_owned_directory(parent.clone())?
+            let resolved = std.path.resolve(parent) catch { e => return .Err("resolve config directory: ${e.kind}") }
+            return .Ok(std.path.join(resolved, name))
+        },
+        _ => return .Err("inspect config ${path} failed"),
+    }
+    let stat = std.os.lstat(path) catch { _ => return .Err("inspect config ${path} failed") }
+    if std.sys.stat_mode(stat) & 0o170000 != 0o100000 || std.os.current_euid() != .Some(std.sys.stat_uid(stat)) {
+        return .Err("refusing non-regular, symlink, or foreign-owned config ${path}")
+    }
+    let resolved = std.path.resolve(path) catch { e => return .Err("resolve config ${path}: ${e.kind}") }
+    .Ok(resolved)
+}
+
+pub fn pairs(widgets: [barman.management_wire.Widget]) -> Result<Vec<(str, str)>, str> {
+    let list: Vec<(str, str)> = []
+    for widget in widgets {
+        if widget.id.is_empty() || (widget.section != "left" && widget.section != "center" && widget.section != "right") {
+            return .Err("--widget requires a nonempty ITEM and left, center, or right SECTION")
+        }
+        list.push((widget.id.clone(), widget.section.clone()))
+    }
+    .Ok(list)
+}
+
+/// Prepare on the owner of the runtime slot. No config or lock is published
+/// until the edited config resolves successfully against the proposed pins.
+pub fn prepare(path: str, operation: barman.management_wire.Operation, verbose: bool, mut progress: Vec<str>) -> Result<Candidate, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let deadline = std.sys.Clock.now() + CANDIDATE_TIMEOUT_NS
+    let snap = barman.config_snapshot.snapshot_layered(path.clone())?
+    let paths = match barman.package_sources.paths_for_config(path.clone()) { .Ok(paths) => paths, .Err(e) => return .Err(e.message) }
+    let lock_text = barman.config_snapshot.read_optional(paths.lock)?
+    let current_lock = match lock_text {
+        .Some(text) => barman.package_lock.parse(text)?,
+        .None => barman.package_lock.LockFile { version: 1, packages: [] },
+    }
+    if current_lock.version != 1 { return .Err("unsupported package lock version ${current_lock.version}") }
+    let user_after: Option<str> = .None
+    let lock_after: Option<barman.package_lock.LockFile> = .None
+    let updating = operation is .Update(_) || operation is .UpdateAll
+    match operation.clone() {
+        .Install { source, widgets } => {
+            let (edited, pins) = barman.plugin_install.prepare(path.clone(), snap.clone(), source, pairs(widgets.view_of())?)?
+            user_after = .Some(edited)
+            lock_after = pins
+        },
+        .Remove(id) => { user_after = .Some(barman.plugin_remove.prepare(path.clone(), snap.clone(), id)?) },
+        .Select { id, widgets } => {
+            user_after = .Some(barman.config_layout_select.prepare(path.clone(), snap.clone(), id, pairs(widgets.view_of())?)?)
+        },
+        .LayoutMove { item, target } => {
+            let (section, before, after): (Option<str>, Option<str>, Option<str>) = match target {
+                .Before(anchor) => (.None, .Some(anchor.clone()), .None),
+                .After(anchor) => (.None, .None, .Some(anchor.clone())),
+                .Section(section) => {
+                    if section != "left" && section != "center" && section != "right" { return .Err("invalid layout section `${section}`") }
+                    (.Some(section.clone()), .None, .None)
+                },
+            }
+            user_after = .Some(barman.config_layout_edit.prepare(path.clone(), snap.clone(), item, section, before, after)?)
+        },
+        .Update(id) => { lock_after = barman.plugin_update.prepare(path.clone(), snap.clone(), .Some(id.clone()), current_lock, deadline, verbose, mut progress)? },
+        .UpdateAll => { lock_after = barman.plugin_update.prepare(path.clone(), snap.clone(), .None, current_lock, deadline, verbose, mut progress)? },
+    }
+    if updating { progress.push("Validating updated configuration...\n") }
+    let user = user_after ?? (snap.user ?? "")
+    let prepared = barman.host_config.prepare(path.clone(), user, snap.defaults.clone(), lock_after.clone())?
+    if std.sys.Clock.now() >= deadline { return .Err("management candidate exceeded the preparation deadline") }
+    let lock_after: Option<str> = match lock_after { .Some(pins) => .Some(barman.package_lock.encode(pins)), .None => .None }
+    let publication = barman.transaction_recovery.Publication { path: path.clone(), user_before: snap.user, defaults_before: snap.defaults, lock_before: lock_text, user_after, lock_after }
+    .Ok(Candidate { publication, prepared })
+}

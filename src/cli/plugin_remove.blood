@@ -49,14 +49,6 @@ fn raw_string_array(items: [str]) -> str {
     out
 }
 
-fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
-    let .Some(home) = std.sys.Env.var("HOME") else { return false }
-    let socket = std.path.join(home, ".config/barman/run/barman.sock")
-    let fd = std.os.unix_connect(socket) catch { _ => return false }
-    std.os.close_quiet(move fd)
-    true
-}
-
 fn filter_prefix(items: [str], prefix: str) -> Vec<str> {
     let out: Vec<str> = []
     for item in items {
@@ -74,12 +66,8 @@ fn layout_arrays(value: toml.Value) -> Result<(Vec<str>, Vec<str>, Vec<str>), st
     ))
 }
 
-fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
-    let config_path = match opts.config.clone() {
-        .Some(value) => value,
-        .None => barman.default_config_path()?,
-    }
-    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
+pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, id: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let opts = RemoveArgs { id: id.clone(), config: .None }
     let user_text = match snap.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
@@ -158,26 +146,13 @@ fn remove_command_impl(opts: RemoveArgs) -> Result<str, str> needs { std.sys.Env
             edited = next
         }
     }
-    let mode = if snap.user is .Some(_) {
-        let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }
-        0o777 & std.sys.stat_mode(stat).to_u32()
-    } else { 0o600 }
-    barman.config_layout_edit.publish_user_text(config_path, edited, mode)?
-    if barman.host_reload.reload_if_running()? {
-        return .Ok("plugin removed and active host reloaded\n")
-    }
-    .Ok("plugin removed; Barman is not running\n")
+    .Ok(edited)
 }
 
 
-pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+pub fn remove_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
-    let running = barman.host_reload.is_running()
-    let result = remove_command_impl(opts)
-    match result {
-        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
-        .Ok(value) => .Ok(value),
-    }
+    barman.management_command.submit(opts.config, .Remove(opts.id), false, "plugin removed", true)
 }
 test "remove argument parser rejects invalid actions" {
     provide { std.sys.Host } {

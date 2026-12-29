@@ -13,9 +13,15 @@ pub struct PreparedConfig {
 pub fn load(config_path: str) -> Result<PreparedConfig, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let snapshot = barman.config_snapshot.snapshot_layered(config_path.clone())?
     let user = match snapshot.user { .Some(text) => text, .None => "" }
-    let layered = barman.config_layers.parse_at(user, snapshot.defaults, config_path.clone())?
+    prepare(config_path, user, snapshot.defaults, .None)
+}
+
+/// Resolve an unpublished config and optional Git pins into a checked candidate.
+pub fn prepare(config_path: str, user: str, defaults: Option<str>, lock: Option<barman.package_lock.LockFile>) -> Result<PreparedConfig, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let layered = barman.config_layers.parse_at(user, defaults, config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
-    let report = barman.local_inspection.inspect_config(config_path.clone(), layered.value.clone())?
+    let report = barman.local_inspection.inspect_config_with(config_path.clone(), layered.value.clone(), lock)?
+    if barman.local_inspection.inspection_error(report.clone()) is .Some(message) { return .Err(message) }
     let bar = match barman.config_parse.parse_value(layered.value.get("bar")) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),

@@ -15,6 +15,16 @@ extern service DaemonClientSys {
 /// `deadline_ns` is an absolute `std.sys.Clock.now()` monotonic-nanosecond deadline;
 /// absent deadlines use the reference client's 60-second timeout.
 pub fn request_at_deadline(path: str, command: str, management_json: Option<str>, on_progress: fn(str) -> (), deadline_ns: Option<u64>) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
+    let progress: Vec<str> = []
+    request_at_deadline_impl(path, command, management_json, on_progress, deadline_ns, false, mut progress)
+}
+
+/// Preserve management progress even when the final response rejects a candidate.
+pub fn request_management_collect(path: str, payload: str, mut progress: Vec<str>) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
+    request_at_deadline_impl(path, "manage", .Some(payload.clone()), |m: str| { let _ = m }, .None, true, mut progress)
+}
+
+fn request_at_deadline_impl(path: str, command: str, management_json: Option<str>, on_progress: fn(str) -> (), deadline_ns: Option<u64>, collect: bool, mut progress: Vec<str>) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
     let fd = std.os.unix_connect(path) catch {
         e => {
             if e.code == 2 { return .Err("cannot connect to Barman: No such file or directory (os error 2)") }
@@ -25,11 +35,16 @@ pub fn request_at_deadline(path: str, command: str, management_json: Option<str>
     }
     defer std.os.close_quiet(move fd)
     let deadline = deadline_ns ?? (std.sys.Clock.now() + DEFAULT_TIMEOUT_NS)
-    request_on_stream(std.os.Fd.borrow(fd).raw_fd(), command, management_json, on_progress, deadline)
+    request_on_stream_impl(std.os.Fd.borrow(fd).raw_fd(), command, management_json, on_progress, deadline, collect, mut progress)
 }
 
 /// Exchange exactly one request and read response frames until a final response arrives.
 pub fn request_on_stream(fd: i32, command: str, management_json: Option<str>, on_progress: fn(str) -> (), deadline_ns: u64) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
+    let progress: Vec<str> = []
+    request_on_stream_impl(fd, command, management_json, on_progress, deadline_ns, false, mut progress)
+}
+
+fn request_on_stream_impl(fd: i32, command: str, management_json: Option<str>, on_progress: fn(str) -> (), deadline_ns: u64, collect: bool, mut captured: Vec<str>) -> Result<std.json.Value, str> needs { std.os.Libc, DaemonClientSys, std.sys.Clock } {
     let framed = match barman.encode_request(command, management_json) {
         .Ok(bytes) => bytes,
         .Err(message) => { return .Err(message) },
@@ -70,6 +85,7 @@ pub fn request_on_stream(fd: i32, command: str, management_json: Option<str>, on
         }
         let progress = value.get("progress") catch { NotFound { .. } => .Null }
         if progress.as_str() is .Some(text) {
+            if collect { captured.push(text.clone()) }
             on_progress(text)
             continue
         }

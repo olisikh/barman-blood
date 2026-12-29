@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Exercise stopped and live package publication on an isolated macOS host.
+set -euo pipefail
+if [[ $# -lt 1 || $# -gt 2 || ! -x $1 || ! -x ${2:-$1} || $(uname -s) != Darwin ]]; then
+  echo "usage (in a macOS GUI session): $0 CLIENT_BARMAN [HOST_BARMAN]" >&2
+  exit 2
+fi
+binary=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+host=$(cd "$(dirname "${2:-$1}")" && pwd -P)/$(basename "${2:-$1}")
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+work=$(mktemp -d /tmp/barman-management.XXXXXX)
+pid=
+cleanup() {
+  local status=$?
+  if [[ -n $pid ]]; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [[ $status != 0 && -f $work/host.log ]]; then cat "$work/host.log" >&2; fi
+  chmod -R u+w "$work" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+export HOME="$work/home" XDG_CACHE_HOME="$work/cache"
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$work/bin"
+# Both implementations ignore inherited Git config. Provide a fixture Git
+# executable that rewrites just the test URL via an explicit argument.
+export BARMAN_SMOKE_REAL_GIT="$(command -v git)" BARMAN_SMOKE_GIT_REPO="$work/git-clock"
+cat > "$work/bin/git" <<'SH'
+#!/bin/sh
+exec "$BARMAN_SMOKE_REAL_GIT" -c "url.file://$BARMAN_SMOKE_GIT_REPO.insteadOf=https://github.com/barman-smoke/git-clock.git" "$@"
+SH
+chmod +x "$work/bin/git"
+export PATH="$work/bin:$PATH"
+socket="$HOME/.config/barman/run/barman.sock"
+cp -R "$repo/examples/clock" "$work/clock"
+config="$work/config.toml"
+other="$work/other.toml"
+
+"$binary" plugin install ./clock --widget time=left --config "$config" | grep -q 'Barman is not running'
+"$binary" config check --config "$config" >/dev/null
+"$host" server run --config "$config" >"$work/host.log" 2>&1 &
+pid=$!
+for ((i = 0; i < 80; i++)); do
+  if [[ -S $socket ]] && "$binary" server plugins 2>/dev/null | grep -q '"running"'; then break; fi
+  sleep 0.1
+done
+"$binary" server plugins | grep -q '"clock"'
+# Observe the socket inode: replacing the active session must not drop the listener.
+inode=$(stat -f %i "$socket")
+"$binary" config layout move clock.time right --config "$config" | grep -q 'active host reloaded'
+"$binary" config layout select clock --widget time=center --config "$config" | grep -q 'active host reloaded'
+"$binary" plugin update --config "$config" | grep -q 'active host reloaded'
+cp "$config" "$work/before"
+cp "$config" "$other"
+if "$binary" plugin remove clock --config "$other" >"$work/reply" 2>&1; then
+  echo 'wrong config path unexpectedly accepted' >&2
+  exit 1
+fi
+grep -q 'running host uses a different config path' "$work/reply"
+cmp "$work/before" "$other"
+cmp "$work/before" "$config"
+if "$binary" plugin remove missing --config "$config" >"$work/reply" 2>&1; then
+  echo 'invalid candidate unexpectedly accepted' >&2
+  exit 1
+fi
+cmp "$work/before" "$config"
+"$binary" server plugins | grep -q '"clock"'
+
+"$binary" plugin remove clock --config "$config" | grep -q 'active host reloaded'
+[[ $("$binary" server plugins) == '[]' ]]
+"$binary" plugin install ./clock --widget time=left --config "$config" | grep -q 'active host reloaded'
+"$binary" server plugins | grep -q '"running"'
+# Bind the supported Git URL shape to a local fixture, without network access.
+mkdir "$work/git-clock"
+git -C "$work/git-clock" init -q
+git -C "$work/git-clock" config user.name 'Barman smoke'
+git -C "$work/git-clock" config user.email 'smoke@example.invalid'
+cp "$work/clock/init.lua" "$work/git-clock/init.lua"
+sed 's/id = "clock"/id = "git-clock"/' "$work/clock/plugin.toml" >"$work/git-clock/plugin.toml"
+git -C "$work/git-clock" add .
+git -C "$work/git-clock" commit -qm fixture
+"$binary" plugin install github:barman-smoke/git-clock --widget time=left --config "$config" | grep -q 'active host reloaded'
+pins="$work/.config.toml.barman.lock"
+grep -q "$(git -C "$work/git-clock" rev-parse HEAD)" "$pins"
+cp "$pins" "$work/before-pins"
+cp "$config" "$work/before"
+printf 'not a valid lua plugin\n' >"$work/git-clock/init.lua"
+git -C "$work/git-clock" commit -qam broken
+if "$binary" plugin update git-clock --config "$config" >"$work/reply" 2>&1; then
+  echo 'broken Git revision unexpectedly accepted' >&2
+  exit 1
+fi
+grep -q 'active configuration unchanged' "$work/reply"
+cmp "$work/before-pins" "$pins"
+cmp "$work/before" "$config"
+"$binary" server plugins | grep -q '"git-clock"'
+cp "$work/clock/init.lua" "$work/git-clock/init.lua"
+printf '\n-- repaired fixture\n' >>"$work/git-clock/init.lua"
+git -C "$work/git-clock" commit -qam repaired
+"$binary" plugin update git-clock --verbose --config "$config" >"$work/update.reply"
+grep -q 'active host reloaded' "$work/update.reply"
+grep -Fq '$ git ls-remote' "$work/update.reply"
+grep -q "$(git -C "$work/git-clock" rev-parse HEAD)" "$pins"
+cp "$config" "$work/good-config"
+printf '\n[not_a_barman_setting]\n' >>"$config"
+if "$binary" server reload >"$work/reply" 2>&1; then
+  echo 'reload of invalid configuration unexpectedly accepted' >&2
+  exit 1
+fi
+grep -q 'active configuration unchanged' "$work/reply"
+"$binary" server plugins | grep -q '"git-clock"'
+mv "$work/good-config" "$config"
+"$binary" server reload >/dev/null
+[[ $(stat -f %i "$socket") == "$inode" ]]
+# Stop via the isolated socket so this also works with the Rust reference.
+printf '\000\000\000\036{"version":1,"command":"stop"}' | /usr/bin/nc -w 3 -U "$socket" >"$work/stop.reply"
+grep -aq '"ok":true' "$work/stop.reply"
+wait "$pid"
+pid=
+[[ ! -e $socket ]]
+echo 'ok: stopped and live publication, Git rollback and update, layout changes, and listener continuity'

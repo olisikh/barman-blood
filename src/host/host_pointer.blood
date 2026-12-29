@@ -69,7 +69,7 @@ fn popup_interaction(session: SessionState, item_id: str) -> barman.bar_render.I
     barman.bar_render.InteractionSpec { hovered_item, pressed_item, hovered_path, pressed_path }
 }
 
-fn handle_input(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, input: barman.bar_interaction.Input) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+fn handle_input(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, input: barman.bar_interaction.Input) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let current = plugins
     let outcome: Result<(), str> = .Ok(())
     let panels = barman.bar_render.interaction_panels(session.panels.view_of(), session.popup)
@@ -112,7 +112,7 @@ fn handle_input(mut session: SessionState, move plugins: barman.plugin_runtime.P
     (current, outcome)
 }
 
-fn sync_popup(mut session: SessionState) -> Result<(), str> needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+fn sync_popup(mut session: SessionState) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     if !session.popup_dirty { return .Ok(()) }
     session.popup_dirty = false
     if session.state.popup is .None {
@@ -139,12 +139,12 @@ fn sync_popup(mut session: SessionState) -> Result<(), str> needs { barman.appki
     let interaction = popup_interaction(session, open.item)
     if session.popup is .Some(old) {
         let old_panel = old.clone()
-        match barman.bar_render.refresh_popup_panel(old_panel, owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone()) {
+        match barman.bar_render.refresh_popup_panel(old_panel, owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone(), mut session.images) {
             .Ok(updated) => { session.popup = .Some(updated) },
             .Err(_) => return .Err("cannot refresh popup panel"),
         }
     } else {
-        match barman.bar_render.render_popup_panel(owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone()) {
+        match barman.bar_render.render_popup_panel(owner, open.item.clone(), item_value, session.bar.foreground.clone(), session.bar.background.clone(), interaction, session.style_context.clone(), mut session.images) {
             .Ok(created) => { session.popup = .Some(created) },
             .Err(_) => return .Err("cannot open popup panel"),
         }
@@ -152,7 +152,7 @@ fn sync_popup(mut session: SessionState) -> Result<(), str> needs { barman.appki
     .Ok(())
 }
 
-fn sync_menu(mut session: SessionState) needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
+fn sync_menu(mut session: SessionState) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe } {
     let desired = session.state.menu.clone()
     let keep = match desired.clone() {
         .Some(menu_open) => match session.menu {
@@ -184,7 +184,7 @@ fn sync_menu(mut session: SessionState) needs { barman.appkit_bar.ObjC, std.mem.
     }
 }
 
-fn update_popup_presence(mut session: SessionState, mouse_x: f64, mouse_y: f64, now: u64) needs { barman.appkit_bar.ObjC } {
+fn update_popup_presence(mut session: SessionState, mouse_x: f64, mouse_y: f64, now: u64) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC } {
     let inside = false
     if session.popup is .Some(panel) { inside = geo_contains(panel.frame, mouse_x, mouse_y) }
     if inside != session.popup_inside {
@@ -234,7 +234,7 @@ fn update_popup_presence(mut session: SessionState, mouse_x: f64, mouse_y: f64, 
     }
 }
 
-fn handle_native_event(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, event: barman.appkit_bar.NativeEvent) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
+fn handle_native_event(mut session: SessionState, move plugins: barman.plugin_runtime.PluginSet, event: barman.appkit_bar.NativeEvent) -> (barman.plugin_runtime.PluginSet, Result<(), str>) needs { std.sys.Fs, std.os.Libc, barman.appkit_bar.ObjC, std.mem.Arena, std.Unsafe, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.sys.Stdio } {
     let current = plugins
     let modifiers = modifier_names(event.modifiers)
     let input: Option<barman.bar_interaction.Input> = .None

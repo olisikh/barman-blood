@@ -99,14 +99,6 @@ fn trim_slash(source: str) -> str {
     while end > 0 && std.text.byte(source, end - 1) == 47 { end -= 1 }
     source[0..end].clone()
 }
-fn host_running() -> bool needs { std.sys.Env, std.os.Libc } {
-    let .Some(home) = std.sys.Env.var("HOME") else { return false }
-    let socket = std.path.join(home, ".config/barman/run/barman.sock")
-    let fd = std.os.unix_connect(socket) catch { _ => return false }
-    std.os.close_quiet(move fd)
-    true
-}
-
 fn resolve_source(config_path: str, source: str) -> Result<str, str> needs { std.sys.Env } {
     if source.starts_with("github:") || source.starts_with("git:") {
         return .Err("Git package sources are not implemented yet")
@@ -126,12 +118,8 @@ fn unique(items: [str], needle: str) -> bool {
     true
 }
 
-fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
-    let config_path = match opts.config.clone() {
-        .Some(value) => value,
-        .None => barman.default_config_path()?,
-    }
-    let snap = barman.config_snapshot.snapshot_layered(config_path.clone())?
+pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, source: str, widgets: Vec<(str, str)>) -> Result<(str, Option<barman.package_lock.LockFile>), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+    let opts = InstallArgs { source: source.clone(), widgets: widgets.clone(), config: .None }
     let user_text = match snap.user { .Some(text) => text, .None => "" }
     let layered = barman.config_layers.parse_at(user_text.clone(), snap.defaults.clone(), config_path.clone())?
     barman.core_config.validate_value(layered.value.clone())?
@@ -335,20 +323,8 @@ fn install_command_impl(opts: InstallArgs) -> Result<str, str> needs { std.sys.E
     let edited = try { toml.set_value(edited, "layout.left", raw_array(left))? } catch { _ => return .Err("update layout.left failed") }
     let edited = try { toml.set_value(edited, "layout.center", raw_array(center))? } catch { _ => return .Err("update layout.center failed") }
     let edited = try { toml.set_value(edited, "layout.right", raw_array(right))? } catch { _ => return .Err("update layout.right failed") }
-    let new_layers = barman.config_layers.parse_at(edited.clone(), snap.defaults, config_path.clone())?
-    if git_prepared is .None {
-        let _ = barman.local_inspection.inspect_config(config_path.clone(), new_layers.value)?
-    }
-    let mode = if snap.user is .Some(_) { let stat = std.os.lstat(config_path.clone()) catch { _ => return .Err("inspect config `${config_path}` failed") }; 0o777 & std.sys.stat_mode(stat).to_u32() } else { 0o600 }
-    barman.config_layout_edit.publish_user_text(config_path, edited, mode)?
-    if git_prepared is .Some(prepared) {
-        let .Some(git) = git_prepared else { return .Err("missing git preparation") }
-        barman.git_packages.write_lock_file(git.lock_path, git.lock)?
-    }
-    if barman.host_reload.reload_if_running()? {
-        return .Ok("plugin installed and active host reloaded\n")
-    }
-    .Ok("plugin installed; Barman is not running\n")
+    let candidate_lock: Option<barman.package_lock.LockFile> = match git_prepared { .Some(git) => .Some(git.lock), .None => .None }
+    .Ok((edited, candidate_lock))
 }
 
 
@@ -374,14 +350,9 @@ fn seed_table(move mut_text: str, base_path: str, settings: toml.Value, existing
 }
 
 
-pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
+pub fn install_command(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, barman.DaemonClientSys, barman.flock_service.Flock, barman.Lua54, barman.LuaTrampolines, barman.MonotonicSys, std.Unsafe } {
     let opts = parse_args(args)?
-    let running = barman.host_reload.is_running()
-    let result = install_command_impl(opts)
-    match result {
-        .Err(message) => if running { .Err("reload rejected; active configuration unchanged: ${message}") } else { .Err(message) },
-        .Ok(value) => .Ok(value),
-    }
+    barman.management_command.submit(opts.config, .Install { source: opts.source, widgets: barman.management_command.widgets(opts.widgets.view_of()) }, false, "plugin installed", true)
 }
 test "install argument parser rejects invalid options" {
     provide { std.sys.Host } {
