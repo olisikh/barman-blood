@@ -122,6 +122,9 @@ pub fn register_font_file(path: str) -> bool needs { ObjC, std.mem.Arena, std.Un
     ObjC.register_fonts(url, 1, .None) != 0
 }
 
+/// Keep the bar in its current Space, hide it in fullscreen Spaces, and avoid key focus.
+const WINDOW_SPACE_BEHAVIOR: i64 = 2 | 8 | 64 // MoveToActiveSpace | Transient | IgnoresCycle
+
 pub const BAR_HEIGHT: f64 = 26.0
 
 priv fn send_rect_abi(receiver: u64, selector: u64) -> Rect needs { ObjC, std.Unsafe } {
@@ -422,12 +425,11 @@ pub fn create_bar_panel(screen_frame: Rect, height: f64, background: str) -> u64
     let window = ObjC.send_alloc_window(allocated, ObjC.selector(c"initWithContentRect:styleMask:backing:defer:"), move frame, 128, 2, false)
     require_handle(window, .InitializationFailed)?
     ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 3)
+    ObjC.send_void_i64(window, ObjC.selector(c"setCollectionBehavior:"), WINDOW_SPACE_BEHAVIOR)
     ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
     ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
     let (_, _, _, alpha) = rgba(background)
     ObjC.send_bool(window, ObjC.selector(c"setOpaque:"), if alpha == 1.0 { 1 } else { 0 })
-    // CanJoinAllSpaces | Stationary | IgnoresCycle.
-    ObjC.send_void_i64(window, ObjC.selector(c"setCollectionBehavior:"), 273)
     ObjC.send_bool(window, ObjC.selector(c"setAcceptsMouseMovedEvents:"), 1)
     ObjC.send_bool(window, ObjC.selector(c"setHasShadow:"), 0)
     window
@@ -983,6 +985,7 @@ fn open_popup_with_class(frame: Rect, background: str, panel_class: u64) -> u64 
     ObjC.send_void_id(window, ObjC.selector(c"setContentView:"), root)
     ObjC.send_close(root, ObjC.selector(c"release"))
     ObjC.send_void_i64(window, ObjC.selector(c"setLevel:"), 4)
+    ObjC.send_void_i64(window, ObjC.selector(c"setCollectionBehavior:"), WINDOW_SPACE_BEHAVIOR)
     ObjC.send_bool(window, ObjC.selector(c"setReleasedWhenClosed:"), 0)
     ObjC.send_void_id(window, ObjC.selector(c"setBackgroundColor:"), ns_color(background))
     ObjC.send_bool(window, ObjC.selector(c"setOpaque:"), 1)
