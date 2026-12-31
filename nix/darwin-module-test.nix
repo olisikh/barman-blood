@@ -52,6 +52,8 @@ assert builtins.elem values.configFile modernAgent.ProgramArguments;
 assert modernAgent.StandardOutPath == values.logFile && modernAgent.StandardErrorPath == values.logFile;
 assert lib.hasInfix "/tmp/barman-custom/default.toml" pre;
 assert lib.hasInfix (builtins.unsafeDiscardStringContext (toString expectedSeed)) (builtins.unsafeDiscardStringContext pre);
+assert lib.hasInfix "barman server restart" post;
+assert !(lib.hasInfix "host_running" post);
 assert lib.hasInfix "plugin update --config /tmp/barman-custom/config.toml" post;
 assert defaults.services.barman.settings.configFile == "/Users/tester/.config/barman/config.toml";
 assert defaults.services.barman.settings.logFile == "/Users/tester/Library/Logs/Barman/barman.log";
