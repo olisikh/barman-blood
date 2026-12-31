@@ -86,9 +86,15 @@ fn old_lock_rev(lock: barman.package_lock.LockFile, repo_key: str) -> Option<str
 fn plugin_ids_for_repo(report: barman.local_inspection.Inspection, effective: [barman.package_spec.EffectivePackage], repo_key: str) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..effective.len() {
-        if i >= report.plugin_ids.len() { continue }
+        if i >= report.package_reports.len() { continue }
         match barman.package_sources.source(effective[i].source.clone()) {
-            .Ok(.Git { repo_key: key, .. }) => if key == repo_key { out.push(report.plugin_ids[i].clone()) },
+            .Ok(.Git { repo_key: key, .. }) if key == repo_key => {
+                let id: Option<str> = match report.package_reports[i].id.clone() {
+                    .Some(value) => .Some(value.clone()),
+                    .None => effective[i].plugin_id.clone(),
+                }
+                if id is .Some(value) { out.push(value.clone()) }
+            },
             _ => (),
         }
     }
@@ -103,10 +109,18 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
     let effective = barman.package_spec.effective_packages(specs.view_of())
     if id is .Some(id) {
         barman.package_progress.emit(mut progress, "Preparing plugin update...\n")
-        let report = barman.local_inspection.inspect_config(config_path.clone(), layered)?
+        // The published checkout may not contain a newly selected plugin yet.
+        // Resolve identities best-effort; the proposed lock is validated strictly
+        // by package_management before anything is published.
+        let report = barman.local_inspection.inspect_config_report(config_path.clone(), layered, .None)?
         let plugin_index: Option<u64> = .None
-        for i in 0..report.plugin_ids.len() {
-            if report.plugin_ids[i] == id { plugin_index = .Some(i) }
+        for i in 0..report.package_reports.len() {
+            if i >= effective.len() { continue }
+            let known: Option<str> = match report.package_reports[i].id.clone() {
+                .Some(value) => .Some(value.clone()),
+                .None => effective[i].plugin_id.clone(),
+            }
+            if known == .Some(id.clone()) { plugin_index = .Some(i) }
         }
         let .Some(index) = plugin_index else {
             return .Err("plugin `${id}` is not declared or its manifest cannot be read; run `barman plugin update` to refresh all Git packages")
@@ -160,7 +174,9 @@ pub fn prepare(config_path: str, snap: barman.config_snapshot.LayeredSnapshot, i
             }
         }
         barman.package_progress.emit(mut progress, "Preparing plugin update...\n")
-        let before_report = barman.local_inspection.inspect_config(config_path.clone(), layered)?
+        // This report supplies progress labels, not candidate validation. A
+        // missing old manifest must not prevent fetching its replacement.
+        let before_report = barman.local_inspection.inspect_config_report(config_path.clone(), layered, .None)?
         let old_revs = original_lock.clone()
         let staged = original_lock.clone()
         for i in 0..repos.len() {
