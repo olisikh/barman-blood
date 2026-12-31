@@ -132,6 +132,49 @@ rm "$work/hold-git"
 grep -q 'active host reloaded' "$work/update.reply"
 grep -Fq '$ git ls-remote' "$work/update.reply"
 grep -q "$(git -C "$work/git-clock" rev-parse HEAD)" "$pins"
+# A newly selected sibling is absent from the pinned checkout but present at
+# upstream HEAD. Update-all must stage that HEAD before strictly validating it.
+mkdir "$work/git-clock/new"
+cp "$work/clock/init.lua" "$work/git-clock/new/init.lua"
+sed 's/id = "clock"/id = "new"/' "$work/clock/plugin.toml" >"$work/git-clock/new/plugin.toml"
+git -C "$work/git-clock" add new
+git -C "$work/git-clock" commit -qm 'add sibling plugin'
+cat >"$config" <<'TOML'
+packages = ["./clock", "github:barman-smoke/git-clock", "github:barman-smoke/git-clock/new"]
+[layout]
+left = ["clock.time", "git-clock.time", "new.time"]
+TOML
+"$binary" plugin update --config "$config" >"$work/reply" 2>&1 || { cat "$work/reply" >&2; exit 1; }
+grep -q 'active host reloaded' "$work/reply"
+grep -q "$(git -C "$work/git-clock" rev-parse HEAD)" "$pins"
+"$binary" server plugins | grep -q '"new"'
+# A targeted update can identify a missing old manifest from its explicit
+# collection selection. Candidate validation must still reject broken code.
+mkdir "$work/git-clock/newer"
+cp "$work/clock/init.lua" "$work/git-clock/newer/init.lua"
+sed 's/id = "clock"/id = "newer"/' "$work/clock/plugin.toml" >"$work/git-clock/newer/plugin.toml"
+printf 'not a valid lua plugin\n' >"$work/git-clock/newer/init.lua"
+git -C "$work/git-clock" add newer
+git -C "$work/git-clock" commit -qm 'add broken selected sibling'
+cat >"$config" <<'TOML'
+packages = ["./clock", "github:barman-smoke/git-clock", { source = "github:barman-smoke/git-clock", plugins = ["new", "newer"] }]
+[layout]
+left = ["clock.time", "git-clock.time", "new.time", "newer.time"]
+TOML
+cp "$pins" "$work/before-pins"
+if "$binary" plugin update newer --config "$config" >"$work/reply" 2>&1; then
+  echo 'broken selected sibling unexpectedly accepted' >&2
+  exit 1
+fi
+grep -q 'active configuration unchanged' "$work/reply"
+cmp "$work/before-pins" "$pins"
+"$binary" server plugins | grep -q '"new"'
+cp "$work/clock/init.lua" "$work/git-clock/newer/init.lua"
+git -C "$work/git-clock" commit -qam 'repair selected sibling'
+"$binary" plugin update newer --config "$config" >"$work/reply" 2>&1 || { cat "$work/reply" >&2; exit 1; }
+grep -q 'active host reloaded' "$work/reply"
+grep -q "$(git -C "$work/git-clock" rev-parse HEAD)" "$pins"
+"$binary" server plugins | grep -q '"newer"'
 cp "$config" "$work/good-config"
 printf '\n[not_a_barman_setting]\n' >>"$config"
 if "$binary" server reload >"$work/reply" 2>&1; then
